@@ -139,6 +139,12 @@ export interface BootstrapOptions {
    */
   securityHeaders?: SecurityHeadersOptions;
   /**
+   * 是否在 api 模式下挂载应用层 Express `compression` 中间件（默认 `true`）。
+   * 前置边缘代理/CDN（如 Cloudflare）已负责压缩时可设为 `false`，避免应用进程事件循环重复做 zlib 压缩。
+   * grpc、scheduler 模式不挂 compression，这一项不起作用。
+   */
+  compression?: boolean;
+  /**
    * 全域 Standard Schema 校验管道配置。
    * - 默认：启用 NestJS 12 原生 StandardSchemaValidationPipe（自动拾取 @Body({ schema }), @Args({ schema }) 及 static schema）
    * - 设为 false：完全停用 StandardSchemaValidationPipe
@@ -165,6 +171,10 @@ export interface BootstrapOptions {
 
 export function hasGrpcMicroserviceConfigured(mode: BootstrapMode, options?: Pick<BootstrapOptions, 'grpc'>): boolean {
   return mode === 'grpc' || options?.grpc !== undefined;
+}
+
+export function isCompressionEnabled(options?: Pick<BootstrapOptions, 'compression'>): boolean {
+  return options?.compression !== false;
 }
 
 /**
@@ -610,23 +620,25 @@ export async function bootstrap(
     // combined 格式 + xff + response-time（毫秒）；URL 位写路由模板而不是原始 URL，见 access-log.ts
     app.use(createAccessLogMiddleware());
 
-    app.use(
-      compression({
-        filter: (req, res) => {
-          // 设计意图：SSE 需要逐块推送，任何压缩都会导致代理/IOT 端缓存整包再吐出
-          const contentTypeHeader = res.getHeader('Content-Type');
-          const contentType = Array.isArray(contentTypeHeader)
-            ? contentTypeHeader.join(';')
-            : typeof contentTypeHeader === 'string'
-              ? contentTypeHeader
-              : '';
-          if (contentType.toLowerCase().includes('text/event-stream')) {
-            return false;
-          }
-          return compression.filter(req, res);
-        },
-      }),
-    );
+    if (isCompressionEnabled(options)) {
+      app.use(
+        compression({
+          filter: (req, res) => {
+            // 设计意图：SSE 需要逐块推送，任何压缩都会导致代理/IOT 端缓存整包再吐出
+            const contentTypeHeader = res.getHeader('Content-Type');
+            const contentType = Array.isArray(contentTypeHeader)
+              ? contentTypeHeader.join(';')
+              : typeof contentTypeHeader === 'string'
+                ? contentTypeHeader
+                : '';
+            if (contentType.toLowerCase().includes('text/event-stream')) {
+              return false;
+            }
+            return compression.filter(req, res);
+          },
+        }),
+      );
+    }
     app.use(responseTime());
     app.use(json({ limit: '1mb' }));
 

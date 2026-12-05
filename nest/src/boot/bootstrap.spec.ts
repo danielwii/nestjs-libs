@@ -24,15 +24,16 @@ import {
   describeGrpcMessageLimits,
   DualBoundaryValidationPipe,
   hasGrpcMicroserviceConfigured,
+  isCompressionEnabled,
   resolveGrpcHybridAppOptions,
   resolveGrpcProvider,
 } from './bootstrap';
 
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import { createServer } from 'node:net';
 
 import * as grpc from '@grpc/grpc-js';
 import { loadSync } from '@grpc/proto-loader';
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import { throwError } from 'rxjs';
 import { z } from 'zod';
 
@@ -915,5 +916,18 @@ describe('createSchemaDto & DualBoundaryValidationPipe / AppStandardSchemaValida
       metatype: FormADto,
     });
     expect(shouldValidateWithClassValidator).toBe(false);
+  });
+});
+
+describe('isCompressionEnabled', () => {
+  it('defaults to true when compression option is omitted or true', () => {
+    expect(isCompressionEnabled()).toBe(true);
+    expect(isCompressionEnabled({})).toBe(true);
+    expect(isCompressionEnabled({ compression: true })).toBe(true);
+  });
+
+  it('returns false when compression is explicitly disabled', () => {
+    const opts: BootstrapOptions = { validation: 'standard-schema', compression: false };
+    expect(isCompressionEnabled(opts)).toBe(false);
   });
 });
