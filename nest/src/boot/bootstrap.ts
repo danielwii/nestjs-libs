@@ -54,7 +54,7 @@ import type {
   StandardSchemaValidationPipeOptions,
   Type,
 } from '@nestjs/common';
-import type { MicroserviceOptions, NestMicroservice } from '@nestjs/microservices';
+import type { MicroserviceOptions } from '@nestjs/microservices';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
 
@@ -250,13 +250,17 @@ export function connectGrpcMicroserviceWithBoundary(
   //            之后 configureGrpcMicroserviceBoundary 装的一整套全部失效（静默）。
   // defer 了 → microservice.listen() 会在 !wasInitHookCalled 时自己跑一遍 lifecycle hook，
   //            必须把标记置上（Nest 非延迟路径自己就是这么做的），交还给 app.init() 跑一次。
+  type DeferrableMicroservice = INestMicroservice & {
+    setIsInitHookCalled(isInitHookCalled: boolean): void;
+  };
+
   const grpcMs = app.connectMicroservice<MicroserviceOptions>(microserviceOptions, {
     inheritAppConfig,
     deferInitialization: !inheritAppConfig,
-  }) as NestMicroservice;
+  });
 
   if (!inheritAppConfig) {
-    grpcMs.setIsInitHookCalled(true);
+    (grpcMs as DeferrableMicroservice).setIsInitHookCalled(true);
     configureGrpcMicroserviceBoundary(
       grpcMs,
       app.get(Reflector),
@@ -478,6 +482,7 @@ export async function bootstrap(
 
   // --- 创建应用 ---
   await configureLogging(logLevel);
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- @nestjs/common declares NestApplicationContextOptions as a class rather than an interface
   const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), {
     logger: new LogtapeNestLogger(),
   });
