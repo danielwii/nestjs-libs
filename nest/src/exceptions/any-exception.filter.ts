@@ -186,8 +186,12 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
     if (!request?.headers && host.getType<'http' | 'graphql'>() === 'graphql') {
       const executionContext = host as unknown as ExecutionContext;
-      const gqlCtx = GqlExecutionContext.create(executionContext).getContext<Record<string, unknown>>();
-      request = (gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq ?? {}) as IdentityRequest;
+      const gqlCtx = GqlExecutionContext.create(executionContext).getContext<{
+        req?: IdentityRequest;
+        request?: IdentityRequest;
+        expressReq?: IdentityRequest;
+      }>();
+      request = gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
     }
 
     if (host.getType<'http' | 'graphql' | 'ws'>() === 'ws') {
