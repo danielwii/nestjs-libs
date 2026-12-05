@@ -1,10 +1,14 @@
+import { NotFoundException } from '@nestjs/common';
+
 import { SysEnv } from '@app/env';
 
 import { Oops } from '../exceptions/oops';
+import * as logRedaction from './log-redaction';
 import { isExpectedOopsError, LoggerInterceptor } from './logger.interceptor';
 
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+
 import { configure, reset } from '@logtape/logtape';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { lastValueFrom, of, throwError } from 'rxjs';
 
 import type { LogRecord } from '@logtape/logtape';
@@ -256,5 +260,263 @@ describe('LoggerInterceptor request path in logs', () => {
 
     expect(logged()).toContain(`"path":"/api/invites/${PATH_TOKEN}"`);
     expect(logged()).not.toContain(QUERY_TOKEN);
+  });
+});
+
+describe('LoggerInterceptor lazy payload and header processing', () => {
+  let records: LogRecord[] = [];
+
+  async function configureLevel(lowestLevel: 'debug' | 'info') {
+    records = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void (record.category[0] !== 'logtape' && records.push(record)) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel }],
+    });
+  }
+
+  afterEach(async () => {
+    await reset();
+  });
+
+  function instrumentedHttpContext(opts: { contentLength?: string; includeBody?: boolean } = {}) {
+    let bodySerialized = 0;
+
+    const body =
+      opts.includeBody === false
+        ? undefined
+        : {
+            toJSON() {
+              bodySerialized += 1;
+              return { kind: 'large-body' };
+            },
+          };
+
+    const headers: Record<string, string> = {
+      'user-agent': 'Calo/2.4.0',
+      authorization: 'Bearer secret.jwt.token',
+      ...(opts.contentLength !== undefined ? { 'content-length': opts.contentLength } : {}),
+    };
+
+    const req = {
+      url: '/api/events',
+      path: '/api/events',
+      method: opts.includeBody === false ? 'GET' : 'POST',
+      body,
+      query: {},
+      params: {},
+      headers,
+      ips: ['203.0.113.10'],
+      hostname: 'api.example.com',
+    };
+
+    const ctx = {
+      getType: () => 'http',
+      getClass: () => FixtureController,
+      getHandler: () => FixtureController.prototype.handle,
+      switchToHttp: () => ({ getRequest: () => req }),
+    } as unknown as ExecutionContext;
+
+    return {
+      ctx,
+      req,
+      bodySerialized: () => bodySerialized,
+    };
+  }
+
+  it('skips body JSON.stringify and header redaction on successful HTTP requests (Content-Length POST and bodyless GET)', async () => {
+    await configureLevel('debug');
+    const normalizeHeadersSpy = spyOn(logRedaction, 'normalizeHeadersForLog');
+    const stringifySpy = spyOn(JSON, 'stringify');
+    try {
+      const post = instrumentedHttpContext({ contentLength: '256000' });
+      await lastValueFrom(await new LoggerInterceptor().intercept(post.ctx, handler));
+      expect(post.bodySerialized()).toBe(0);
+
+      const get = instrumentedHttpContext({ includeBody: false });
+      await lastValueFrom(await new LoggerInterceptor().intercept(get.ctx, handler));
+      expect(get.bodySerialized()).toBe(0);
+
+      expect(stringifySpy).not.toHaveBeenCalled();
+      expect(normalizeHeadersSpy).not.toHaveBeenCalled();
+    } finally {
+      stringifySpy.mockRestore();
+      normalizeHeadersSpy.mockRestore();
+    }
+  });
+
+  it('skips body JSON.stringify and header redaction on 404 HTTP errors (NotFoundException and Oops.Block.NotFound)', async () => {
+    await configureLevel('debug');
+    const normalizeHeadersSpy = spyOn(logRedaction, 'normalizeHeadersForLog');
+    try {
+      const nest404 = instrumentedHttpContext({ contentLength: '1024' });
+      await expect(
+        lastValueFrom(
+          await new LoggerInterceptor().intercept(nest404.ctx, {
+            handle: () => throwError(() => new NotFoundException('route not found')),
+          }),
+        ),
+      ).rejects.toThrow('route not found');
+      expect(nest404.bodySerialized()).toBe(0);
+
+      const oops404 = instrumentedHttpContext({ contentLength: '1024' });
+      await expect(
+        lastValueFrom(
+          await new LoggerInterceptor().intercept(oops404.ctx, {
+            handle: () => throwError(() => Oops.Block.NotFound('Event')),
+          }),
+        ),
+      ).rejects.toThrow('Event');
+      expect(oops404.bodySerialized()).toBe(0);
+      expect(normalizeHeadersSpy).not.toHaveBeenCalled();
+    } finally {
+      normalizeHeadersSpy.mockRestore();
+    }
+  });
+
+  it('logs Content-Length wireBytes and redacted headers on non-404 HTTP errors without JSON.stringify', async () => {
+    await configureLevel('debug');
+    const normalizeHeadersSpy = spyOn(logRedaction, 'normalizeHeadersForLog');
+    try {
+      const { ctx, bodySerialized } = instrumentedHttpContext({ contentLength: '256000' });
+      const failing500: CallHandler = { handle: () => throwError(() => new Error('boom')) };
+
+      await expect(lastValueFrom(await new LoggerInterceptor().intercept(ctx, failing500))).rejects.toThrow('boom');
+
+      expect(bodySerialized()).toBe(0);
+      expect(normalizeHeadersSpy).toHaveBeenCalledTimes(1);
+      const out = JSON.stringify(records.map((record) => record.message));
+      expect(out).toContain('"payloadLength":null');
+      expect(out).toContain('"wireBytes":256000');
+      expect(out).not.toContain('secret.jwt.token');
+
+      records = [];
+      const unparsedUpload = instrumentedHttpContext({ includeBody: false, contentLength: '524288' });
+      await expect(
+        lastValueFrom(await new LoggerInterceptor().intercept(unparsedUpload.ctx, failing500)),
+      ).rejects.toThrow('boom');
+      const uploadOut = JSON.stringify(records.map((record) => record.message));
+      expect(uploadOut).toContain('"topLevelKeys":0');
+      expect(uploadOut).toContain('"payloadLength":null');
+      expect(uploadOut).toContain('"wireBytes":524288');
+    } finally {
+      normalizeHeadersSpy.mockRestore();
+    }
+  });
+
+  it('keeps entry-time body, headers, hostname, and ips consistent when handler mutates them before throwing, and preserves original error if log building throws', async () => {
+    await configureLevel('debug');
+    const bodyObj: Record<string, unknown> = { id: 1 };
+    const { ctx, req } = instrumentedHttpContext();
+    req.body = bodyObj as unknown as typeof req.body;
+    const setCookieHeader = ['a=1'];
+    (req.headers as Record<string, unknown>)['set-cookie'] = setCookieHeader;
+    let ipsGetterReads = 0;
+    const ipsBacking = ['203.0.113.10'];
+    Object.defineProperty(req, 'ips', {
+      configurable: true,
+      get() {
+        ipsGetterReads += 1;
+        return ipsBacking;
+      },
+    });
+
+    await expect(
+      lastValueFrom(
+        await new LoggerInterceptor().intercept(ctx, {
+          handle: () => {
+            req.headers['x-principal-email'] = 'internal@example.invalid';
+            setCookieHeader.push('b=2');
+            req.hostname = 'rewritten.internal';
+            ipsBacking.push('10.0.0.1');
+            bodyObj.derived = true;
+            return throwError(() => new Error('handler failed'));
+          },
+        }),
+      ),
+    ).rejects.toThrow('handler failed');
+
+    expect(ipsGetterReads).toBe(1);
+    const out = JSON.stringify(records.map((record) => record.message));
+    expect(out).not.toContain('internal@example.invalid');
+    expect(out).toContain('"set-cookie":{"present":true,"kind":"cookie_value","length":1');
+    expect(out).toContain('"hostname":"api.example.com"');
+    expect(out).not.toContain('rewritten.internal');
+    expect(out).toContain('"ips":["203.0.113.10"]');
+    expect(out).not.toContain('10.0.0.1');
+    expect(out).toContain('"topLevelKeys":1');
+    expect(out).toContain('"payloadLength":8');
+
+    const normalizeHeadersSpy = spyOn(logRedaction, 'normalizeHeadersForLog').mockImplementation(() => {
+      throw new Error('redaction exploded');
+    });
+    try {
+      await expect(
+        lastValueFrom(
+          await new LoggerInterceptor().intercept(httpContext({ id: 1 }), {
+            handle: () => throwError(() => new Error('original handler error')),
+          }),
+        ),
+      ).rejects.toThrow('original handler error');
+    } finally {
+      normalizeHeadersSpy.mockRestore();
+    }
+  });
+
+  it('snapshots pre-mutation HTTP input body on opt-in payload logging when handler mutates req.body before throwing', async () => {
+    await configureLevel('debug');
+    const body = { id: 'client-input' };
+    const mutatingFailing: CallHandler = {
+      handle: () => {
+        body.id = 'server-internal';
+        return throwError(() => new Error('boom'));
+      },
+    };
+
+    await expect(
+      lastValueFrom(
+        await new LoggerInterceptor({ logPayloadValues: true }).intercept(httpContext(body), mutatingFailing),
+      ),
+    ).rejects.toThrow('boom');
+
+    const out = JSON.stringify(records.map((record) => record.message));
+    expect(out).toContain('"id":"client-input"');
+    expect(out).not.toContain('server-internal');
+  });
+
+  it('skips RPC payload serialization when debug logging is disabled, and snapshots pre-mutation input when enabled', async () => {
+    let serialized = 0;
+    const payload = {
+      state: 'before',
+      toJSON() {
+        serialized += 1;
+        return { state: this.state };
+      },
+    };
+    const mutatingHandler: CallHandler = {
+      handle: () => {
+        payload.state = 'after';
+        return of('done');
+      },
+    };
+
+    await configureLevel('info');
+    await lastValueFrom(await new LoggerInterceptor().intercept(rpcContext(payload), mutatingHandler));
+    void records.map((record) => record.message);
+    expect(serialized).toBe(0);
+
+    payload.state = 'before';
+    await configureLevel('debug');
+    await lastValueFrom(await new LoggerInterceptor().intercept(rpcContext(payload), mutatingHandler));
+    expect(serialized).toBe(1);
+
+    payload.state = 'before';
+    await configureLevel('debug');
+    await lastValueFrom(
+      await new LoggerInterceptor({ logPayloadValues: true }).intercept(rpcContext(payload), mutatingHandler),
+    );
+    const debugOut = JSON.stringify(records.map((record) => record.message));
+    expect(debugOut).toContain('"state":"before"');
+    expect(debugOut).not.toContain('"state":"after"');
   });
 });

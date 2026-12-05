@@ -1,3 +1,4 @@
+import { HttpException } from '@nestjs/common';
 import { GqlExecutionContext } from '@nestjs/graphql';
 
 import { SysEnv } from '@app/env';
@@ -30,23 +31,80 @@ export function isExpectedOopsError(error: unknown): boolean {
   return error instanceof OopsError && error.httpStatus < 500;
 }
 
+function isNotFoundError(error: unknown): boolean {
+  if (error instanceof OopsError) {
+    return error.httpStatus === 404;
+  }
+  if (error instanceof HttpException) {
+    return error.getStatus() === 404;
+  }
+  return (error as { status?: unknown } | null)?.status === 404;
+}
+
 /** What the request-entry log writes about a payload by default: sizes only, no keys and no values. */
 export interface PayloadSummary {
   /** Number of top-level keys (object) or items (array). */
   topLevelKeys: number;
-  /** Length of the payload's JSON form (byte length for binary); `null` when it cannot be serialized. */
+  /** Length of the payload's JSON form (byte length for binary); `null` when unserializable or measured via `wireBytes`. */
   payloadLength: number | null;
+  /** HTTP `Content-Length` wire byte count when used in place of re-serializing `req.body` via `JSON.stringify`. */
+  wireBytes?: number;
+}
+
+function countTopLevelKeys(value: unknown): number {
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return 0;
+  }
+  if (Array.isArray(value)) {
+    return value.length;
+  }
+  if (typeof value === 'object' && value !== null) {
+    return Object.keys(value).length;
+  }
+  return 0;
+}
+
+function parseContentLength(raw: string | string[] | undefined): number | null {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function snapshotHeaders(headers: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    copy[key] = Array.isArray(value) ? [...value] : value;
+  }
+  return copy;
+}
+
+function summarizeHttpBodyAtEntry(
+  rawBody: unknown,
+  contentLengthHeader: string | string[] | undefined,
+): PayloadSummary {
+  if (rawBody instanceof ArrayBuffer || ArrayBuffer.isView(rawBody)) {
+    return { topLevelKeys: 0, payloadLength: rawBody.byteLength };
+  }
+  const contentLength = parseContentLength(contentLengthHeader);
+  if (contentLength !== null) {
+    // 单独以 wireBytes 记录 Content-Length（网络字节数，含未解析的 multipart 上传 / 多字节 UTF-8 / 传输压缩），不与 JSON UTF-16 长度混用
+    return { topLevelKeys: countTopLevelKeys(rawBody), payloadLength: null, wireBytes: contentLength };
+  }
+  if (rawBody === undefined) {
+    // 保留与原 summarizePayload(req.body ?? {}) 一致的输出，避免无 body 且无 Content-Length 的 GET/DELETE 调 JSON.stringify
+    return { topLevelKeys: 0, payloadLength: 2 };
+  }
+  return summarizePayload(rawBody);
 }
 
 function summarizePayload(value: unknown): PayloadSummary {
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
     return { topLevelKeys: 0, payloadLength: value.byteLength };
   }
-  const topLevelKeys = Array.isArray(value)
-    ? value.length
-    : typeof value === 'object' && value !== null
-      ? Object.keys(value).length
-      : 0;
+  const topLevelKeys = countTopLevelKeys(value);
   try {
     // JSON.stringify returns undefined (not a string) for values such as `undefined` or a bare function
     const json = JSON.stringify(value) as string | undefined;
@@ -71,13 +129,16 @@ export class LoggerInterceptor implements NestInterceptor {
 
   constructor(private readonly options: LoggerInterceptorOptions = {}) {}
 
+  private shouldLogPayloadValues(): boolean {
+    return this.options.logPayloadValues ?? SysEnv.LOG_REQUEST_PAYLOADS;
+  }
+
   /**
    * The only place a request or RPC payload is turned into something loggable: a summary unless the application
    * explicitly asked for values.
    */
   private payloadForLog(value: unknown): LogSafePayloadValue | PayloadSummary {
-    const includeValues = this.options.logPayloadValues ?? SysEnv.LOG_REQUEST_PAYLOADS;
-    return includeValues ? normalizePayloadForLog(value) : summarizePayload(value);
+    return this.shouldLogPayloadValues() ? normalizePayloadForLog(value) : summarizePayload(value);
   }
 
   public intercept(ctx: ExecutionContext, next: CallHandler): Observable<unknown> | Promise<Observable<unknown>> {
@@ -113,8 +174,10 @@ export class LoggerInterceptor implements NestInterceptor {
         headers?: Record<string, unknown>;
       };
       const wsUa = wsReq.headers?.['user-agent'];
-      this.logger
-        .debug`-> (subscription) #${ctx.getClass().name}.${handlerName} ua=${wsUa} headers=${maskWsHeaders(wsReq.headers)}`;
+      if (this.logger.isEnabledFor('debug')) {
+        this.logger
+          .debug`-> (subscription) #${ctx.getClass().name}.${handlerName} ua=${wsUa} headers=${maskWsHeaders(wsReq.headers)}`;
+      }
       const result = next.handle();
       const rawResult: unknown = result;
       let constructorName = typeof rawResult;
@@ -153,35 +216,45 @@ export class LoggerInterceptor implements NestInterceptor {
     const route = requestRouteForLog(req);
     nameOwnServerSpanByRoute(req);
 
-    const body = this.payloadForLog(req.body ?? {});
+    // Express 的 req.ips 是每次读取都会重算 proxyaddr.all() 的 getter，入口只读一次并浅拷贝复用。
+    const rawIps = req.ips;
     // 获取客户端真实 IP：优先使用 Cloudflare cf-connecting-ip，其次 x-forwarded-for，最后 req.ip
     const cfConnectingIp = req.headers['cf-connecting-ip'];
     const realIp =
-      typeof cfConnectingIp === 'string' ? cfConnectingIp : (req.headers['x-forwarded-for'] ?? req.ip ?? req.ips[0]);
+      typeof cfConnectingIp === 'string' ? cfConnectingIp : (req.headers['x-forwarded-for'] ?? req.ip ?? rawIps[0]);
     const ipAddress = Array.isArray(realIp) ? realIp.at(0) : realIp;
 
     // CF-Ray 用于 Cloudflare 日志追踪
     const cfRay = req.headers['cf-ray'];
-    const info = {
+    // 入口阶段捕获一致的客户端入参元数据（headers / queryKeys / ips / hostname / body 摘要），
+    // 有 Content-Length 或无 body 时 O(1) 完成（零 JSON.stringify）；高开销的 headers HMAC 脱敏推迟到非 404 异常分支。
+    const entryHeaders = snapshotHeaders(req.headers);
+    const entryQueryKeys = Object.keys(req.query);
+    const entryIps = Array.isArray(rawIps) ? [...rawIps] : rawIps;
+    const entryHostname = req.hostname;
+    const entryBodySummary: LogSafePayloadValue | PayloadSummary = this.shouldLogPayloadValues()
+      ? normalizePayloadForLog(req.body ?? {})
+      : summarizeHttpBodyAtEntry(req.body, req.headers['content-length']);
+    const buildErrorInfo = () => ({
       // 路由模板（未匹配时为去掉查询串的路径）；路径参数的值不写，参数名已在模板里
       path: route,
-      body,
+      body: entryBodySummary,
       // 查询串只写参数名，值可能是凭据
-      queryKeys: Object.keys(req.query),
-      headers: normalizeHeadersForLog(req.headers),
+      queryKeys: entryQueryKeys,
+      headers: normalizeHeadersForLog(entryHeaders),
       /*
             raw: req.raw,
             id: req.id,
             */
       ip: ipAddress !== '::1' ? ipAddress?.replace(/:\d+$/, '') : ipAddress,
       // parsedIp: ip.toBuffer(req.ip).toString('utf8'),
-      ips: req.ips,
-      hostname: req.hostname,
+      ips: entryIps,
+      hostname: entryHostname,
       // isMobile: req.isMobile,
       // sessionID: req.sessionID,
       // signedCookies: req.signedCookies,
       // session: req.session,
-    };
+    });
 
     const uid = req.user?.uid;
     // handler.name 在 OpenTelemetry 插件下可能为空字符串或被覆盖
@@ -212,9 +285,12 @@ export class LoggerInterceptor implements NestInterceptor {
           }
         }),
         catchError((e) => {
-          const skipNotFound = (e as { status?: number }).status !== 404;
-          if (skipNotFound) {
-            this.logger.warning`${TAG} ${info}: ${e}`;
+          if (!isNotFoundError(e)) {
+            try {
+              this.logger.warning`${TAG} ${buildErrorInfo()}: ${e}`;
+            } catch (logError) {
+              this.logger.warning`${TAG} failed to build error log context (${logError}): ${e}`;
+            }
           }
           throw e;
         }),
@@ -247,8 +323,12 @@ export class LoggerInterceptor implements NestInterceptor {
     const traceId = this.extractGrpcTraceId(rpcContext);
 
     return RequestContext.run({ traceId, userId: null }, () => {
-      const logSafeData = this.payloadForLog(data);
-      this.logger.debug`-> ${TAG} call... data=${logSafeData}`;
+      // 仅在 debug 级别启用时同步快照入参摘要/脱敏：既避免非 debug 环境白跑 JSON.stringify，
+      // 又防止缓冲 sink 延迟求值把 handler 原地修改后的 data 记成入参。
+      if (this.logger.isEnabledFor('debug')) {
+        const logSafeData = this.payloadForLog(data);
+        this.logger.debug`-> ${TAG} call... data=${logSafeData}`;
+      }
 
       const now = Date.now();
       return next.handle().pipe(
