@@ -97,22 +97,27 @@ tests:
     covers: [M1]
     slice: S1
     negative: true
-    check: "假的 sdk.shutdown() 拋出時，__otelFlush 的結果是失敗。把失敗改回成功結束，這條必須變紅。"
+    check: "測試呼叫 flushOtel()，不呼叫別的入口。假的 sdk.shutdown() 拋出時，結果是失敗。把失敗改回成功結束，這條必須變紅。"
   - id: T2
     covers: [M1]
     slice: S1
     negative: false
-    check: "假的 sdk.shutdown() 正常結束時，__otelFlush 的結果是成功。"
+    check: "測試呼叫 flushOtel()。假的 sdk.shutdown() 正常結束時，結果是成功。"
   - id: T3
     covers: [M1]
     slice: S1
     negative: true
-    check: "失敗那次仍寫出含 reason 的錯誤日誌。拿掉這條日誌，測試必須變紅。"
+    check: "測試呼叫 flushOtel()。失敗那次仍寫出含 reason 的錯誤日誌。拿掉這條日誌，測試必須變紅。"
   - id: T4
     covers: [M1]
     slice: S1
     negative: true
-    check: "OTLP 指到 127.0.0.1 上沒有程序聽的埠，產生並結束一個 span，再呼叫 flush。結果是失敗。把這次失敗改成成功，測試必須變紅。這不是假的 shutdown。"
+    check: "測試呼叫 flushOtel()。OTLP 指到 127.0.0.1 上沒有程序聽的埠，產生並結束一個 span。結果是失敗。把這次失敗改成成功，測試必須變紅。這不是假的 shutdown。"
+  - id: T5
+    covers: [M1]
+    slice: S1
+    negative: true
+    check: "__otelFlush 就是 flushOtel。同一輪 shutdown 拋出時，兩個入口的結果都是失敗，而且 reason 相同。讓其中一個仍成功結束，這條必須變紅。"
 slices:
   - id: S1
     phase: P1
