@@ -84,7 +84,6 @@ class InviteController {
 @Module({ controllers: [InviteController] })
 class FixtureModule {}
 
-// eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- @nestjs/common declares NestApplicationContextOptions as a class rather than an interface
 const app = await NestFactory.create(FixtureModule, {
   logger: new LogtapeNestLogger(),
 });

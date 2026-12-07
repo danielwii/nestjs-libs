@@ -492,7 +492,6 @@ export async function bootstrap(
 
   // --- 创建应用 ---
   await configureLogging(logLevel);
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- @nestjs/common declares NestApplicationContextOptions as a class rather than an interface
   const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), {
     logger: new LogtapeNestLogger(),
   });
