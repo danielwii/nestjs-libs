@@ -23,7 +23,7 @@ priority:
   revisit: "下一個依賴這次 flush 判斷 STG trace 有沒有送出的 calo-voice 發布之前"
 efforts:
   open: false
-  note: "未估。規格與經獨立複核的盤點都還沒有，依 VER-08 先不給故事點。"
+  note: "未估。呼叫端契約與盤點尚未收斂，依 VER-08 先不給故事點。規格檔已經存在。"
 depends_on:
   - ref: CALO-SPEC-101
     scope: "只承接它已記錄的已知問題：失敗不能看起來像成功。5 秒上限仍歸 calo-voice，不在本規格。"
@@ -55,9 +55,12 @@ alternatives: |
   不選只重新拋出：現有成功路徑的 await 外面還有 catch，拋出後會再 flush 一次，而且舊的 Promise<void> 轉型仍然編譯得過，失敗只在執行時出現。
   不選維持只寫日誌：那就是現在的問題。
 design: |
-  呼叫端 <- __otelFlush 的型別化結果 <- sdk.shutdown()
-  失敗時仍寫一條帶錯誤訊息的錯誤日誌，並且返回值明確是失敗。成功才表示 sdk.shutdown() 沒有拋出。
-  具體欄位名在實作時定，不在這份 Proposal 鎖死字串。不變的是：失敗與成功不是同一個返回結果。
+  支援的取得方式是匯出函式，不是把 globalThis 轉成 () => Promise<void>。
+  export type OtelFlushResult = { readonly ok: true } | { readonly ok: false; readonly reason: string }
+  export function flushOtel(): Promise<OtelFlushResult>
+  呼叫端寫 const result = await flushOtel()，只有 result.ok 為 true 才能走成功分支。
+  (globalThis as Record<string, unknown>).__otelFlush as (() => Promise<void>) 仍可編譯，所以不是支援的取得方式。每個仍這樣寫的呼叫端都要改成 import flushOtel。nestjs-libs 先提供匯出；呼叫端所在倉庫負責改自己的呼叫。
+  失敗時仍寫一條帶 reason 的錯誤日誌。ok: true 只表示 sdk.shutdown() 沒有拋出，不表示 Langfuse 或 OTLP 已送達。
 architecture_review:
   readers_writers:
     - target: "instrument.ts shutdown / __otelFlush"
@@ -105,6 +108,11 @@ tests:
     slice: S1
     negative: true
     check: "失敗那次仍寫出含錯誤訊息的錯誤日誌。拿掉這條日誌，測試必須變紅。"
+  - id: T4
+    covers: [M1]
+    slice: S2
+    negative: true
+    check: "測試 import flushOtel，不使用 Promise<void> 轉型。sdk.shutdown() 拋出時，只在 result.ok 為 true 才記錄成功的呼叫端不得記錄成功。把失敗結果改成 ok: true，這條必須變紅。"
 slices:
   - id: S1
     phase: P1
@@ -128,10 +136,10 @@ slices:
     impl_paths: []
     condition: null
     depends_on: [S1]
-    note: "未估點。Ready 前的設計收斂：共享結果型別、具 SHA 的呼叫端盤點、切換順序，以及真實入口失敗時呼叫端不再報成功。舊的 () => Promise<void> 轉型仍可編譯，不算做完。"
+    note: "未估點。取得方式、盤點與驗收已寫在本規格。calo-voice 不在這台機器，盤點不完整，不能標 Ready。真實 Langfuse 或 OTLP 拒絕是否傳到 flushOtel 尚未實測。"
     tasks:
       - id: S2.1
-        text: 把呼叫端切換與失敗驗收寫進交付承諾，不只測 producer
+        text: 呼叫端改 import flushOtel，並在失敗結果時不走成功分支
         requirements: [R1]
         done: false
 destinations: []
@@ -145,11 +153,31 @@ verdicts:
     date: 2026-12-07
     src: "mesh:e77f3704-7731-59f9-8fb3-54793cbe4d7a"
     summary: "Proposal 方向成立，尚不能直接開發。呼叫端契約未成為完整交付承諾。"
+  - scope: all
+    step: review
+    status: CONDITIONAL
+    condition: "Ready 前必須補齊共享結果的取得方式、具 SHA 的完整呼叫端盤點，以及真實入口失敗時呼叫端不再報成功的驗收。S2 只記錄缺口還不夠。"
+    sha: c48511f337c59daaa53d8f7ad485bdb376bb43d2
+    reviewer: skills/review-runner
+    date: 2026-12-07
+    src: "mesh:a52c3d44-b5f3-59ae-917d-bc6be372316f"
+    summary: "維持 CONDITIONAL。S2 記錄了缺口，尚未完成呼叫端契約與驗收。"
 ---
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 
-狀態：Proposal。skills/review-runner 對 4154ab84be4e61de3c58cf8c20d5adeed20ff98f 回 review: CONDITIONAL。尚未 Ready，沒有故事點。
+狀態：Proposal。skills/review-runner 對 c48511f337c59daaa53d8f7ad485bdb376bb43d2 回 review: CONDITIONAL。尚未 Ready，沒有故事點。
+
+## 呼叫端盤點
+
+以下是 2026-12-07 本機讀到的呼叫，SHA 是該工作樹 HEAD，不是各倉庫的 origin/main。都是把 globalThis 編成 () => Promise<void> 或寫入 __otelFlush。
+
+- danielwii/nestjs-libs instrument.ts，分支 spec/libs-spec-002-otel-flush，c48511f337c59daaa53d8f7ad485bdb376bb43d2，定義端。
+- calo-agents dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92，libs/instrument.ts:382。
+- calo-agents-bump chore/bump-libs-contract 9782c06bff643361b41c36f05c1b8ed742d121de：chat-run.command.ts:454 與 :463，libs/instrument.ts:382。
+- calo-server dev 7d2b830bf42343a20d6b70fd5bf756f910fd8874：libs/instrument.ts:382。
+- calo-server-grpc-boundary fix/grpc-microservice-boundary 7df0242e5e61a43155fbbd9ef7fcad44a857324d：libs/instrument.ts:382。
+- calo-voice 不在這台機器，沒有 SHA。#791 說的呼叫端成功日誌仍只是相關，沒有在程式裡核到。
 
 位置：仍放 `docs/specs`。`.gitignore` 不再忽略 `docs/specs/`，其餘 `docs/` 維持不進 Git。理由：規格要能推上去審；把整份文件目錄都放進來沒有必要。
 
