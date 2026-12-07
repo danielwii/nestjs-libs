@@ -7,6 +7,8 @@
  */
 
 import {
+  bindOtelFlush,
+  flushOtel,
   isDefaultLangfuseLlmScope,
   isFullStackExtraScope,
   resolveAiSdkOtelMissingDependencyDiagnostic,
@@ -212,5 +214,37 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
     expect(result.sawByteExpansion).toBe(false);
     // OpenRouter HTTP request body encodes 4 * 1.5MB as base64 (~8MB), far below the 76.9M-char byte-indexed expansion
     expect(result.maxStringifyLen).toBeLessThan(15_000_000);
+  });
+});
+
+describe('flushOtel', () => {
+  it('returns failure when shutdown throws, and success when it does not', async () => {
+    const failures: string[] = [];
+    bindOtelFlush(
+      () => Promise.reject(new Error('connect ECONNREFUSED 127.0.0.1:9')),
+      (reason) => failures.push(reason),
+    );
+    const failed = await flushOtel();
+    expect(failed).toEqual({ ok: false, reason: 'connect ECONNREFUSED 127.0.0.1:9' });
+    expect(failures).toEqual(['connect ECONNREFUSED 127.0.0.1:9']);
+
+    bindOtelFlush(
+      () => Promise.resolve(),
+      () => failures.push('should-not-log'),
+    );
+    await expect(flushOtel()).resolves.toEqual({ ok: true });
+    expect(failures).toEqual(['connect ECONNREFUSED 127.0.0.1:9']);
+  });
+
+  it('uses the same function for __otelFlush', async () => {
+    bindOtelFlush(
+      () => Promise.reject(new Error('same-failure')),
+      () => {},
+    );
+    expect((globalThis as { __otelFlush?: unknown }).__otelFlush).toBe(flushOtel);
+    const fromExport = await flushOtel();
+    const fromGlobal = await (globalThis as unknown as { __otelFlush: typeof flushOtel }).__otelFlush();
+    expect(fromGlobal).toEqual(fromExport);
+    expect(fromGlobal).toEqual({ ok: false, reason: 'same-failure' });
   });
 });

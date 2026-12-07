@@ -62,6 +62,8 @@ import {
 import { configureLogging } from '@app/nest/logging';
 
 import {
+  bindOtelFlush,
+  flushOtel,
   isDefaultLangfuseLlmScope,
   isFullStackExtraScope,
   resolveAiSdkOtelMissingDependencyDiagnostic,
@@ -77,6 +79,9 @@ import { NodeSDK } from '@opentelemetry/sdk-node';
 import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
 
 import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
+
+export { flushOtel };
+export type { OtelFlushResult } from './instrument-helpers';
 
 dotenvConfig({ path: '.env.local', override: false, ignore: ['MISSING_ENV_FILE'] });
 dotenvConfig({ path: '.env', override: false, ignore: ['MISSING_ENV_FILE'] });
@@ -344,20 +349,15 @@ function bootstrapOtel(langfuseProcessor: unknown | null, otlpProcessor: unknown
     return;
   }
 
-  const shutdown = async () => {
-    try {
-      await sdk.shutdown();
-      otelLogger.debug`${'shutdown complete'}`;
-    } catch (error) {
-      otelLogger.error`${`shutdown failed: ${error instanceof Error ? error.message : String(error)}`}`;
-    }
-  };
+  bindOtelFlush(
+    () => sdk.shutdown(),
+    (reason) => {
+      otelLogger.error`${`shutdown failed: ${reason}`}`;
+    },
+  );
 
-  process.once('SIGTERM', () => void shutdown());
-  process.once('beforeExit', () => void shutdown());
-
-  // CLI 需要在 process.exit() 前调用此方法确保 spans 发送到 Langfuse
-  (globalThis as Record<string, unknown>).__otelFlush = shutdown;
+  process.once('SIGTERM', () => void flushOtel());
+  process.once('beforeExit', () => void flushOtel());
 }
 
 // ==================== Bootstrap ====================

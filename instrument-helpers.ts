@@ -1,10 +1,40 @@
 /**
- * Pure helpers shared by `instrument.ts` and `instrument.spec.ts`.
+ * Helpers shared by `instrument.ts` and `instrument.spec.ts`.
  *
- * Kept in a side-effect-free module so the spec can import directly — the main
- * `instrument.ts` runs Sentry/NodeSDK bootstrap on import and is not safe to
- * load from tests.
+ * The flush binder keeps process state. The other helpers are pure.
+ * This module does not start the SDK, so tests can import it directly.
  */
+
+/** `ok: true` means `sdk.shutdown()` did not throw. It does not mean Langfuse or OTLP delivered the spans. */
+export type OtelFlushResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
+type OtelShutdown = () => Promise<void>;
+type OtelFlushFailureLog = (reason: string) => void;
+
+let otelShutdown: OtelShutdown | null = null;
+let logOtelFlushFailure: OtelFlushFailureLog = () => {};
+
+export function bindOtelFlush(shutdown: OtelShutdown, logFailure: OtelFlushFailureLog): void {
+  otelShutdown = shutdown;
+  logOtelFlushFailure = logFailure;
+  (globalThis as { __otelFlush?: typeof flushOtel }).__otelFlush = flushOtel;
+}
+
+export async function flushOtel(): Promise<OtelFlushResult> {
+  if (!otelShutdown) {
+    const reason = 'otel sdk is not started';
+    logOtelFlushFailure(reason);
+    return { ok: false, reason };
+  }
+  try {
+    await otelShutdown();
+    return { ok: true };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    logOtelFlushFailure(reason);
+    return { ok: false, reason };
+  }
+}
 
 /**
  * Span scope matchers that are not default LLM telemetry but remain useful for
