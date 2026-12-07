@@ -44,12 +44,12 @@ problem:
 evidence:
   baselines:
     - repo: danielwii/nestjs-libs
-      ref: "工作樹 instrument.ts shutdown，尚未提交"
+      ref: "4154ab84be4e61de3c58cf8c20d5adeed20ff98f instrument.ts shutdown"
   notes: |
-    - 已核對 nestjs-libs instrument.ts：shutdown 在 sdk.shutdown() 失敗時 otelLogger.error 記下訊息，不把錯誤傳出去；__otelFlush 就是這個函式。
-    - 已核對本機 calo-agents chat-run.command.ts：成功路徑 await flush() 後 process.exit(0)；呼叫端把函式編成 () => Promise<void>。
+    - 已核對的程式事實指向 4154ab84be4e61de3c58cf8c20d5adeed20ff98f：instrument.ts 的 shutdown 在 sdk.shutdown() 失敗時 otelLogger.error 記下訊息，不把錯誤傳出去；__otelFlush 就是這個函式。
+    - 已核對本機 calo-agents chat-run.command.ts：成功路徑 await flush() 後 process.exit(0)；呼叫端把函式編成 () => Promise<void>。這個檔不在上述 SHA 裡。
     - calo-contract #791（已合併）寫：Langfuse 主機失敗（例如 STG 404）或斷網時，這個 catch 會讓呼叫端的 otel_flush 日誌仍報成功。本機沒有 calo-voice 工作樹，那句日誌還沒在呼叫端程式裡核到，所以只說相關，不說已找到那條日誌。
-    - spec_header.py next-id 對 docs/specs 印出 SKILLS-SPEC-001，因為 origin/main 沒有這份規格（docs/ 原先整目錄被忽略）。本號沿用本機索引的 LIBS-SPEC-002，推上去之前若撞號再改。
+    - 2026-12-07 skills/review-runner 對 4154ab84be4e61de3c58cf8c20d5adeed20ff98f 回 review: CONDITIONAL。方向成立，尚不能直接開發。
 alternatives: |
   選用：失敗是返回值的一部分，型別不再是 Promise<void>。呼叫端必須改掉 Promise<void> 轉型，不能只靠執行時丟出的例外。
   不選只重新拋出：現有成功路徑的 await 外面還有 catch，拋出後會再 flush 一次，而且舊的 Promise<void> 轉型仍然編譯得過，失敗只在執行時出現。
@@ -114,19 +114,42 @@ slices:
     impl_paths: ["instrument.ts"]
     condition: null
     depends_on: []
-    note: "未估點。呼叫端盤點尚未涵蓋沒有工作樹的 calo-voice。"
+    note: "未估點。只覆蓋 producer。呼叫端切換在 S2，Ready 前必須做完。"
     tasks:
       - id: S1.1
         text: 讓 __otelFlush 的失敗結果與成功結果不同，並保留失敗日誌
         requirements: [R1]
         done: false
+  - id: S2
+    phase: P1
+    kind: core
+    stage: Proposal
+    merge_mode: auto
+    impl_paths: []
+    condition: null
+    depends_on: [S1]
+    note: "未估點。Ready 前的設計收斂：共享結果型別、具 SHA 的呼叫端盤點、切換順序，以及真實入口失敗時呼叫端不再報成功。舊的 () => Promise<void> 轉型仍可編譯，不算做完。"
+    tasks:
+      - id: S2.1
+        text: 把呼叫端切換與失敗驗收寫進交付承諾，不只測 producer
+        requirements: [R1]
+        done: false
 destinations: []
-verdicts: []
+verdicts:
+  - scope: all
+    step: review
+    status: CONDITIONAL
+    condition: "Ready 前必須補齊可編譯的共享結果型別、具 SHA 的呼叫端盤點、切換責任，以及真實入口失敗時呼叫端不再報成功的驗收。只有 producer 的假 SDK 測試不够。"
+    sha: 4154ab84be4e61de3c58cf8c20d5adeed20ff98f
+    reviewer: skills/review-runner
+    date: 2026-12-07
+    src: "mesh:e77f3704-7731-59f9-8fb3-54793cbe4d7a"
+    summary: "Proposal 方向成立，尚不能直接開發。呼叫端契約未成為完整交付承諾。"
 ---
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 
-狀態：Proposal。還沒送審，沒有 SHA，沒有故事點。
+狀態：Proposal。skills/review-runner 對 4154ab84be4e61de3c58cf8c20d5adeed20ff98f 回 review: CONDITIONAL。尚未 Ready，沒有故事點。
 
 位置：仍放 `docs/specs`。`.gitignore` 不再忽略 `docs/specs/`，其餘 `docs/` 維持不進 Git。理由：規格要能推上去審；把整份文件目錄都放進來沒有必要。
 
