@@ -10,7 +10,7 @@ author:
   session: m3/s-01a2512e-91e9-76d8-9c91-21fc9899aaf2
 mode: full
 current_step: null
-status: Proposal
+status: Ready
 proposal_stage: Proposal
 serves: nestjs-libs 的追蹤關閉契約。calo-voice 已在 STG 使用這份函式；匯出失敗必須讓呼叫端看得出來。
 priority:
@@ -122,7 +122,7 @@ slices:
   - id: S1
     phase: P1
     kind: core
-    stage: Proposal
+    stage: Ready
     merge_mode: auto
     impl_paths: ["instrument.ts"]
     condition: null
@@ -172,6 +172,15 @@ verdicts:
     date: 2026-12-07
     src: "mesh:67d4e8c9-f2e6-4338-be52-738dbedd0265"
     summary: "PASS。T1 到 T5 已寫明入口。這張 PASS 不是 Ready，測試還沒跑。"
+  - scope: all
+    step: review
+    status: PASS
+    condition: null
+    sha: bde62c102a877077fcd795847bc0c516a31bb969
+    reviewer: skills/review-runner
+    date: 2026-12-07
+    src: "mesh:4e7e5863-329b-4bb3-b2d7-206933abceb4"
+    summary: "PASS。現狀事實表已在。這張 PASS 本身不是 Ready。"
 ---
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
