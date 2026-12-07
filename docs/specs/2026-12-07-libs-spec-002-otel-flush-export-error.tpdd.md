@@ -127,7 +127,7 @@ slices:
     impl_paths: ["instrument.ts"]
     condition: null
     depends_on: []
-    note: "2 點。只覆蓋 libs 的結果契約。呼叫端切換不在本規格。尚未 Ready。"
+    note: "2 點。只覆蓋 libs 的結果契約。呼叫端切換不在本規格。"
     tasks:
       - id: S1.1
         text: 讓 __otelFlush 的失敗結果與成功結果不同，並保留失敗日誌
@@ -178,11 +178,36 @@ verdicts:
 
 狀態：Proposal。skills/review-runner 對 1cbb374942147552b3bfb105aae8668f0246f60c 回 review: PASS。審查寫明這張 PASS 不是 Ready。S1.1 估 2 點。尚未 Ready。
 
+## 現狀事實
+
+| 事實 | 位置 | 基線 | probe |
+| --- | --- | --- | --- |
+| shutdown 拋出後仍讓呼叫成功結束 | instrument.ts#shutdown failed | origin/main a2752b0b047389a64cc8eff34ec86f6953fa0517 | 127.0.0.1:9 連線被拒，__otelFlush 仍 resolved，8598 毫秒 |
+| 同一個函式寫入 global | instrument.ts#__otelFlush | origin/main a2752b0b047389a64cc8eff34ec86f6953fa0517 | 同上 |
+
+## 需求條目
+
+<!-- spec-header:tables begin (generated: spec_header.py tables --write) -->
+
+| Phase | Goal | Not in phase | Points | Status |
+| --- | --- | --- | --- | --- |
+| P1 | 匯出失敗時，libs 的 flush 結果是失敗，不再以成功結束 | calo-voice 的 5 秒上限 | 2 | planned |
+
+| ID | 需求 | Level | State／Phase | Revisit／Reason | 出處 | 誰做 | 場景 | 為什麼 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 | sdk.shutdown() 失敗時，__otelFlush 不得以成功結束 | Must | phase P1 | — | calo-contract #791；本機 instrument.ts 與 calo-agents chat-run.command.ts | code | STG Langfuse 返回錯誤或網路中斷，程序要關閉並送出尚未匯出的 span | 現在 Promise 會成功結束，成功路徑接著就退出，事後看不出這批 trace 沒送出 |
+
+<!-- spec-header:tables end -->
+
 ## 判斷
 
 shutdown 拋出，結果是失敗，並寫一條帶 reason 的錯誤日誌。shutdown 沒有拋出，結果是成功。成功只表示這次呼叫沒有拋出，不表示 Langfuse 或 OTLP 已送達。
 
 舊的 __otelFlush 仍指到同一個函式。把它編成 () => Promise<void> 還能編譯，但那不是支援的取得方式。拿掉這個 global 要等下游 Task 都改完，不在本規格。
+
+## 去向
+
+呼叫端切換不在本規格。去向是 CALO-VOICE-OTEL-FLUSH-CALLER 與 CALO-AGENTS-OTEL-FLUSH-CALLER。calo-agents-bump 還沒有 Task ID。
 
 ## 為什麼沒有 S2
 
@@ -190,7 +215,7 @@ S2 不留在本規格。本規格不能替別的倉庫許諾改動。呼叫端�
 
 ## 下游依賴
 
-以下是讀到的呼叫，不是本規格要改的地方。SHA 是當時的工作樹或 GitHub 提交，不是各倉庫的 origin/main。沒有 Task ID 的，不在這裡編。
+以下是讀到的呼叫，不是本規格要改的地方。搜尋命令是 rg __otelFlush，排除 node_modules 與 md。SHA 是當時的工作樹或 GitHub 提交，不是各倉庫的 origin/main。沒有 Task ID 的，不在這裡編。本規格不改這些呼叫。
 
 - calo-voice，MeetMissionAI/calo-voice dev 7a06a27d3b3b02e655844918aa35c902c4980cf3，src/otel-flush.ts:31 與 :35。Task CALO-VOICE-OTEL-FLUSH-CALLER，BLOCKED，等 libs 新版。負責人 calo/voice-designer。
 - calo-agents 本機 dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92。libs/instrument.ts:382 只是寫入，不是命令呼叫。Task CALO-AGENTS-OTEL-FLUSH-CALLER，BLOCKED，calo/designer 持有。行號是這台工作樹的，不是 origin/dev。
