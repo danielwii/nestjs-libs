@@ -177,14 +177,14 @@ verdicts:
 - calo-agents-bump chore/bump-libs-contract 9782c06bff643361b41c36f05c1b8ed742d121de：chat-run.command.ts:454 與 :463，libs/instrument.ts:382。
 - calo-server dev 7d2b830bf42343a20d6b70fd5bf756f910fd8874：libs/instrument.ts:382。
 - calo-server-grpc-boundary fix/grpc-microservice-boundary 7df0242e5e61a43155fbbd9ef7fcad44a857324d：libs/instrument.ts:382。
-- calo-voice 在 GitHub MeetMissionAI/calo-voice 的預設分支 dev，提交 7a06a27d3b3b02e655844918aa35c902c4980cf3，檔案 src/otel-flush.ts。這台沒有工作樹，SHA 來自 GitHub API，不是本機 checkout。它包住 __otelFlush，並寫明自己不拋錯。#791 說的成功日誌仍只是相關，沒有在該檔裡核到那句日誌。
+- calo-voice 在 GitHub MeetMissionAI/calo-voice 的預設分支 dev，提交 7a06a27d3b3b02e655844918aa35c902c4980cf3，檔案 src/otel-flush.ts。這台沒有工作樹，SHA 來自 GitHub API。第 31 行把 flush 編成 done，沒超時就在第 35 行記 stage otel_flush。libs 回傳失敗後要由 calo-voice 改成看結果。這是下游依賴，Task CALO-VOICE-OTEL-FLUSH-CALLER，目前 BLOCKED，等 libs 新版；負責人 calo/voice-designer，之後派 voice-developer。nestjs-libs 不改那個倉庫。
 
 位置：仍放 `docs/specs`。`.gitignore` 不再忽略 `docs/specs/`，其餘 `docs/` 維持不進 Git。理由：規格要能推上去審；把整份文件目錄都放進來沒有必要。
 
 ## 真實 exporter 失敗怎麼驗
 
-在 nestjs-libs 本機跑，不在 STG。把 OTLP 或 Langfuse 的位址指到 127.0.0.1 上沒有程序聽的埠，呼叫 flushOtel()，不使用 Promise<void> 轉型。只有 result.ok 為 true 才可記錄成功。exporter 拒絕時不得記錄成功。誰跑：nestjs-libs/architect，在 export 落地後的本機測試。現在 flushOtel 還沒實作，所以這次修訂只寫方法，沒有通過結果。
+修正前的紅燈已在本機跑過，不是 STG。程式與 origin/main a2752b0b047389a64cc8eff34ec86f6953fa0517 的 instrument.ts 相同。OTLP 指到 http://127.0.0.1:9/v1/traces，該埠連線被拒。產生並結束 span red-baseline，traceId ae831c7104cd91b41ebce3c8f1770bb0。匯出器收到這個 span，重試超過剩餘時間，shutdown 記 shutdown failed: connect ECONNREFUSED 127.0.0.1:9。__otelFlush 仍 resolved，耗時 8598 毫秒，沒有拋出。所以現況是匯出失敗，呼叫端仍會把這次關閉當成成功。這不是修正後的通過結果。flushOtel 落地後，同一種未聽埠必須改成呼叫端不再把失敗當成成功。
 
 ## 還沒定的
 
-欄位名已在 design 寫成 ok 與 reason，不再留到實作才定。真實 exporter 拒絕是否傳到 flushOtel，要等上面的本機測試跑過才算驗到。
+欄位名已在 design 寫成 ok 與 reason，不再留到實作才定。下一輪送審前，先等 review-runner 一次列全 Ready 還差什麼。
