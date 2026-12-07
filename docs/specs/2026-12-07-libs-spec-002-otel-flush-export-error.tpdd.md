@@ -23,7 +23,7 @@ priority:
   revisit: "下一個依賴這次 flush 判斷 STG trace 有沒有送出的 calo-voice 發布之前"
 efforts:
   open: false
-  note: "未估。本規格只留 libs。呼叫端切換不在這裡交付，依 VER-08 先不給故事點。"
+  note: "S1.1 為 2。對照：nestjs-libs 沒有已估過的舊任務。不是 1，因為要加結果型別和真實匯出失敗測試。不是 3，因為未聽埠已證明 shutdown 會拋出且被吞掉。尚未 Ready。"
 depends_on:
   - ref: CALO-SPEC-101
     scope: "只承接它已記錄的已知問題：失敗不能看起來像成功。5 秒上限仍歸 calo-voice，不在本規格。"
@@ -127,10 +127,11 @@ slices:
     impl_paths: ["instrument.ts"]
     condition: null
     depends_on: []
-    note: "未估點。只覆蓋 libs 的結果契約。呼叫端切換不在本規格。"
+    note: "2 點。只覆蓋 libs 的結果契約。呼叫端切換不在本規格。尚未 Ready。"
     tasks:
       - id: S1.1
         text: 讓 __otelFlush 的失敗結果與成功結果不同，並保留失敗日誌
+        points: 2
         requirements: [R1]
         done: false
 destinations: []
@@ -153,11 +154,29 @@ verdicts:
     date: 2026-12-07
     src: "mesh:a52c3d44-b5f3-59ae-917d-bc6be372316f"
     summary: "維持 CONDITIONAL。S2 記錄了缺口，尚未完成呼叫端契約與驗收。"
+  - scope: all
+    step: review
+    status: CONDITIONAL
+    condition: "測試要寫明從 flushOtel 進入，並與舊 global 共用結果。這不是跨倉交付。"
+    sha: 19da29e4babdf7e271934bd46da995a9b7dd6a6b
+    reviewer: skills/review-runner
+    date: 2026-12-07
+    src: "mesh:27eec9b7-34e7-4f1b-b0a9-b02972db0f93"
+    summary: "維持 CONDITIONAL。沒有新的架構發現。入口驗收尚未寫明。"
+  - scope: all
+    step: review
+    status: PASS
+    condition: null
+    sha: 1cbb374942147552b3bfb105aae8668f0246f60c
+    reviewer: skills/review-runner
+    date: 2026-12-07
+    src: "mesh:67d4e8c9-f2e6-4338-be52-738dbedd0265"
+    summary: "PASS。T1 到 T5 已寫明入口。這張 PASS 不是 Ready，測試還沒跑。"
 ---
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 
-狀態：Proposal。作者在 08028291 跑了 problem、requirement、architecture，沒有 Tier 3。這不是 verdict。尚未 Ready，沒有故事點。
+狀態：Proposal。skills/review-runner 對 1cbb374942147552b3bfb105aae8668f0246f60c 回 review: PASS。審查寫明這張 PASS 不是 Ready。S1.1 估 2 點。尚未 Ready。
 
 ## 判斷
 
