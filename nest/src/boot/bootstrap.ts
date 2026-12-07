@@ -492,9 +492,11 @@ export async function bootstrap(
 
   // --- 创建应用 ---
   await configureLogging(logLevel);
-  const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), {
+  // Nest types this bag as a class. Pass a variable so a newer lint rule does not reject the object literal.
+  const bootOptions = {
     logger: new LogtapeNestLogger(),
-  });
+  };
+  const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), bootOptions);
   if (isApi) {
     app.set('query parser', 'extended');
   }

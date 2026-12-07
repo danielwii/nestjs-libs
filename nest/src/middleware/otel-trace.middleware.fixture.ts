@@ -84,9 +84,11 @@ class InviteController {
 @Module({ controllers: [InviteController] })
 class FixtureModule {}
 
-const app = await NestFactory.create(FixtureModule, {
+// Nest types this bag as a class. Pass a variable so a newer lint rule does not reject the object literal.
+const fixtureOptions = {
   logger: new LogtapeNestLogger(),
-});
+};
+const app = await NestFactory.create(FixtureModule, fixtureOptions);
 app.setGlobalPrefix('api');
 app.use(otelTraceMiddleware);
 app.useGlobalInterceptors(new LoggerInterceptor());
