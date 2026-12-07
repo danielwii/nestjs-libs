@@ -1,4 +1,5 @@
 import { Module, StandardSchemaValidationPipe, ValidationPipe } from '@nestjs/common';
+import { NestApplicationContextOptions } from '@nestjs/common/interfaces/nest-application-context-options.interface.js';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { Transport } from '@nestjs/microservices';
 
@@ -492,10 +493,9 @@ export async function bootstrap(
 
   // --- 创建应用 ---
   await configureLogging(logLevel);
-  // Nest types this bag as a class. Pass a variable so a newer lint rule does not reject the object literal.
-  const bootOptions = {
-    logger: new LogtapeNestLogger(),
-  };
+  // Nest declares this options bag as a class. Construct it so newer lint does not reject a plain object.
+  const bootOptions = new NestApplicationContextOptions();
+  bootOptions.logger = new LogtapeNestLogger();
   const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), bootOptions);
   if (isApi) {
     app.set('query parser', 'extended');

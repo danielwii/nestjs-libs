@@ -17,6 +17,7 @@ import {
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import { NestApplicationContextOptions } from '@nestjs/common/interfaces/nest-application-context-options.interface.js';
 import { NestFactory } from '@nestjs/core';
 
 import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
@@ -84,10 +85,9 @@ class InviteController {
 @Module({ controllers: [InviteController] })
 class FixtureModule {}
 
-// Nest types this bag as a class. Pass a variable so a newer lint rule does not reject the object literal.
-const fixtureOptions = {
-  logger: new LogtapeNestLogger(),
-};
+// Nest declares this options bag as a class. Construct it so newer lint does not reject a plain object.
+const fixtureOptions = new NestApplicationContextOptions();
+fixtureOptions.logger = new LogtapeNestLogger();
 const app = await NestFactory.create(FixtureModule, fixtureOptions);
 app.setGlobalPrefix('api');
 app.use(otelTraceMiddleware);
