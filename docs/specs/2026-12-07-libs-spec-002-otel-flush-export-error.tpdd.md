@@ -158,7 +158,7 @@ S2 不留在本規格。本規格不能替別的倉庫許諾改動。呼叫端�
 以下是讀到的呼叫，不是本規格要改的地方。SHA 是當時的工作樹或 GitHub 提交，不是各倉庫的 origin/main。沒有 Task ID 的，不在這裡編。
 
 - calo-voice，MeetMissionAI/calo-voice dev 7a06a27d3b3b02e655844918aa35c902c4980cf3，src/otel-flush.ts:31 與 :35。Task CALO-VOICE-OTEL-FLUSH-CALLER，BLOCKED，等 libs 新版。負責人 calo/voice-designer。
-- calo-agents dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92，libs/instrument.ts:382。Task 未開。
+- calo-agents 本機 dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92。libs/instrument.ts:382 只是寫入，不是命令呼叫。Task CALO-AGENTS-OTEL-FLUSH-CALLER，BLOCKED，calo/designer 持有。行號是這台工作樹的，不是 origin/dev。
 - calo-agents-bump chore/bump-libs-contract 9782c06bff643361b41c36f05c1b8ed742d121de：chat-run.command.ts:454 與 :463，libs/instrument.ts:382。Task 未開。
 - calo-server dev 7d2b830bf42343a20d6b70fd5bf756f910fd8874：只在 libs/instrument.ts:382 寫入 __otelFlush，沒有命令呼叫端。這是 libs 副本，不是下游切換。
 - calo-server-grpc-boundary fix/grpc-microservice-boundary 7df0242e5e61a43155fbbd9ef7fcad44a857324d：同樣只在 libs/instrument.ts:382 寫入，沒有命令呼叫端。
@@ -171,4 +171,4 @@ S2 不留在本規格。本規格不能替別的倉庫許諾改動。呼叫端�
 
 ## 還沒定的
 
-欄位名已在 design 寫成 ok 與 reason。呼叫端 Task 除了 CALO-VOICE-OTEL-FLUSH-CALLER，其餘還沒有 ID。
+欄位名已在 design 寫成 ok 與 reason。calo-agents-bump 的呼叫端 Task 還沒有 ID。
