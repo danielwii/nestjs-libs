@@ -27,8 +27,10 @@ yarn-error.log*
 .serena/
 git-town.toml
 
-# Local documentation
-docs/
+# Local documentation. TPDD specs must be pushable for review, so only docs/specs is tracked.
+docs/*
+!docs/specs/
+!docs/specs/**
 
 # Local testing
 example/
