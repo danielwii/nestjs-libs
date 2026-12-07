@@ -68,13 +68,13 @@ architecture_review:
       impact: "失敗不再被吞成成功結束"
     - target: "呼叫端把 __otelFlush 編成 () => Promise<void> 的地方"
       role: reader
-      impact: "必須改用新的結果型別；本機已看到 calo-agents，calo-voice 工作樹不在這台機器"
+      impact: "呼叫端改看結果不在本規格。下游依賴表列出位置與 Task。"
   notes: |
     - 判斷和動手分開：這個函式只報告這次關閉送出沒有；呼叫端決定退出碼。
     - 失敗路徑要留下原因。現有錯誤日誌保留，但不能代替呼叫端看得到的失敗。
 phases:
   - id: P1
-    goal: "匯出失敗時，呼叫端不會再把這次關閉當成成功"
+    goal: "匯出失敗時，libs 的 flush 結果是失敗，不再以成功結束"
     not_in_phase: ["calo-voice 的 5 秒上限"]
     status: planned
 requirements:
@@ -107,7 +107,12 @@ tests:
     covers: [M1]
     slice: S1
     negative: true
-    check: "失敗那次仍寫出含錯誤訊息的錯誤日誌。拿掉這條日誌，測試必須變紅。"
+    check: "失敗那次仍寫出含 reason 的錯誤日誌。拿掉這條日誌，測試必須變紅。"
+  - id: T4
+    covers: [M1]
+    slice: S1
+    negative: true
+    check: "OTLP 指到 127.0.0.1 上沒有程序聽的埠，產生並結束一個 span，再呼叫 flush。結果是失敗。把這次失敗改成成功，測試必須變紅。這不是假的 shutdown。"
 slices:
   - id: S1
     phase: P1
@@ -147,7 +152,13 @@ verdicts:
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 
-狀態：Proposal。skills/review-runner 對 c48511f337c59daaa53d8f7ad485bdb376bb43d2 回 review: CONDITIONAL。尚未 Ready，沒有故事點。
+狀態：Proposal。作者在 08028291 跑了 problem、requirement、architecture，沒有 Tier 3。這不是 verdict。尚未 Ready，沒有故事點。
+
+## 判斷
+
+shutdown 拋出，結果是失敗，並寫一條帶 reason 的錯誤日誌。shutdown 沒有拋出，結果是成功。成功只表示這次呼叫沒有拋出，不表示 Langfuse 或 OTLP 已送達。
+
+舊的 __otelFlush 仍指到同一個函式。把它編成 () => Promise<void> 還能編譯，但那不是支援的取得方式。拿掉這個 global 要等下游 Task 都改完，不在本規格。
 
 ## 為什麼沒有 S2
 
