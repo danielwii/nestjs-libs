@@ -25,9 +25,14 @@ describe('flushOtel closed port', () => {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
+    let stderr = '';
     child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
     });
     const [code] = (await once(child, 'exit')) as [number | null];
     expect(code).toBe(0);
@@ -36,5 +41,6 @@ describe('flushOtel closed port', () => {
     const result = JSON.parse(line!.slice('FLUSH_RESULT '.length)) as { ok: boolean; reason?: string };
     expect(result.ok).toBe(false);
     expect(result.reason).toContain('ECONNREFUSED');
+    expect(stderr + stdout).toContain('shutdown failed');
   }, 20000);
 });

@@ -23,7 +23,7 @@ priority:
   revisit: "下一個依賴這次 flush 判斷 STG trace 有沒有送出的 calo-voice 發布之前"
 efforts:
   open: false
-  note: "S1.1 為 2。對照：nestjs-libs 沒有已估過的舊任務。不是 1，因為要加結果型別和真實匯出失敗測試。不是 3，因為未聽埠已證明 shutdown 會拋出且被吞掉。尚未 Ready。"
+  note: "S1.1 為 2。對照：nestjs-libs 沒有已估過的舊任務。不是 1，因為要加結果型別和真實匯出失敗測試。不是 3，因為未聽埠已證明 shutdown 會拋出且被吞掉。"
 depends_on:
   - ref: CALO-SPEC-101
     scope: "只承接它已記錄的已知問題：失敗不能看起來像成功。5 秒上限仍歸 calo-voice，不在本規格。"
@@ -185,7 +185,7 @@ verdicts:
 
 # LIBS-SPEC-002 · 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 
-狀態：Proposal。skills/review-runner 對 1cbb374942147552b3bfb105aae8668f0246f60c 回 review: PASS。審查寫明這張 PASS 不是 Ready。S1.1 估 2 點。尚未 Ready。
+狀態：Ready。S1 已標 Ready。S1.1 估 2 點。
 
 ## 現狀事實
 

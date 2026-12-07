@@ -1,26 +1,11 @@
 /**
- * Pure helpers shared by `instrument.ts` and `instrument.spec.ts`.
+ * Helpers shared by `instrument.ts` and `instrument.spec.ts`.
  *
- * Kept in a side-effect-free module so the spec can import directly — the main
- * `instrument.ts` runs Sentry/NodeSDK bootstrap on import and is not safe to
- * load from tests.
+ * The flush binder keeps process state. The other helpers are pure.
+ * This module does not start the SDK, so tests can import it directly.
  */
 
-/**
- * Span scope matchers that are not default LLM telemetry but remain useful for
- * cross-service trace correlation in Langfuse. Opt-in via
- * LANGFUSE_EXPORT_FULL_STACK=true.
- *
- * Coverage:
- * - `@opentelemetry/instrumentation-grpc` — auto-registered by instrument.ts
- *   when the package is installed.
- * - `@opentelemetry/instrumentation-http` — auto-registered by instrument.ts
- *   when `APP_OTEL_HTTP_INSTRUMENTATION_ENABLED=true` and the package is installed.
- * - `prisma` / `@prisma/*` — **NOT auto-registered.** The host app creates these
- *   spans, either via manual `trace.getTracer('prisma')` or by registering
- *   `@opentelemetry/instrumentation-prisma`. The scope string differs between
- *   mechanisms — accept both via prefix match.
- */
+/** `ok: true` means `sdk.shutdown()` did not throw. It does not mean Langfuse or OTLP delivered the spans. */
 export type OtelFlushResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 type OtelShutdown = () => Promise<void>;
@@ -51,6 +36,21 @@ export async function flushOtel(): Promise<OtelFlushResult> {
   }
 }
 
+/**
+ * Span scope matchers that are not default LLM telemetry but remain useful for
+ * cross-service trace correlation in Langfuse. Opt-in via
+ * LANGFUSE_EXPORT_FULL_STACK=true.
+ *
+ * Coverage:
+ * - `@opentelemetry/instrumentation-grpc` — auto-registered by instrument.ts
+ *   when the package is installed.
+ * - `@opentelemetry/instrumentation-http` — auto-registered by instrument.ts
+ *   when `APP_OTEL_HTTP_INSTRUMENTATION_ENABLED=true` and the package is installed.
+ * - `prisma` / `@prisma/*` — **NOT auto-registered.** The host app creates these
+ *   spans, either via manual `trace.getTracer('prisma')` or by registering
+ *   `@opentelemetry/instrumentation-prisma`. The scope string differs between
+ *   mechanisms — accept both via prefix match.
+ */
 export function isFullStackExtraScope(scope: string): boolean {
   return (
     scope === '@opentelemetry/instrumentation-grpc' ||
