@@ -23,7 +23,7 @@ priority:
   revisit: "下一個依賴這次 flush 判斷 STG trace 有沒有送出的 calo-voice 發布之前"
 efforts:
   open: false
-  note: "未估。呼叫端契約與盤點尚未收斂，依 VER-08 先不給故事點。規格檔已經存在。"
+  note: "未估。本規格只留 libs。呼叫端切換不在這裡交付，依 VER-08 先不給故事點。"
 depends_on:
   - ref: CALO-SPEC-101
     scope: "只承接它已記錄的已知問題：失敗不能看起來像成功。5 秒上限仍歸 calo-voice，不在本規格。"
@@ -38,8 +38,8 @@ problem:
       - "只在 calo-voice 補日誌是下游補丁。calo-contract #791 已寫根因在 danielwii/nestjs-libs，calo-agents 與 calo-server 共用同一函式。"
       - "只寫錯誤日誌不夠。本機已核對的 calo-agents 成功路徑是 await flush() 之後 process.exit(0)，不會讀那條日誌。"
   scope: |
-    In-Scope: nestjs-libs instrument.ts 的 __otelFlush 失敗契約，以及呼叫端不能再把它編成 () => Promise<void> 後忽略失敗。
-    Out-of-Scope: calo-voice 的 5 秒 flush 上限（CALO-SPEC-101）。不在本規格重做逾時。
+    In-Scope: nestjs-libs instrument.ts 的 flush 結果契約，含舊 __otelFlush 的相容與退出。
+    Out-of-Scope: 各呼叫端倉庫的切換。那些改動由下游 Task 承接，不在本規格許諾。calo-voice 的 5 秒 flush 上限（CALO-SPEC-101）也不在這裡。
     Costliest Mistake: 匯出失敗仍被看成成功，STG 上 trace 丟了沒有人知道。
 evidence:
   baselines:
@@ -58,8 +58,8 @@ design: |
   支援的取得方式是匯出函式，不是把 globalThis 轉成 () => Promise<void>。
   export type OtelFlushResult = { readonly ok: true } | { readonly ok: false; readonly reason: string }
   export function flushOtel(): Promise<OtelFlushResult>
-  呼叫端寫 const result = await flushOtel()，只有 result.ok 為 true 才能走成功分支。
-  (globalThis as Record<string, unknown>).__otelFlush as (() => Promise<void>) 仍可編譯，所以不是支援的取得方式。每個仍這樣寫的呼叫端都要改成 import flushOtel。nestjs-libs 先提供匯出；呼叫端所在倉庫負責改自己的呼叫。
+  支援的取得方式是 import flushOtel。把 globalThis 編成 () => Promise<void> 仍可編譯，所以不是支援的取得方式。
+  呼叫端改 import、並只在 result.ok 為 true 時走成功分支，不由本規格交付。見下游依賴表。
   失敗時仍寫一條帶 reason 的錯誤日誌。ok: true 只表示 sdk.shutdown() 沒有拋出，不表示 Langfuse 或 OTLP 已送達。
 architecture_review:
   readers_writers:
@@ -108,11 +108,6 @@ tests:
     slice: S1
     negative: true
     check: "失敗那次仍寫出含錯誤訊息的錯誤日誌。拿掉這條日誌，測試必須變紅。"
-  - id: T4
-    covers: [M1]
-    slice: S2
-    negative: true
-    check: "測試 import flushOtel，不使用 Promise<void> 轉型。sdk.shutdown() 拋出時，只在 result.ok 為 true 才記錄成功的呼叫端不得記錄成功。把失敗結果改成 ok: true，這條必須變紅。"
 slices:
   - id: S1
     phase: P1
@@ -122,24 +117,10 @@ slices:
     impl_paths: ["instrument.ts"]
     condition: null
     depends_on: []
-    note: "未估點。只覆蓋 producer。呼叫端切換在 S2，Ready 前必須做完。"
+    note: "未估點。只覆蓋 libs 的結果契約。呼叫端切換不在本規格。"
     tasks:
       - id: S1.1
         text: 讓 __otelFlush 的失敗結果與成功結果不同，並保留失敗日誌
-        requirements: [R1]
-        done: false
-  - id: S2
-    phase: P1
-    kind: core
-    stage: Proposal
-    merge_mode: auto
-    impl_paths: []
-    condition: null
-    depends_on: [S1]
-    note: "未估點。取得方式、盤點與驗收已寫在本規格。calo-voice 不在這台機器，盤點不完整，不能標 Ready。真實 Langfuse 或 OTLP 拒絕是否傳到 flushOtel 尚未實測。"
-    tasks:
-      - id: S2.1
-        text: 呼叫端改 import flushOtel，並在失敗結果時不走成功分支
         requirements: [R1]
         done: false
 destinations: []
@@ -168,23 +149,26 @@ verdicts:
 
 狀態：Proposal。skills/review-runner 對 c48511f337c59daaa53d8f7ad485bdb376bb43d2 回 review: CONDITIONAL。尚未 Ready，沒有故事點。
 
-## 呼叫端盤點
+## 為什麼沒有 S2
 
-以下是 2026-12-07 本機讀到的呼叫，SHA 是該工作樹 HEAD，不是各倉庫的 origin/main。都是把 globalThis 編成 () => Promise<void> 或寫入 __otelFlush。
+S2 不留在本規格。本規格不能替別的倉庫許諾改動。呼叫端切換由各倉自己的 Task 承接。
 
-- danielwii/nestjs-libs instrument.ts，分支 spec/libs-spec-002-otel-flush，c48511f337c59daaa53d8f7ad485bdb376bb43d2，定義端。
-- calo-agents dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92，libs/instrument.ts:382。
-- calo-agents-bump chore/bump-libs-contract 9782c06bff643361b41c36f05c1b8ed742d121de：chat-run.command.ts:454 與 :463，libs/instrument.ts:382。
-- calo-server dev 7d2b830bf42343a20d6b70fd5bf756f910fd8874：libs/instrument.ts:382。
-- calo-server-grpc-boundary fix/grpc-microservice-boundary 7df0242e5e61a43155fbbd9ef7fcad44a857324d：libs/instrument.ts:382。
-- calo-voice 在 GitHub MeetMissionAI/calo-voice 的預設分支 dev，提交 7a06a27d3b3b02e655844918aa35c902c4980cf3，檔案 src/otel-flush.ts。這台沒有工作樹，SHA 來自 GitHub API。第 31 行把 flush 編成 done，沒超時就在第 35 行記 stage otel_flush。libs 回傳失敗後要由 calo-voice 改成看結果。這是下游依賴，Task CALO-VOICE-OTEL-FLUSH-CALLER，目前 BLOCKED，等 libs 新版；負責人 calo/voice-designer，之後派 voice-developer。nestjs-libs 不改那個倉庫。
+## 下游依賴
+
+以下是讀到的呼叫，不是本規格要改的地方。SHA 是當時的工作樹或 GitHub 提交，不是各倉庫的 origin/main。沒有 Task ID 的，不在這裡編。
+
+- calo-voice，MeetMissionAI/calo-voice dev 7a06a27d3b3b02e655844918aa35c902c4980cf3，src/otel-flush.ts:31 與 :35。Task CALO-VOICE-OTEL-FLUSH-CALLER，BLOCKED，等 libs 新版。負責人 calo/voice-designer。
+- calo-agents dev 8228f58a9824fa9ad5aa917da64ecf50aec500ad：chat-run.command.ts:402 與 :411，context-run.command.ts:102，context-harness.command.ts:135，root-harness.command.ts:75，turn-run.command.ts:92，libs/instrument.ts:382。Task 未開。
+- calo-agents-bump chore/bump-libs-contract 9782c06bff643361b41c36f05c1b8ed742d121de：chat-run.command.ts:454 與 :463，libs/instrument.ts:382。Task 未開。
+- calo-server dev 7d2b830bf42343a20d6b70fd5bf756f910fd8874：只在 libs/instrument.ts:382 寫入 __otelFlush，沒有命令呼叫端。這是 libs 副本，不是下游切換。
+- calo-server-grpc-boundary fix/grpc-microservice-boundary 7df0242e5e61a43155fbbd9ef7fcad44a857324d：同樣只在 libs/instrument.ts:382 寫入，沒有命令呼叫端。
 
 位置：仍放 `docs/specs`。`.gitignore` 不再忽略 `docs/specs/`，其餘 `docs/` 維持不進 Git。理由：規格要能推上去審；把整份文件目錄都放進來沒有必要。
 
 ## 真實 exporter 失敗怎麼驗
 
-修正前的紅燈已在本機跑過，不是 STG。程式與 origin/main a2752b0b047389a64cc8eff34ec86f6953fa0517 的 instrument.ts 相同。OTLP 指到 http://127.0.0.1:9/v1/traces，該埠連線被拒。產生並結束 span red-baseline，traceId ae831c7104cd91b41ebce3c8f1770bb0。匯出器收到這個 span，重試超過剩餘時間，shutdown 記 shutdown failed: connect ECONNREFUSED 127.0.0.1:9。__otelFlush 仍 resolved，耗時 8598 毫秒，沒有拋出。所以現況是匯出失敗，呼叫端仍會把這次關閉當成成功。這不是修正後的通過結果。flushOtel 落地後，同一種未聽埠必須改成呼叫端不再把失敗當成成功。
+修正前的紅燈已在本機跑過，不是 STG。程式與 origin/main a2752b0b047389a64cc8eff34ec86f6953fa0517 的 instrument.ts 相同。OTLP 指到 http://127.0.0.1:9/v1/traces，該埠連線被拒。產生並結束 span red-baseline，traceId ae831c7104cd91b41ebce3c8f1770bb0。匯出器收到這個 span，重試超過剩餘時間，shutdown 記 shutdown failed: connect ECONNREFUSED 127.0.0.1:9。__otelFlush 仍 resolved，耗時 8598 毫秒，沒有拋出。所以現況是匯出失敗，__otelFlush 仍 resolved。這是修正前的紅燈，不是修正後的通過結果。本規格只保證 libs 的返回結果能區分這次失敗。呼叫端是否改看結果，由下游 Task 驗。
 
 ## 還沒定的
 
-欄位名已在 design 寫成 ok 與 reason，不再留到實作才定。下一輪送審前，先等 review-runner 一次列全 Ready 還差什麼。
+欄位名已在 design 寫成 ok 與 reason。呼叫端 Task 除了 CALO-VOICE-OTEL-FLUSH-CALLER，其餘還沒有 ID。
