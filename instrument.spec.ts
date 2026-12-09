@@ -101,7 +101,6 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
   it('disables Sentry spans/VercelAI integration and never JSON.stringifies Uint8Array image bytes during LLM.generateObject', () => {
     const probeScript = `
       import * as Sentry from '@sentry/bun';
-      import * as core from '@sentry/core';
       import { z } from 'zod';
       import { LLM } from './features/llm/clients/llm.class';
 
@@ -171,7 +170,8 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
       console.log(origStringify({
         ok: object.ok,
         authHeader,
-        hasSpansEnabled: core.hasSpansEnabled(),
+        tracesSampleRate: client.getOptions().tracesSampleRate,
+        hasTracesSampler: client.getOptions().tracesSampler !== undefined,
         hasVercelAI: client.getIntegrationByName('VercelAI') !== undefined,
         sawByteExpansion,
         maxStringifyLen,
@@ -201,7 +201,8 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
     const result = JSON.parse(lastLine) as {
       ok: boolean;
       authHeader: string | null;
-      hasSpansEnabled: boolean;
+      tracesSampleRate?: number;
+      hasTracesSampler: boolean;
       hasVercelAI: boolean;
       sawByteExpansion: boolean;
       maxStringifyLen: number;
@@ -209,7 +210,9 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
 
     expect(result.ok).toBe(true);
     expect(result.authHeader).toBe('Bearer sk-or-test-key');
-    expect(result.hasSpansEnabled).toBe(false);
+    // Even a zero sample rate enables Sentry's tracing integrations; both options must be absent.
+    expect(result.tracesSampleRate).toBeUndefined();
+    expect(result.hasTracesSampler).toBe(false);
     expect(result.hasVercelAI).toBe(false);
     expect(result.sawByteExpansion).toBe(false);
     // OpenRouter HTTP request body encodes 4 * 1.5MB as base64 (~8MB), far below the 76.9M-char byte-indexed expansion
