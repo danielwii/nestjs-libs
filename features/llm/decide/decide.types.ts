@@ -78,7 +78,7 @@ export type DecisionInlineFilePart<M extends DecisionModelKey = DecisionModelKey
 };
 
 /**
- * Google File API / GCS URI file part (`file_data.file_uri`), supported only on `google:*`.
+ * Google Decision URI file part (`uri`), supported only on `google:*`.
  * Uses `data: URL` from AI SDK `FilePart` so `typesafe:*` and `openai:*` reject it at compile time.
  */
 export type DecisionUriFilePart = Omit<Pick<FilePart, 'type' | 'data' | 'mediaType'>, 'data' | 'mediaType'> & {
