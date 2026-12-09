@@ -225,6 +225,8 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       model: 'google:gemini-decision-1',
       input: [
         D.text('Verify contract execution status:'),
+        D.audio(Uint8Array.from([1, 2, 3]), { mediaType: 'audio/wav' }),
+        D.image(Uint8Array.from([9, 8, 7])),
         D.pdf(pdfBytes, { resolution: 'high' }),
         D.fileUri('gs://corp-contracts/annex-a.mp4', {
           mediaType: 'video/mp4',
@@ -246,20 +248,20 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(capturedBody).toEqual({
       model: 'gemini-decision-1',
       input: [
-        { text: 'Verify contract execution status:' },
+        { type: 'text', text: 'Verify contract execution status:' },
+        { type: 'audio', data: Buffer.from([1, 2, 3]).toString('base64'), mime_type: 'audio/wav' },
+        { type: 'image', data: Buffer.from([9, 8, 7]).toString('base64'), mime_type: 'image/png' },
         {
-          inline_data: {
-            mime_type: 'application/pdf',
-            data: pdfBytes.toString('base64'),
-          },
-          media_resolution: 'high',
+          type: 'document',
+          data: pdfBytes.toString('base64'),
+          mime_type: 'application/pdf',
+          resolution: 'high',
         },
         {
-          file_data: {
-            mime_type: 'video/mp4',
-            file_uri: 'gs://corp-contracts/annex-a.mp4',
-          },
-          media_resolution: 'low',
+          type: 'video',
+          uri: 'gs://corp-contracts/annex-a.mp4',
+          mime_type: 'video/mp4',
+          resolution: 'low',
         },
       ],
       questions: {

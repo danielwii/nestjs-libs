@@ -11,6 +11,7 @@
 
 import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
+import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
 
 import { getTypeSafeApiKey } from '../../typesafe/api-key';
@@ -45,6 +46,7 @@ import type { DataContent } from '@ai-sdk/provider-utils';
 
 const DEFAULT_TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_GOOGLE_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+const decideLogger = getAppLogger('features', 'LLM', 'decide');
 const DEFAULT_OPENAI_URL = 'https://api.openai.com/v1/decisions';
 
 export type DecideFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -100,6 +102,29 @@ function isDecisionInputPartArray<M extends DecisionModelKey>(
   input: DecisionInput<M>,
 ): input is readonly DecisionInputPart<M>[] {
   return Array.isArray(input) && input.length > 0 && input.every(isSingleDecisionInputPart);
+}
+
+function googleDecisionContentType(mediaType: string): 'audio' | 'document' | 'image' | 'video' {
+  if (mediaType.startsWith('audio/')) return 'audio';
+  if (mediaType.startsWith('image/')) return 'image';
+  if (mediaType.startsWith('video/')) return 'video';
+  if (mediaType === 'application/pdf') return 'document';
+  decideLogger.error`Google Decision API rejected media type ${mediaType}`;
+  throw Oops.Validation(`Google Decision API does not support media type "${mediaType}"`);
+}
+
+function toGoogleDecisionContent(part: DecisionInputPart<DecisionModelKey>): Record<string, unknown> {
+  if (part.type === 'text') {
+    return { type: 'text', text: part.text };
+  }
+  const contentType = googleDecisionContentType(part.mediaType);
+  const located = 'fileUri' in part ? { uri: part.fileUri } : { data: toBase64(part.data) };
+  return {
+    type: contentType,
+    ...located,
+    mime_type: part.mediaType,
+    ...(contentType !== 'audio' && part.resolution ? { resolution: part.resolution } : {}),
+  };
 }
 
 function toBase64(data: DataContent): string {
@@ -513,27 +538,7 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
   if (typeof params.input === 'string') {
     wireInput = params.input;
   } else if (isDecisionInputPartArray(params.input)) {
-    wireInput = params.input.map((part) => {
-      if (part.type === 'text') {
-        return { text: part.text };
-      }
-      if ('fileUri' in part) {
-        return {
-          file_data: {
-            mime_type: part.mediaType,
-            file_uri: part.fileUri,
-          },
-          ...(part.resolution ? { media_resolution: part.resolution } : {}),
-        };
-      }
-      return {
-        inline_data: {
-          mime_type: part.mediaType,
-          data: toBase64(part.data),
-        },
-        ...(part.resolution ? { media_resolution: part.resolution } : {}),
-      };
-    });
+    wireInput = params.input.map((part) => toGoogleDecisionContent(part));
   } else {
     wireInput = JSON.stringify(params.input);
   }
