@@ -457,6 +457,29 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(getModelsEligibleForNewDefault('openrouter')).not.toContain('openrouter:google/gemini-2.5-flash');
   });
 
+  // T1: existing explicit calls remain resolvable; new-default candidates omit every registered 3.7 key.
+  it.each([
+    ['google:gemini-3.7-flash', 'google', 'gemini-3.7-flash'],
+    ['vertex:gemini-3.7-flash', 'vertex', 'gemini-3.7-flash'],
+    ['openrouter:gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
+    ['openrouter:google/gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
+  ] as const)('keeps explicit %s working and excludes it from new defaults', (key, provider, modelId) => {
+    expect({
+      modelId: getModel(key).modelId,
+      eligible: getModelsEligibleForNewDefault(provider).includes(key),
+    }).toEqual({ modelId, eligible: false });
+  });
+
+  // T2: retiring 3.7 must not exclude the active 3.8 routes.
+  it.each([
+    ['google:gemini-3.8-flash', 'google'],
+    ['vertex:gemini-3.8-flash', 'vertex'],
+    ['openrouter:gemini-3.8-flash', 'openrouter'],
+    ['openrouter:google/gemini-3.8-flash', 'openrouter'],
+  ] as const)('keeps %s eligible for new defaults', (key, provider) => {
+    expect(getModelsEligibleForNewDefault(provider)).toContain(key);
+  });
+
   it('does not treat untested vertex-global keys as Express-proven disable routes', () => {
     expect(getModel('vertex-global:gemini-3.5-flash').googleThinkingMode).toBeUndefined();
     expect(getModel('vertex-global:gemini-3.5-flash').reasoningDefaultEffort).toBeUndefined();

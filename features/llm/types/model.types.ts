@@ -496,7 +496,9 @@ export interface LLMModelRegistry {
   'openrouter:google/gemini-3.6-flash': ModelConfig<'openrouter'>;
 
   /**
-   * Gemini 3.7 Flash - GA
+   * Gemini 3.7 Flash — deprecated for new defaults; explicit calls remain resolvable.
+   * Google Cloud retirement: 2027-01-28; recommended replacement: Gemini 4 Hydrogen.
+   * @see https://docs.cloud.google.com/gemini/platform/models/gemini/3-7-flash.md.txt
    *
    * OpenRouter 定价（2026-09-05 endpoints 实测）：
    * - Standard: Input $0.75/M, Output $3.75/M ← 默认路由走这档
@@ -959,6 +961,7 @@ export interface LLMModelRegistry {
   'google:gemini-3.5-flash': ModelConfig<'google'>;
   'google:gemini-3.5-flash-lite': ModelConfig<'google'>;
   'google:gemini-3.6-flash': ModelConfig<'google'>;
+  /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'google:gemini-3.7-flash': ModelConfig<'google'>;
   'google:gemini-3.8-flash': ModelConfig<'google'>;
   // Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
@@ -981,6 +984,7 @@ export interface LLMModelRegistry {
   'vertex:gemini-3.5-flash': ModelConfig<'vertex'>;
   'vertex:gemini-3.5-flash-lite': ModelConfig<'vertex'>;
   'vertex:gemini-3.6-flash': ModelConfig<'vertex'>;
+  /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'vertex:gemini-3.7-flash': ModelConfig<'vertex'>;
   'vertex:gemini-3.8-flash': ModelConfig<'vertex'>;
   'vertex:gemini-4-hydrogen': ModelConfig<'vertex'>;
@@ -1427,12 +1431,13 @@ const modelRegistry = new Map<string, ModelConfig>([
     },
   ],
 
-  // Gemini 3.7 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；未注册 vertex:。param-fallback to low
+  // Gemini 3.7 Flash — deprecated for new defaults; OpenRouter reasoning remains mandatory.
   [
     'openrouter:gemini-3.7-flash',
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.7-flash',
+      deprecated: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1442,6 +1447,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.7-flash',
+      deprecated: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1705,7 +1711,10 @@ const modelRegistry = new Map<string, ModelConfig>([
       googleNoneThinking: 'level-minimal',
     },
   ],
-  ['google:gemini-3.7-flash', { provider: 'google', modelId: 'gemini-3.7-flash', googleThinkingMode: 'level' }],
+  [
+    'google:gemini-3.7-flash',
+    { provider: 'google', modelId: 'gemini-3.7-flash', googleThinkingMode: 'level', deprecated: true },
+  ],
   // Official thinking levels: low/medium/high（无 minimal）；disable 尚未 live-probed，none→low。
   [
     'google:gemini-3.8-flash',
@@ -1808,6 +1817,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       provider: 'vertex',
       modelId: 'gemini-3.7-flash',
       googleThinkingMode: 'level',
+      deprecated: true,
     },
   ],
   // Flex/Priority PayGo listed. Express disable 尚未 live-probed；none→low，不把 OR mandatory 套过来。
