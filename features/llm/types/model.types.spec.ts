@@ -5,6 +5,7 @@ import { SysEnv } from '@app/env';
 import {
   getModel,
   getModelId,
+  getModelsEligibleForNewDefault,
   getProvider,
   getRegisteredModels,
   isModelRegistered,
@@ -430,6 +431,20 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
       expect(getModel(key).googleThinkingMode).toBeUndefined();
       expect(getModel(key).reasoningRequired).not.toBe(true);
     }
+  });
+
+  it('keeps an explicit gemini-2.5-flash call working and excludes it from new defaults', () => {
+    expect(getModel('google:gemini-2.5-flash').modelId).toBe('gemini-2.5-flash');
+    expect(getModel('openrouter:gemini-2.5-flash').deprecated).toBe(true);
+
+    const eligible = getModelsEligibleForNewDefault('google');
+    expect(eligible).not.toContain('google:gemini-2.5-flash');
+    expect(eligible).toContain('google:gemini-2.5-flash-lite');
+    expect(eligible).toContain('google:gemini-3-flash-preview');
+    expect(getModelsEligibleForNewDefault('vertex')).not.toContain('vertex:gemini-2.5-flash');
+    expect(getModelsEligibleForNewDefault('vertex-global')).not.toContain('vertex-global:gemini-2.5-flash');
+    expect(getModelsEligibleForNewDefault('openrouter')).not.toContain('openrouter:gemini-2.5-flash');
+    expect(getModelsEligibleForNewDefault('openrouter')).not.toContain('openrouter:google/gemini-2.5-flash');
   });
 
   it('does not treat untested vertex-global keys as Express-proven disable routes', () => {
