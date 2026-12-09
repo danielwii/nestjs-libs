@@ -126,6 +126,11 @@ export interface ModelConfig<P extends string = string> {
   /** UI 显示名称（可选） */
   displayName?: string;
   /**
+   * 已退出的模型。明確指定的呼叫仍可解析；新的預設不能再選它。
+   * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它。
+   */
+  deprecated?: boolean;
+  /**
    * 模型强制启用 reasoning，无法关闭
    *
    * 标记为 true 时：
@@ -217,7 +222,7 @@ export interface ModelConfig<P extends string = string> {
 export interface LLMModelRegistry {
   // ==================== OpenRouter ====================
   /**
-   * Gemini 2.5 Flash
+   * Gemini 2.5 Flash — deprecated。明確呼叫仍可用；新的預設不能再選它。
    *
    * 定价参考（2026.02）：Input $0.30/M, Output $2.50/M, Context 1M
    * Live 2026-08-15 OpenRouter：disable thinking → 200 / reasoning_tokens=0（thinkingLevel 不支持）。
@@ -1243,8 +1248,11 @@ export type LLMProviderType = LLMModelRegistry[LLMModelKey]['provider'];
 const modelRegistry = new Map<string, ModelConfig>([
   // OpenRouter 模型（简称 + 全称成对，按模型分组）
   // Gemini 2.5 Flash — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-2.5-flash', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash' }],
-  ['openrouter:google/gemini-2.5-flash', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash' }],
+  ['openrouter:gemini-2.5-flash', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', deprecated: true }],
+  [
+    'openrouter:google/gemini-2.5-flash',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', deprecated: true },
+  ],
   // Gemini 2.5 Pro — 不考虑使用（output ≥ $10/M）
   // ['openrouter:gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // ['openrouter:google/gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
@@ -1609,7 +1617,7 @@ const modelRegistry = new Map<string, ModelConfig>([
   ['openrouter:cohere/command-a-plus', { provider: 'openrouter', modelId: 'cohere/command-a-plus' }],
 
   // Google Direct — LIVE 2026-08-15：2.5 可关 thinking，但不支持 thinkingLevel（缺省 budget）
-  ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash' }],
+  ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash', deprecated: true }],
   // ['google:gemini-2.5-pro', { provider: 'google', modelId: 'gemini-2.5-pro' }], // 不考虑使用
   ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite' }],
   // LIVE 2026-08-15：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
@@ -1664,7 +1672,12 @@ const modelRegistry = new Map<string, ModelConfig>([
   // LIVE：disable → reasoning_tokens=0；thinkingLevel=low → 400 not supported（保持缺省 budget）
   [
     'vertex:gemini-2.5-flash',
-    { provider: 'vertex', modelId: 'gemini-2.5-flash', supportedTiers: ['standard', 'priority'] },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-2.5-flash',
+      supportedTiers: ['standard', 'priority'],
+      deprecated: true,
+    },
   ],
   // [
   //   'vertex:gemini-2.5-pro',
@@ -1755,7 +1768,12 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Google Priority/Flex PayGo 文档要求使用 /projects/{project}/locations/global/... 路径。
   [
     'vertex-global:gemini-2.5-flash',
-    { provider: 'vertex-global', modelId: 'gemini-2.5-flash', supportedTiers: ['standard', 'priority'] },
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-2.5-flash',
+      supportedTiers: ['standard', 'priority'],
+      deprecated: true,
+    },
   ],
   // [
   //   'vertex-global:gemini-2.5-pro',
@@ -1961,6 +1979,13 @@ export function getRegisteredModels(): string[] {
 export function getModelsByProvider(provider: LLMProviderType): string[] {
   return Array.from(modelRegistry.entries())
     .filter(([, config]) => config.provider === provider)
+    .map(([key]) => key);
+}
+
+/** 新的預設可選的模型。deprecated 的鍵仍可由 getModel 解析，但不能從這裡被選成新預設。 */
+export function getModelsEligibleForNewDefault(provider: LLMProviderType): string[] {
+  return Array.from(modelRegistry.entries())
+    .filter(([, config]) => config.provider === provider && config.deprecated !== true)
     .map(([key]) => key);
 }
 
