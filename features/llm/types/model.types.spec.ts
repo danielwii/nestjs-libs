@@ -433,6 +433,16 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     }
   });
 
+  it('registers the 2026-12 flagship additions and leaves the expensive pair unregistered', () => {
+    expect(getModel('google:gemini-4-hydrogen').modelId).toBe('gemini-4-hydrogen');
+    expect(getModel('vertex:gemini-4-neon').modelId).toBe('gemini-4-neon');
+    expect(getModel('vertex-global:gemini-4-carbon').modelId).toBe('gemini-4-carbon');
+    expect(getModel('openrouter:openai/gpt-6.2-sol').modelId).toBe('openai/gpt-6.2-sol');
+    expect(getModel('openrouter:anthropic/claude-haiku-5.5').modelId).toBe('anthropic/claude-haiku-5.5');
+    expect(isModelRegistered('openrouter:openai/gpt-6.2-astra')).toBe(false);
+    expect(isModelRegistered('openrouter:anthropic/claude-fable-5-2')).toBe(false);
+  });
+
   it('keeps an explicit gemini-2.5-flash call working and excludes it from new defaults', () => {
     expect(getModel('google:gemini-2.5-flash').modelId).toBe('gemini-2.5-flash');
     expect(getModel('openrouter:gemini-2.5-flash').deprecated).toBe(true);

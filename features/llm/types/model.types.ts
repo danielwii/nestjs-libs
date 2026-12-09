@@ -531,6 +531,18 @@ export interface LLMModelRegistry {
    */
   'openrouter:gemini-3.8-flash': ModelConfig<'openrouter'>;
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
+  /**
+   * Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
+   * disable 未 live-probed，不標 reasoningRequired。
+   *
+   * @see https://aistudio.google.com/docs/latest-model
+   */
+  'openrouter:gemini-4-hydrogen': ModelConfig<'openrouter'>;
+  'openrouter:google/gemini-4-hydrogen': ModelConfig<'openrouter'>;
+  'openrouter:gemini-4-neon': ModelConfig<'openrouter'>;
+  'openrouter:google/gemini-4-neon': ModelConfig<'openrouter'>;
+  'openrouter:gemini-4-carbon': ModelConfig<'openrouter'>;
+  'openrouter:google/gemini-4-carbon': ModelConfig<'openrouter'>;
 
   /**
    * Gemini 3.1 Pro Preview — 不考虑使用（output ≥ $10/M）
@@ -550,6 +562,16 @@ export interface LLMModelRegistry {
    */
   'openrouter:claude-haiku-4.5': ModelConfig<'openrouter'>;
   'openrouter:anthropic/claude-haiku-4.5': ModelConfig<'openrouter'>;
+  /**
+   * Claude Haiku 5.5 — OpenRouter anthropic/claude-haiku-5.5。from $0.10/$0.50 per 1M。
+   * thinking 預設開，沒有 live 探測，不標 reasoningRequired。
+   *
+   * @see https://openrouter.ai/anthropic/claude-haiku-5.5
+   */
+  'openrouter:claude-haiku-5.5': ModelConfig<'openrouter'>;
+  'openrouter:anthropic/claude-haiku-5.5': ModelConfig<'openrouter'>;
+  // Claude Fable 5.2：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
+  // @see https://platform.claude.com/docs/en/models/fable-5-2/overview
   /**
    * Claude Sonnet 4.6 - 旗舰对话/工具调用
    *
@@ -752,6 +774,16 @@ export interface LLMModelRegistry {
    */
   'openrouter:gpt-6.1-terra': ModelConfig<'openrouter'>;
   'openrouter:openai/gpt-6.1-terra': ModelConfig<'openrouter'>;
+  /**
+   * GPT-6.2 Sol — OpenRouter openai/gpt-6.2-sol。Input $2/M, Output $10/M。
+   * none 沒有 live 探測，不標 reasoningRequired。
+   *
+   * @see https://openrouter.ai/openai/gpt-6.2-sol
+   */
+  'openrouter:gpt-6.2-sol': ModelConfig<'openrouter'>;
+  'openrouter:openai/gpt-6.2-sol': ModelConfig<'openrouter'>;
+  // GPT-6.2 Astra：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
+  // @see https://developers.openai.com/api/docs/models/gpt-6.2-astra
 
   // ---- xAI Grok (4.20+) ----
   /**
@@ -929,6 +961,10 @@ export interface LLMModelRegistry {
   'google:gemini-3.6-flash': ModelConfig<'google'>;
   'google:gemini-3.7-flash': ModelConfig<'google'>;
   'google:gemini-3.8-flash': ModelConfig<'google'>;
+  // Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
+  'google:gemini-4-hydrogen': ModelConfig<'google'>;
+  'google:gemini-4-neon': ModelConfig<'google'>;
+  'google:gemini-4-carbon': ModelConfig<'google'>;
   // 'google:gemini-3.1-pro-preview': ModelConfig<'google'>; // 不考虑使用（output ≥ $10/M）
 
   // ==================== Vertex AI (Express Mode) ====================
@@ -947,6 +983,9 @@ export interface LLMModelRegistry {
   'vertex:gemini-3.6-flash': ModelConfig<'vertex'>;
   'vertex:gemini-3.7-flash': ModelConfig<'vertex'>;
   'vertex:gemini-3.8-flash': ModelConfig<'vertex'>;
+  'vertex:gemini-4-hydrogen': ModelConfig<'vertex'>;
+  'vertex:gemini-4-neon': ModelConfig<'vertex'>;
+  'vertex:gemini-4-carbon': ModelConfig<'vertex'>;
   // 'vertex:gemini-3.1-pro-preview': ModelConfig<'vertex'>; // 不考虑使用（output ≥ $10/M）
 
   // ==================== Vertex AI (project/global mode) ====================
@@ -957,6 +996,9 @@ export interface LLMModelRegistry {
   // 'vertex-global:gemini-2.5-pro': ModelConfig<'vertex-global'>; // 不考虑使用（output ≥ $10/M）
   'vertex-global:gemini-2.5-flash-lite': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-3-flash-preview': ModelConfig<'vertex-global'>;
+  'vertex-global:gemini-4-hydrogen': ModelConfig<'vertex-global'>;
+  'vertex-global:gemini-4-neon': ModelConfig<'vertex-global'>;
+  'vertex-global:gemini-4-carbon': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-3.1-flash-lite': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-3.5-flash': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-3.5-flash-lite': ModelConfig<'vertex-global'>;
@@ -1424,6 +1466,13 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
+  // Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
+  ['openrouter:gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
+  ['openrouter:google/gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
+  ['openrouter:gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon' }],
+  ['openrouter:google/gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon' }],
+  ['openrouter:gemini-4-carbon', { provider: 'openrouter', modelId: 'google/gemini-4-carbon' }],
+  ['openrouter:google/gemini-4-carbon', { provider: 'openrouter', modelId: 'google/gemini-4-carbon' }],
 
   // Gemini 3.1 Pro Preview — 不考虑使用（output ≥ $10/M）
   // ['openrouter:gemini-3.1-pro-preview', { provider: 'openrouter', modelId: 'google/gemini-3.1-pro-preview' }],
@@ -1432,6 +1481,9 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Claude Haiku 4.5
   ['openrouter:claude-haiku-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5' }],
   ['openrouter:anthropic/claude-haiku-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5' }],
+  ['openrouter:claude-haiku-5.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' }],
+  ['openrouter:anthropic/claude-haiku-5.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' }],
+  // Claude Fable 5.2：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
   // Claude Sonnet 4.6
   ['openrouter:claude-sonnet-4.6', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6' }],
   ['openrouter:anthropic/claude-sonnet-4.6', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6' }],
@@ -1518,6 +1570,9 @@ const modelRegistry = new Map<string, ModelConfig>([
   ['openrouter:openai/gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro' }],
   ['openrouter:gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
   ['openrouter:openai/gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
+  ['openrouter:gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol' }],
+  ['openrouter:openai/gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol' }],
+  // GPT-6.2 Astra：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
 
   // Grok 4.20
   ['openrouter:grok-4.20', { provider: 'openrouter', modelId: 'x-ai/grok-4.20' }],
@@ -1661,6 +1716,19 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
+  // Gemini 4 direct. disable 未 live-probed，none→low。
+  [
+    'google:gemini-4-hydrogen',
+    { provider: 'google', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
+  [
+    'google:gemini-4-neon',
+    { provider: 'google', modelId: 'gemini-4-neon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
+  [
+    'google:gemini-4-carbon',
+    { provider: 'google', modelId: 'gemini-4-carbon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
   // ['google:gemini-3.1-pro-preview', { provider: 'google', modelId: 'gemini-3.1-pro-preview' }], // 不考虑使用
 
   // Vertex Express — LIVE 2026-08-15 Doppler AI_GOOGLE_VERTEX_API_KEY
@@ -1753,6 +1821,18 @@ const modelRegistry = new Map<string, ModelConfig>([
       supportedTiers: ['standard', 'flex', 'priority'],
     },
   ],
+  [
+    'vertex:gemini-4-hydrogen',
+    { provider: 'vertex', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
+  [
+    'vertex:gemini-4-neon',
+    { provider: 'vertex', modelId: 'gemini-4-neon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
+  [
+    'vertex:gemini-4-carbon',
+    { provider: 'vertex', modelId: 'gemini-4-carbon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
   // [
   //   'vertex:gemini-3.1-pro-preview',
   //   {
@@ -1830,6 +1910,33 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
+    },
+  ],
+  [
+    'vertex-global:gemini-4-hydrogen',
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-4-hydrogen',
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
+  ],
+  [
+    'vertex-global:gemini-4-neon',
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-4-neon',
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
+  ],
+  [
+    'vertex-global:gemini-4-carbon',
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-4-carbon',
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
     },
   ],
   // [

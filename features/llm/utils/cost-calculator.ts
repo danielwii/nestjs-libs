@@ -100,6 +100,9 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'google/gemini-3.6-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
   'google/gemini-3.7-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
   'google/gemini-3.8-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
+  'google/gemini-4-hydrogen': { input: 1.5, output: 7.5 }, // aistudio latest-model 2026-12-09
+  'google/gemini-4-neon': { input: 3.0, output: 15.0 },
+  'google/gemini-4-carbon': { input: 4.0, output: 20.0 },
   // 'google/gemini-3.1-pro-preview': { input: 2.0, output: 12.0 }, // 不考虑使用
   'gemini-2.5-flash': { input: 0.3, output: 2.5 },
   'gemini-2.5-flash-lite': { input: 0.1, output: 0.4 },
@@ -115,6 +118,9 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-3.6-flash': { input: 1.5, output: 7.5 },
   'gemini-3.7-flash': { input: 0.375, output: 1.875 },
   'gemini-3.8-flash': { input: 0.75, output: 3.75 },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
+  'gemini-4-neon': { input: 3.0, output: 15.0 },
+  'gemini-4-carbon': { input: 4.0, output: 20.0 },
   // 'gemini-3.1-pro-preview': { input: 2.0, output: 12.0 }, // 不考虑使用
 
   // Anthropic Claude 系列
@@ -125,6 +131,7 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   // 'anthropic/claude-opus-4.1': { input: 15.0, output: 75.0 }, // 不考虑使用
   // 'anthropic/claude-4-opus': { input: 5.0, output: 25.0 }, // registry 未注册，2026-09-05 起不可达
   'anthropic/claude-haiku-4.5': { input: 1.0, output: 5.0 },
+  'anthropic/claude-haiku-5.5': { input: 0.1, output: 0.5 }, // from-price, OpenRouter 2026-12-09
   'anthropic/claude-sonnet-4.5': {
     input: 3.0,
     output: 15.0,
@@ -247,6 +254,8 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
     output: 5.0,
     longContext: { inputTokenThreshold: 272_000, input: 2.0, output: 7.5 },
   },
+  'openai/gpt-6.2-sol': { input: 2.0, output: 10.0 }, // OpenRouter 2026-12-09；long context 未核
+  // openai/gpt-6.2-astra：Input $8/M, Output $40/M，比 Opus 5.5 貴。不註冊。
 
   // Cohere
   'cohere/command-a-plus': { input: 0.3, output: 1.5 },
