@@ -232,28 +232,14 @@ describe('getCostFromUsage Grok 4.20 long-context', () => {
   });
 });
 
-describe('getCostFromUsage query parameter stripping', () => {
-  it('strips ?fallback query string and matches the bare model key cost exactly', () => {
+describe('getCostFromUsage requires an execution model key', () => {
+  it('T-S5.6-root-4: rejects routing specifications without masking the missing actual model', () => {
     const usage = { inputTokens: 2426, outputTokens: 215 };
-    const bareCost = getCostFromUsage(usage, 'vertex:gemini-3.8-flash');
-    const queryCost = getCostFromUsage(usage, 'vertex:gemini-3.8-flash?fallback=openrouter:gemini-3.8-flash');
-    expect(bareCost).not.toBeNull();
-    expect(typeof bareCost).toBe('number');
-    expect(queryCost).toBe(bareCost);
-  });
-
-  it('strips multiple query parameters and matches the bare model key cost exactly', () => {
-    const usage = { inputTokens: 2426, outputTokens: 215 };
-    const bareCost = getCostFromUsage(usage, 'vertex:gemini-3.8-flash');
-    const multiQueryCost = getCostFromUsage(
-      usage,
+    for (const key of [
+      'vertex:gemini-3.8-flash?fallback=openrouter:gemini-3.8-flash',
       'vertex:gemini-3.8-flash?thinking=low&fallback=openrouter:gemini-3.8-flash',
-    );
-    expect(multiQueryCost).toBe(bareCost);
-  });
-
-  it('returns null for an unregistered model even when query parameters are present', () => {
-    const usage = { inputTokens: 2426, outputTokens: 215 };
-    expect(getCostFromUsage(usage, 'vertex:nonexistent-model?fallback=openrouter:gemini-3.8-flash')).toBeNull();
+      'vertex:nonexistent-model?fallback=openrouter:gemini-3.8-flash',
+    ])
+      expect(getCostFromUsage(usage, key)).toBeNull();
   });
 });

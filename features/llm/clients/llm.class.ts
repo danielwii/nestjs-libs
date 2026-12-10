@@ -347,13 +347,17 @@ interface StreamObjectParams<
 }
 
 /** generateObject 返回值 */
-interface GenerateObjectResult<T> {
+export interface GenerateObjectResult<T> {
+  /** Registry key used by the successful execution, after fallback selection; used for caller accounting. */
+  model: LLMModelKey;
   object: T;
   usage: TokenUsage;
 }
 
 /** generateText 返回值 */
-interface GenerateTextResult {
+export interface GenerateTextResult {
+  /** Registry key used by the final successful step, after fallback and prepareStep selection. */
+  model: LLMModelKey;
   text: string;
   usage: TokenUsage;
   /**
@@ -624,6 +628,8 @@ interface ResolveAIOptionsContext {
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
+  /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
+  onModelSelected?: (model: LLMModelKey | undefined) => void;
 }
 
 function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>(
@@ -633,6 +639,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
   if (!prepareStep) return undefined;
 
   return async (options) => {
+    context.onModelSelected?.(undefined);
     const result = await prepareStep(options);
     if (!result) return undefined;
 
@@ -655,6 +662,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const targetModelIdSuffix = llmOptions.modelIdSuffix ?? (llmOptions.model ? undefined : context.modelIdSuffix);
     const stepThinking = llmOptions.thinking ?? (llmOptions.model ? 'none' : context.thinking);
     const stepSpec = resolveSpec(targetModelSpec, stepThinking, undefined, undefined);
+    context.onModelSelected?.(stepSpec.key);
 
     if (stepSpec.fallbackModels.length > 0) {
       aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: step-level fallback models are ignored because AI SDK PrepareStepResult can only return one model`;
@@ -1413,6 +1421,7 @@ export class LLM {
         );
 
         return {
+          model: modelKey,
           object: result.output,
           usage: withProviderUsage(result.usage, result.steps),
         };
@@ -1592,6 +1601,7 @@ export class LLM {
     const telemetry = callerTelemetry ?? ai?.telemetry ?? DEFAULT_TELEMETRY;
 
     return withFallback(id, 'generateText', spec, async (modelKey, fb) => {
+      let actualModel = modelKey;
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(id, 'generateText', modelKey, effectiveThinking, fb, spec.vertex?.tier, spec.vertex?.requestType);
@@ -1602,6 +1612,9 @@ export class LLM {
           id,
           method: 'generateText',
           modelSpec: modelKey,
+          onModelSelected: (selected) => {
+            actualModel = selected ?? modelKey;
+          },
           modelIdSuffix,
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
@@ -1666,7 +1679,7 @@ export class LLM {
         LLM.logEnd(
           id,
           'generateText',
-          modelKey,
+          actualModel,
           startTime,
           withProviderUsage(result.usage, result.steps),
           fb,
@@ -1676,6 +1689,7 @@ export class LLM {
         );
 
         return {
+          model: actualModel,
           text: result.text,
           usage: withProviderUsage(result.usage, result.steps),
           sources: extractWebSources(result.sources),
@@ -2208,6 +2222,7 @@ export class LLM {
         }
 
         return {
+          model: modelKey,
           object: parseResult.data,
           usage: withProviderUsage(result.usage, result.steps),
         };
