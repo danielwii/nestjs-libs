@@ -48,6 +48,8 @@ export { D } from '../decide';
 export { summarizeMessage, summarizeMessages } from '../utils/message-summary';
 export {
   LLM,
+  type GenerateObjectResult,
+  type GenerateTextResult,
   type LLMGenerateTextAIOptions,
   type LLMPrepareStepFunction,
   type LLMPrepareStepOptions,

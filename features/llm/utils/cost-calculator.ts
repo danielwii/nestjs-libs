@@ -387,21 +387,17 @@ function calculateCostFromKey(
   context?: CostContext,
   cachedPromptTokens = 0,
 ): number | null {
-  const qIdx = modelKey.indexOf('?');
-  const normalizedKey = (qIdx === -1 ? modelKey : modelKey.slice(0, qIdx)).trim();
-  if (!normalizedKey) return null;
-
-  const decisionCost = calculateDecisionModelCost(normalizedKey, promptTokens, cachedPromptTokens);
+  const decisionCost = calculateDecisionModelCost(modelKey, promptTokens, cachedPromptTokens);
   if (decisionCost !== null) return decisionCost;
 
   // 不含 ':' 的当作裸 modelId 直接查表
-  if (!normalizedKey.includes(':')) return calculateCost(normalizedKey, promptTokens, completionTokens);
+  if (!modelKey.includes(':')) return calculateCost(modelKey, promptTokens, completionTokens);
 
   // registry 是 key → modelId 的唯一来源。不按 provider 分支自己解析：
   // 早期 openrouter 从 key 字符串猜前缀（漏了 stepfun，成本恒 null）、google 直接把
   // key 后半段当 modelId，而 vertex / bedrock 查 registry —— 同一件事四种写法。
-  if (!isModelRegistered(normalizedKey)) return null;
-  const config = getModel(normalizedKey);
+  if (!isModelRegistered(modelKey)) return null;
+  const config = getModel(modelKey);
 
   let multiplier = 1;
   if (config.provider === 'bedrock') {
