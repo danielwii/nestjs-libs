@@ -178,6 +178,8 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   // DeepSeek（OpenRouter 最低价 provider：DeepInfra/AtlasCloud；Vertex 约 $0.56/$1.68）
   'deepseek/deepseek-v3.2': { input: 0.2088, output: 0.3096 }, // gmicloud/fp8
   'deepseek/deepseek-v4-flash': { input: 0.0679, output: 0.168 }, // digitalocean
+  // OpenRouter catalog 基准价 $0.045/$0.25（:nitro 按吞吐路由可能命中更高价或 /fast 档，实际成本以 OpenRouter usage.cost 为准）
+  'deepseek/deepseek-v4.1-flash-1017:nitro': { input: 0.045, output: 0.25 },
   'deepseek/deepseek-v4-pro': { input: 1.2, output: 1.2 }, // fireworks
 
   // Z.ai GLM 5.3 Flash（OpenRouter 2026-09-16 目录价：$0.10 / $0.3333 per 1M，cache read $0.02）
@@ -390,23 +392,28 @@ function calculateCostFromKey(
   const decisionCost = calculateDecisionModelCost(modelKey, promptTokens, cachedPromptTokens);
   if (decisionCost !== null) return decisionCost;
 
-  // 不含 ':' 的当作裸 modelId 直接查表
-  if (!modelKey.includes(':')) return calculateCost(modelKey, promptTokens, completionTokens);
-
   // registry 是 key → modelId 的唯一来源。不按 provider 分支自己解析：
   // 早期 openrouter 从 key 字符串猜前缀（漏了 stepfun，成本恒 null）、google 直接把
   // key 后半段当 modelId，而 vertex / bedrock 查 registry —— 同一件事四种写法。
-  if (!isModelRegistered(modelKey)) return null;
-  const config = getModel(modelKey);
+  if (isModelRegistered(modelKey)) {
+    const config = getModel(modelKey);
 
-  let multiplier = 1;
-  if (config.provider === 'bedrock') {
-    // reserved 为承诺吞吐（非按 token 计费），按标准价估算会误导，返回 null
-    if (context?.bedrockServiceTier === 'reserved') return null;
-    multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
+    let multiplier = 1;
+    if (config.provider === 'bedrock') {
+      // reserved 为承诺吞吐（非按 token 计费），按标准价估算会误导，返回 null
+      if (context?.bedrockServiceTier === 'reserved') return null;
+      multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
+    }
+
+    return calculateCost(config.modelId, promptTokens, completionTokens, multiplier);
   }
 
-  return calculateCost(config.modelId, promptTokens, completionTokens, multiplier);
+  // 裸 modelId 直接查表（包括带 `:nitro` 等 OpenRouter 路由后缀的裸 modelId）
+  if (!modelKey.includes(':') || Object.hasOwn(MODEL_PRICING, modelKey)) {
+    return calculateCost(modelKey, promptTokens, completionTokens);
+  }
+
+  return null;
 }
 
 /**

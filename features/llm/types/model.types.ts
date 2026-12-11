@@ -850,6 +850,17 @@ export interface LLMModelRegistry {
   'openrouter:deepseek-v4-flash': ModelConfig<'openrouter'>;
   'openrouter:deepseek/deepseek-v4-flash': ModelConfig<'openrouter'>;
   /**
+   * DeepSeek V4.1 Flash 1017 (:nitro throughput-prioritized routing)
+   *
+   * OpenRouter catalog (2026-12): Input $0.045/M, Output $0.25/M (standard catalog; `:nitro` routes by
+   * throughput and may hit fast/higher-rate endpoints, actual cost via reported usage.cost), Context 1M.
+   * Reasoning optional (`supported_efforts` includes `none`); `structured_outputs` / `response_format` supported.
+   *
+   * @see https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017
+   */
+  'openrouter:deepseek-v4.1-flash-1017:nitro': ModelConfig<'openrouter'>;
+  'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro': ModelConfig<'openrouter'>;
+  /**
    * DeepSeek V4 Pro - 旗舰推理
    *
    * 定价参考（2026.05）：Input $0.435/M, Output $0.87/M, Context 1M
@@ -1617,6 +1628,15 @@ const modelRegistry = new Map<string, ModelConfig>([
   // DeepSeek V4 Flash
   ['openrouter:deepseek-v4-flash', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash' }],
   ['openrouter:deepseek/deepseek-v4-flash', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash' }],
+  // DeepSeek V4.1 Flash 1017 (:nitro) — OpenRouter metadata: reasoning optional (none supported), structured_outputs supported
+  [
+    'openrouter:deepseek-v4.1-flash-1017:nitro',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro' },
+  ],
+  [
+    'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro' },
+  ],
   // DeepSeek V4 Pro
   ['openrouter:deepseek-v4-pro', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro' }],
   ['openrouter:deepseek/deepseek-v4-pro', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro' }],

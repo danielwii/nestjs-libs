@@ -243,3 +243,28 @@ describe('getCostFromUsage requires an execution model key', () => {
       expect(getCostFromUsage(usage, key)).toBeNull();
   });
 });
+
+describe('getCostFromUsage DeepSeek V4.1 Flash 1017 (:nitro)', () => {
+  it('resolves catalog fallback pricing for both :nitro aliases and bare modelId', () => {
+    const usage = { inputTokens: 1_000_000, outputTokens: 1_000_000 };
+    // Catalog rate: $0.045/M input + $0.25/M output = $0.295
+    expect(getCostFromUsage(usage, 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro')).toBeCloseTo(0.295);
+    expect(getCostFromUsage(usage, 'openrouter:deepseek-v4.1-flash-1017:nitro')).toBeCloseTo(0.295);
+    expect(getCostFromUsage(usage, 'deepseek/deepseek-v4.1-flash-1017:nitro')).toBeCloseTo(0.295);
+  });
+
+  it('rejects ?reason=none query string per execution-key contract and prefers reported cost', () => {
+    expect(
+      getCostFromUsage(
+        { inputTokens: 1_000_000, outputTokens: 1_000_000 },
+        'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none',
+      ),
+    ).toBeNull();
+    expect(
+      getCostFromUsage(
+        { cost: 0.42, inputTokens: 1_000_000, outputTokens: 1_000_000 },
+        'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro',
+      ),
+    ).toBe(0.42);
+  });
+});
