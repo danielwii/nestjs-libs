@@ -1039,3 +1039,49 @@ describe('supportsForcedToolChoice', () => {
     }
   });
 });
+
+describe('DeepSeek V4.1 Flash 1017 (:nitro)', () => {
+  it('registers canonical and shorthand :nitro aliases without mandatory reasoning', () => {
+    for (const key of [
+      'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro',
+      'openrouter:deepseek-v4.1-flash-1017:nitro',
+    ] as const) {
+      expect(isModelRegistered(key)).toBe(true);
+      expect(getModel(key)).toEqual({
+        provider: 'openrouter',
+        modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro',
+      });
+      expect(isReasoningMandatory(key)).toBe(false);
+      expect(supportsForcedToolChoice(key)).toBe(true);
+    }
+  });
+
+  it('parses and validates ?reason=none without fallback', () => {
+    const spec: LLMModelSpec = 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none';
+    const parsed = parseModelSpec(spec);
+
+    expect(parsed.key).toBe('openrouter:deepseek/deepseek-v4.1-flash-1017:nitro');
+    expect(parsed.provider).toBe('openrouter');
+    expect(parsed.thinking).toBe('none');
+    expect(parsed.invalidReason).toBeUndefined();
+    expect(resolveThinkingForModel(parsed.key, 'none')).toEqual({
+      thinking: 'none',
+      paramFallbackApplied: false,
+    });
+
+    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
+    const savedKey = sysEnvMut.AI_OPENROUTER_API_KEY;
+    sysEnvMut.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
+    try {
+      const validation = validateModelSpec(spec);
+      expect(validation).toEqual({
+        ok: true,
+        parsed,
+        warnings: [],
+        effectiveThinking: 'none',
+      });
+    } finally {
+      sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
+    }
+  });
+});

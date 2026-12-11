@@ -338,4 +338,35 @@ describe('LLM ai namespace', () => {
     expect(provider.only).toEqual(['amazon-bedrock']);
     expect(provider.allow_fallbacks).toBe(false);
   });
+
+  it('sends reasoning effort=none and json_schema response_format for deepseek-v4.1-flash-1017:nitro?reason=none', async () => {
+    await callIgnoringError(() =>
+      LLM.generateText({
+        id: 'ai-deepseek-v41-flash-nitro-text',
+        model: 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none',
+        messages: SIMPLE_MESSAGE,
+        maxRetries: 0,
+      }),
+    );
+
+    const textBody = firstJsonBody();
+    expect(textBody.model).toBe('deepseek/deepseek-v4.1-flash-1017:nitro');
+    expect(textBody.reasoning).toEqual({ enabled: false, effort: 'none' });
+
+    capturedRequests = [];
+    await callIgnoringError(() =>
+      LLM.generateObject({
+        id: 'ai-deepseek-v41-flash-nitro-object',
+        model: 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none',
+        messages: SIMPLE_MESSAGE,
+        schema: z.object({ ok: z.boolean() }),
+        maxRetries: 0,
+      }),
+    );
+
+    const objectBody = firstJsonBody();
+    expect(objectBody.model).toBe('deepseek/deepseek-v4.1-flash-1017:nitro');
+    expect(objectBody.reasoning).toEqual({ enabled: false, effort: 'none' });
+    expect((objectBody.response_format as Record<string, unknown> | undefined)?.type).toBe('json_schema');
+  });
 });
