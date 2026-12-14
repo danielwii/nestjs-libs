@@ -25,16 +25,16 @@
  * });
  *
  * // 2a. 纯文本输出
- * const text = prompt.render({ timezone: 'Asia/Shanghai' });
+ * const compiled = prompt.compile({ timezone: 'Asia/Shanghai' });
  *
- * await generateText({ model, prompt: text });
+ * await generateText({ model, prompt: compiled.text });
  *
  * // 2b. Schema 输出 - Schema 与验证交给 AI SDK
  * const userSchema = z.object({ emotion: z.string() });
  *
  * await generateObject({
  *   model,
- *   prompt: prompt.render({ timezone: 'Asia/Shanghai' }),
+ *   prompt: prompt.compile({ timezone: 'Asia/Shanghai' }).text,
  *   schema: userSchema,
  * });
  * ```

@@ -483,13 +483,6 @@ function resolveOpenRouterCallOptions(
  * reasoningRequired 模型（如 MiniMax M2.5、Grok 4.1 Fast）：
  * thinking='none' 时不发送 disableThinking，避免 400 错误。
  */
-/**
- * OpenRouter/Anthropic prompt caching is prefix-based and only materialises at explicit breakpoints.
- * OpenRouter's automatic mode breakpoints the last message only, so the static prefix (tools +
- * system) is never cached on its own and every new turn re-bills it. Carrying the system prompt as
- * a system message with its own cacheControl adds a breakpoint right after it, making tools +
- * system a reusable cache entry across turns. Other providers get the plain string.
- */
 function messageContentHasNowTag(content: unknown): boolean {
   if (typeof content === 'string') return content.includes('<now');
   if (!Array.isArray(content)) return false;
@@ -540,6 +533,23 @@ function unwrapInstructionsText(
   return instructions.text;
 }
 
+function isPerTurnNowInstructions(instructions: CompiledInstructions | string | undefined): boolean {
+  return (
+    instructions !== undefined &&
+    typeof instructions !== 'string' &&
+    isCompiledInstructions(instructions) &&
+    instructions.kind === 'built' &&
+    instructions.nowMode === 'per-turn-now'
+  );
+}
+
+/**
+ * OpenRouter/Anthropic prompt caching is prefix-based and only materialises at explicit breakpoints.
+ * OpenRouter's automatic mode breakpoints the last message only, so the static prefix (tools +
+ * system) is never cached on its own and every new turn re-bills it. Carrying the system prompt as
+ * a system message with its own cacheControl adds a breakpoint right after it, making tools +
+ * system a reusable cache entry across turns. Other providers get the plain string.
+ */
 function cachedInstructions(modelKey: LLMModelKey, instructions: CompiledInstructions | string | undefined) {
   const instructionsText = unwrapInstructionsText(instructions, 'cachedInstructions');
   if (instructionsText === undefined) return undefined;
@@ -682,6 +692,7 @@ interface ResolveAIOptionsContext {
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
+  initialInstructions?: CompiledInstructions | string;
   /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
   onModelSelected?: (model: LLMModelKey | undefined) => void;
 }
@@ -692,10 +703,22 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
 ): PrepareStepFunction<TOOLS, RUNTIME_CONTEXT> | undefined {
   if (!prepareStep) return undefined;
 
+  let activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
+
   return async (options) => {
+    if (options.stepNumber === 0) {
+      activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
+    }
     context.onModelSelected?.(undefined);
     const result = await prepareStep(options);
-    if (!result) return undefined;
+    if (!result) {
+      if (activePerTurnNow && !messagesContainNowTag(options.messages)) {
+        throw Oops.Panic.Invariant(
+          `per-turn-now instructions at ${context.id}:prepareStep require a <now tag in messages`,
+        );
+      }
+      return undefined;
+    }
 
     const unsafe = result as Record<string, unknown>;
     if ('model' in unsafe || 'providerOptions' in unsafe || 'system' in unsafe) {
@@ -703,12 +726,14 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     }
 
     const { model: _model, providerOptions: _providerOptions, system: _system, llm, ...safe } = unsafe;
+    const stepMessages = (safe.messages as Message[] | undefined) ?? options.messages;
     if (safe.instructions !== undefined) {
-      const stepMessages = (safe.messages as Message[] | undefined) ?? options.messages;
-      safe.instructions = resolveInstructionsText(
-        safe.instructions as CompiledInstructions | string,
-        stepMessages,
-        `${context.id}:prepareStep`,
+      const rawStepInstructions = safe.instructions as CompiledInstructions | string;
+      safe.instructions = resolveInstructionsText(rawStepInstructions, stepMessages, `${context.id}:prepareStep`);
+      activePerTurnNow = isPerTurnNowInstructions(rawStepInstructions);
+    } else if (activePerTurnNow && !messagesContainNowTag(stepMessages)) {
+      throw Oops.Panic.Invariant(
+        `per-turn-now instructions at ${context.id}:prepareStep require a <now tag in messages`,
       );
     }
     if (safe.runtimeContext !== undefined) {
@@ -1708,6 +1733,7 @@ export class LLM {
           modelIdSuffix,
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
+          initialInstructions: instructions,
         },
       );
       const languageModel = createLanguageModelForCall(modelKey, modelIdSuffix);
@@ -1845,6 +1871,7 @@ export class LLM {
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       extractJson: true,
+      initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
@@ -2016,6 +2043,7 @@ export class LLM {
       modelSpec,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
+      initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;

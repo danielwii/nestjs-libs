@@ -9,6 +9,7 @@ import { embeddedNowInstructions, isCompiledInstructions, LLM, statelessInstruct
 import { resetLLMClients } from './llm.clients';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
+import { stepCountIs, tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
@@ -22,6 +23,7 @@ sysEnvMut.AI_BEDROCK_API_KEY ??= 'test-bedrock-key';
 const originalFetch = ApiFetcher.fetch;
 let capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
 let mockResponseMode: 'text' | 'object' | 'stream-text' | 'stream-tool' = 'text';
+let mockResponder: ((requestIndex: number, body: Record<string, unknown>) => Response) | undefined;
 
 function openRouterJson(content: string) {
   return new Response(
@@ -102,15 +104,18 @@ function openRouterToolStream(argsJson: string): Response {
 beforeEach(() => {
   capturedRequests = [];
   mockResponseMode = 'text';
+  mockResponder = undefined;
   (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
     url: string | URL | Request,
     init?: RequestInit,
   ) => {
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    const idx = capturedRequests.length;
     capturedRequests.push({
       url: typeof url === 'string' ? url : url instanceof URL ? url.href : url.url,
       body,
     });
+    if (mockResponder) return mockResponder(idx, body);
     if (mockResponseMode === 'object') return openRouterJson('{"ok":true}');
     if (mockResponseMode === 'stream-text') return openRouterTextStream('{"ok":true}');
     if (mockResponseMode === 'stream-tool') return openRouterToolStream('{"ok":true}');
@@ -154,7 +159,7 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(isCompiledInstructions(perTurn)).toBe(true);
   });
 
-  it('rejects forged non-string instructions across all entry points before opening stream or sending request', async () => {
+  it('rejects forged non-string instructions across Promise APIs before sending requests and throws synchronously on streaming APIs before opening streams', async () => {
     const forged = { kind: 'stateless', id: 'forged', text: 'Spoofed' } as unknown as typeof stateless;
     const fakeSymbol = Symbol('nestjs-libs.compiledInstructions');
     const spoofedSymbol = {
@@ -235,7 +240,7 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(capturedRequests).toHaveLength(0);
   });
 
-  it('rejects per-turn-now without <now in messages across all entry points before opening stream or sending request', async () => {
+  it('rejects per-turn-now without <now in messages across Promise APIs before sending requests and throws synchronously on streaming APIs before opening streams', async () => {
     await expect(
       LLM.generateText({
         id: 't5-missing-now-gt',
@@ -360,7 +365,21 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     ).rejects.toThrow(/<now/);
     expect(capturedRequests).toHaveLength(0);
 
-    // 3. No `llm` override + per-turn-now with <now in options.messages + runtime `system` strip & warning log
+    // 3. No `llm` override + per-turn-now with <now in options.messages (safe.messages omitted) -> passes, strips runtime `system`, and logs warning; fails when options.messages lacks <now>
+    await expect(
+      LLM.generateText({
+        id: 't5-step-per-turn-options-missing-now',
+        model: 'openrouter:grok-4.3',
+        instructions: stateless,
+        messages: msgWithoutNow,
+        maxRetries: 0,
+        ai: {
+          prepareStep: () => ({ instructions: perTurn }),
+        },
+      }),
+    ).rejects.toThrow(/<now/);
+    expect(capturedRequests).toHaveLength(0);
+
     const logRecords: LogRecord[] = [];
     await resetLogTape();
     await configure({
@@ -370,7 +389,6 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
         { category: [], lowestLevel: 'warning', sinks: ['mem'] },
       ],
     });
-    const stepCompiled = statelessInstructions({ id: 't5-step-ok', text: 'Step-level compiled prompt.' });
     try {
       await LLM.generateText({
         id: 't5-step-strip-system-no-llm',
@@ -384,7 +402,7 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
               system: 'EVIL_BYPASS_SYSTEM',
               model: 'evil:model',
               providerOptions: { evil: true },
-              instructions: stepCompiled,
+              instructions: perTurn,
             }) as unknown as LLMPrepareStepResult,
         },
       });
@@ -394,7 +412,7 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(capturedRequests).toHaveLength(1);
     const bodyStr = JSON.stringify(capturedRequests[0]!.body);
     expect(bodyStr).not.toContain('EVIL_BYPASS_SYSTEM');
-    expect(bodyStr).toContain('Step-level compiled prompt.');
+    expect(bodyStr).toContain('Verify per-turn-now guard');
     expect(
       logRecords.some((r) => r.message.join('').includes('raw model/providerOptions/system are managed by LLM')),
     ).toBe(true);
@@ -438,13 +456,239 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(JSON.stringify(capturedRequests[0]!.body)).toContain('Transitional step string');
   });
 
-  it('checkBedrockServiceTierSupport passes statelessInstructions probe prompt', async () => {
+  it('checkBedrockServiceTierSupport passes statelessInstructions probe prompt in Bedrock system payload', async () => {
     const matrix = await LLM.checkBedrockServiceTierSupport({
       keys: ['bedrock:kimi-k2.5'],
       tiers: ['flex'],
     });
     expect(matrix).toHaveLength(1);
     expect(capturedRequests).toHaveLength(1);
-    expect(JSON.stringify(capturedRequests[0]!.body)).toContain('Reply with exactly: ok');
+    expect(capturedRequests[0]!.body.system).toBeDefined();
+    expect(JSON.stringify(capturedRequests[0]!.body.system)).toContain('Reply with exactly: ok');
+  });
+
+  it('blocks prepareStep returning only { messages } without <now> when inheriting per-turn-now across generateText, streamObject, and streamText', async () => {
+    const tomorrowMessages = [{ role: 'user' as const, content: 'tomorrow' }];
+
+    // 1. generateText rejects before sending any provider request
+    await expect(
+      LLM.generateText({
+        id: 't5-f1-inherit-gt',
+        model: 'openrouter:grok-4.3',
+        instructions: perTurn,
+        messages: msgWithNow,
+        maxRetries: 0,
+        ai: {
+          prepareStep: () => ({ messages: tomorrowMessages }),
+        },
+      }),
+    ).rejects.toBeInstanceOf(Oops.Panic);
+    expect(capturedRequests).toHaveLength(0);
+
+    // 2. streamObject surfaces OopsError through the stream error channel before sending any provider request
+    const objStreamErrors: unknown[] = [];
+    const objStream = LLM.streamObject({
+      id: 't5-f1-inherit-so',
+      model: 'openrouter:grok-4.3',
+      schema,
+      instructions: perTurn,
+      messages: msgWithNow,
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ messages: tomorrowMessages }),
+        onError: ({ error }) => {
+          objStreamErrors.push(error);
+        },
+      },
+    });
+    const objStreamParts: Array<{ type: string; error?: unknown }> = [];
+    for await (const part of objStream.stream) {
+      objStreamParts.push(part as { type: string; error?: unknown });
+    }
+    await expect(objStream.output).rejects.toThrow();
+    expect(
+      objStreamErrors.some((err) => err instanceof Oops.Panic) ||
+        objStreamParts.some((p) => p.type === 'error' && p.error instanceof Oops.Panic),
+    ).toBe(true);
+    expect(capturedRequests).toHaveLength(0);
+
+    // 3. streamText surfaces OopsError through the stream error channel before sending any provider request
+    const textStreamErrors: unknown[] = [];
+    const textStream = LLM.streamText({
+      id: 't5-f1-inherit-st',
+      model: 'openrouter:grok-4.3',
+      instructions: perTurn,
+      messages: msgWithNow,
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ messages: tomorrowMessages }),
+        onError: ({ error }) => {
+          textStreamErrors.push(error);
+        },
+      },
+    });
+    const textStreamParts: Array<{ type: string; error?: unknown }> = [];
+    for await (const part of textStream.stream) {
+      textStreamParts.push(part as { type: string; error?: unknown });
+    }
+    expect(
+      textStreamErrors.some((err) => err instanceof Oops.Panic) ||
+        textStreamParts.some((p) => p.type === 'error' && p.error instanceof Oops.Panic),
+    ).toBe(true);
+    expect(capturedRequests).toHaveLength(0);
+  });
+
+  it('blocks multi-step tool-call loop at step 1 when prepareStep strips <now> without instructions (with and without llm override)', async () => {
+    const lookupTool = tool({
+      description: 'Lookup value',
+      inputSchema: z.object({ q: z.string() }),
+      execute: async ({ q }) => ({ q }),
+    });
+    const tomorrowMessages = [{ role: 'user' as const, content: 'tomorrow' }];
+    const toolCallResponse = () =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-tool-step',
+          object: 'chat.completion',
+          created: 0,
+          model: 'fixture-model',
+          choices: [
+            {
+              index: 0,
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 'call-step-0', type: 'function', function: { name: 'lookup', arguments: '{"q":"ok"}' } },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    for (const withLlmOverride of [false, true]) {
+      capturedRequests = [];
+      mockResponder = () => toolCallResponse();
+
+      await expect(
+        LLM.generateText({
+          id: `t5-f1-multistep-${withLlmOverride ? 'llm' : 'no-llm'}`,
+          model: 'openrouter:grok-4.3',
+          instructions: perTurn,
+          messages: msgWithNow,
+          maxRetries: 0,
+          ai: {
+            tools: { lookup: lookupTool },
+            stopWhen: stepCountIs(2),
+            prepareStep: ({ stepNumber }) => {
+              if (stepNumber === 1) {
+                return withLlmOverride
+                  ? { messages: tomorrowMessages, llm: { thinking: 'none' } }
+                  : { messages: tomorrowMessages };
+              }
+              return undefined;
+            },
+          },
+        }),
+      ).rejects.toBeInstanceOf(Oops.Panic);
+
+      // Step 0 dispatched, step 1 blocked before hitting provider
+      expect(capturedRequests).toHaveLength(1);
+    }
+  });
+
+  it('tracks dynamic per-turn-now state across steps (timeless -> per-turn-now -> stripped fails; per-turn-now -> timeless succeeds)', async () => {
+    const timeless = PromptBuilder.from({
+      id: 't5-timeless',
+      role: 'Assistant',
+      objective: 'Verify timeless transition',
+    }).compile({ nowMode: 'timeless' });
+    const lookupTool = tool({
+      description: 'Lookup value',
+      inputSchema: z.object({ q: z.string() }),
+      execute: async ({ q }) => ({ q }),
+    });
+    const tomorrowMessages = [{ role: 'user' as const, content: 'tomorrow' }];
+
+    mockResponder = () =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-transition',
+          object: 'chat.completion',
+          created: 0,
+          model: 'fixture-model',
+          choices: [
+            {
+              index: 0,
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 'call-t0', type: 'function', function: { name: 'lookup', arguments: '{"q":"ok"}' } },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    // 1. Dynamic transition: timeless -> step 0 switches to per-turn-now + <now> -> step 1 replaces messages without <now> -> blocked before step 1
+    capturedRequests = [];
+    await expect(
+      LLM.generateText({
+        id: 't5-f1-timeless-to-per-turn',
+        model: 'openrouter:grok-4.3',
+        instructions: timeless,
+        messages: msgWithoutNow,
+        maxRetries: 0,
+        ai: {
+          tools: { lookup: lookupTool },
+          stopWhen: stepCountIs(2),
+          prepareStep: ({ stepNumber }) => {
+            if (stepNumber === 0) return { instructions: perTurn, messages: msgWithNow };
+            return { messages: tomorrowMessages };
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(Oops.Panic);
+    expect(capturedRequests).toHaveLength(1);
+
+    // 2. Legitimate transition: per-turn-now -> step 0 switches to timeless + messages without <now> -> allowed
+    capturedRequests = [];
+    mockResponder = undefined;
+    await LLM.generateText({
+      id: 't5-f1-per-turn-to-timeless',
+      model: 'openrouter:grok-4.3',
+      instructions: perTurn,
+      messages: msgWithNow,
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ instructions: timeless, messages: tomorrowMessages }),
+      },
+    });
+    expect(capturedRequests).toHaveLength(1);
+    expect(JSON.stringify(capturedRequests[0]!.body.messages)).toContain('Verify timeless transition');
+
+    // 3. Legitimate transition: per-turn-now -> step 0 switches to statelessInstructions + messages without <now> -> allowed
+    capturedRequests = [];
+    await LLM.generateText({
+      id: 't5-f1-per-turn-to-stateless',
+      model: 'openrouter:grok-4.3',
+      instructions: perTurn,
+      messages: msgWithNow,
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ instructions: stateless, messages: tomorrowMessages }),
+      },
+    });
+    expect(capturedRequests).toHaveLength(1);
+    expect(JSON.stringify(capturedRequests[0]!.body.messages)).toContain('System instructions.');
   });
 });
