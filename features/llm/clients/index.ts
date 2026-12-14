@@ -42,6 +42,23 @@ export {
   type OpenRouterRoutingProfile,
 } from './openrouter.client';
 
+// Compiled instructions boundary helpers
+export {
+  appendBuiltPrompt,
+  appendCompiledInstructions,
+  embeddedNowInstructions,
+  isCompiledInstructions,
+  mapCompiledInstructions,
+  statelessInstructions,
+  type BuiltPrompt,
+  type BuiltPromptNowMode,
+  type CompileEmbeddedNowOptions,
+  type CompilePerTurnNowOptions,
+  type CompileTimelessOptions,
+  type CompiledInstructions,
+  type StatelessInstructions,
+} from '@app/utils/prompt.xml';
+
 // LLM 统一入口
 export { choice, noul, score } from '../../typesafe/questions';
 export { D } from '../decide';

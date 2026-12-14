@@ -9,7 +9,7 @@
 
 import 'reflect-metadata';
 
-import { LLM } from './llm.class';
+import { LLM, statelessInstructions } from './index';
 
 import { describe, expect, it } from 'bun:test';
 
@@ -42,6 +42,10 @@ describeOpenRouterLive('OpenRouter 2026-08 model catalog (live)', () => {
       const result = await LLM.generateText({
         id: `openrouter-catalog-live-${key.slice('openrouter:'.length).replaceAll('/', '-')}`,
         model: key,
+        instructions: statelessInstructions({
+          id: `openrouter-catalog-live-${key.slice('openrouter:'.length).replaceAll('/', '-')}`,
+          text: 'Reply concisely.',
+        }),
         messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
         thinking: 'none',
         maxOutputTokens: reasoningRequired ? 512 : 256,

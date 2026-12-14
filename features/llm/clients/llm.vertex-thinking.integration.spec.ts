@@ -12,6 +12,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -54,6 +55,10 @@ async function captureThinkingConfig(model: LLMModelKey, thinking: 'none' | 'low
     await LLM.generateText({
       id: `vertex-thinking-${model}-${thinking}`,
       model,
+      instructions: statelessInstructions({
+        id: `vertex-thinking-${model}-${thinking}`,
+        text: 'You are a test assistant.',
+      }),
       messages: [{ role: 'user', content: 'test' }],
       thinking,
       maxRetries: 0,

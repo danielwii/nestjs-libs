@@ -16,7 +16,7 @@
 
 import 'reflect-metadata';
 
-import { LLM } from './llm.class';
+import { LLM, statelessInstructions } from './index';
 
 import { describe, expect, it } from 'bun:test';
 
@@ -40,6 +40,7 @@ async function expectInvocable(model: LLMModelKey, expectNoThinking = false): Pr
   const result = await LLM.generateText({
     id: `${model.replaceAll(':', '-')}-live`,
     model,
+    instructions: statelessInstructions({ id: `${model.replaceAll(':', '-')}-live`, text: 'Reply concisely.' }),
     messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
     // Registry policy resolves this intent per access profile before request construction.
     thinking: 'none',

@@ -10,6 +10,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -23,6 +24,7 @@ sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 const UNSUPPORTED = 'openrouter:claude-sonnet-5.5'; // reasoningRequired + Anthropic family
 const SUPPORTED = 'openrouter:claude-sonnet-5'; // reasoning optional: forced tool choice accepted
 const MESSAGES = [{ role: 'user' as const, content: 'extract the city' }];
+const TEST_INSTRUCTIONS = statelessInstructions({ id: 'forced-tool-choice', text: 'Extract the city.' });
 const schema = z.object({ city: z.string() });
 const lookupTool = tool({ description: 'Lookup a city', inputSchema: schema, execute: async ({ city }) => ({ city }) });
 
@@ -85,6 +87,7 @@ describe('generateObjectViaTool on a model that rejects a forced tool choice', (
       id: 'forced-tool-unsupported',
       model: UNSUPPORTED,
       schema,
+      instructions: TEST_INSTRUCTIONS,
       messages: MESSAGES,
       maxRetries: 0,
     });
@@ -102,6 +105,7 @@ describe('generateObjectViaTool on a model that rejects a forced tool choice', (
         id: 'forced-tool-text-only',
         model: UNSUPPORTED,
         schema,
+        instructions: TEST_INSTRUCTIONS,
         messages: MESSAGES,
         maxRetries: 2,
       }),
@@ -114,6 +118,7 @@ describe('generateObjectViaTool on a model that rejects a forced tool choice', (
       id: 'forced-tool-supported',
       model: SUPPORTED,
       schema,
+      instructions: TEST_INSTRUCTIONS,
       messages: MESSAGES,
       maxRetries: 0,
     });
@@ -129,6 +134,7 @@ describe('generateText with a forced tool choice', () => {
       LLM.generateText({
         id: 'forced-required-unsupported',
         model: UNSUPPORTED,
+        instructions: TEST_INSTRUCTIONS,
         messages: MESSAGES,
         maxRetries: 0,
         ai: { tools: { lookup: lookupTool }, toolChoice: 'required' },
@@ -145,6 +151,7 @@ describe('generateText with a forced tool choice', () => {
       LLM.generateText({
         id: 'forced-named-unsupported',
         model: UNSUPPORTED,
+        instructions: TEST_INSTRUCTIONS,
         messages: MESSAGES,
         maxRetries: 0,
         ai: { tools: { lookup: lookupTool }, toolChoice: { type: 'tool', toolName: 'lookup' } },
@@ -157,6 +164,7 @@ describe('generateText with a forced tool choice', () => {
     await LLM.generateText({
       id: 'forced-auto-unsupported',
       model: UNSUPPORTED,
+      instructions: TEST_INSTRUCTIONS,
       messages: MESSAGES,
       maxRetries: 0,
       ai: { tools: { lookup: lookupTool }, toolChoice: 'auto' },
@@ -169,6 +177,7 @@ describe('generateText with a forced tool choice', () => {
     await LLM.generateText({
       id: 'forced-required-supported',
       model: SUPPORTED,
+      instructions: TEST_INSTRUCTIONS,
       messages: MESSAGES,
       maxRetries: 0,
       ai: { tools: { lookup: lookupTool }, toolChoice: 'required' },
@@ -184,6 +193,7 @@ describe('streamObjectViaTool on a model that rejects a forced tool choice', () 
       id: 'forced-stream-unsupported',
       model: UNSUPPORTED,
       schema,
+      instructions: TEST_INSTRUCTIONS,
       messages: MESSAGES,
       maxRetries: 0,
     });

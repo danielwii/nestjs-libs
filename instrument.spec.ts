@@ -102,7 +102,7 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
     const probeScript = `
       import * as Sentry from '@sentry/bun';
       import { z } from 'zod';
-      import { LLM } from './features/llm/clients/llm.class';
+      import { LLM, statelessInstructions } from './features/llm/clients';
 
       const client = Sentry.getClient();
       if (!client) {
@@ -153,6 +153,7 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
         id: 'sentry-preload-4img',
         model: 'openrouter:gemini-2.5-flash',
         schema: z.object({ ok: z.boolean() }),
+        instructions: statelessInstructions({ id: 'sentry-preload-4img', text: 'Inspect 4 images.' }),
         messages: [
           {
             role: 'user',

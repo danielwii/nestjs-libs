@@ -13,7 +13,7 @@
 
 import 'reflect-metadata';
 
-import { LLM } from './llm.class';
+import { LLM, statelessInstructions } from './index';
 
 import { describe, expect, it } from 'bun:test';
 
@@ -61,6 +61,10 @@ describeOpenRouterLive('OpenRouter Gemini 3.6 Flash reasoning capability (live)'
     const result = await LLM.generateText({
       id: 'gemini-3.6-openrouter-live-param-fallback',
       model: 'openrouter:gemini-3.6-flash',
+      instructions: statelessInstructions({
+        id: 'gemini-3.6-openrouter-live-param-fallback',
+        text: 'Reply concisely.',
+      }),
       messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
       thinking: 'none',
       maxOutputTokens: 256,
@@ -81,6 +85,7 @@ describeVertexLive('direct Vertex Gemini 3.6 Flash reasoning capability (live)',
     const noThinking = await LLM.generateText({
       id: 'gemini-3.6-vertex-live-no-thinking',
       model: 'vertex:gemini-3.6-flash',
+      instructions: statelessInstructions({ id: 'gemini-3.6-vertex-live-no-thinking', text: 'Reply concisely.' }),
       messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
       thinking: 'none',
       maxOutputTokens: 256,
@@ -90,6 +95,7 @@ describeVertexLive('direct Vertex Gemini 3.6 Flash reasoning capability (live)',
     const lowThinking = await LLM.generateText({
       id: 'gemini-3.6-vertex-live-low-thinking',
       model: 'vertex:gemini-3.6-flash',
+      instructions: statelessInstructions({ id: 'gemini-3.6-vertex-live-low-thinking', text: 'Reply concisely.' }),
       messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
       thinking: 'low',
       maxOutputTokens: 256,

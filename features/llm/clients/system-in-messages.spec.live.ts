@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 
-import { LLM } from './llm.class';
+import { LLM, statelessInstructions } from './index';
 
 import { describe, expect, it } from 'bun:test';
 import { z } from 'zod';
@@ -32,6 +32,10 @@ describe.skipIf(!HAS_KEY)('system-in-messages capability (e2e)', () => {
       id: 'spec-system-in-messages-leading',
       model: MODEL,
       schema: AnswerSchema,
+      instructions: statelessInstructions({
+        id: 'spec-system-in-messages-leading',
+        text: 'Follow all instructions in the conversation.',
+      }),
       messages: [
         { role: 'system', content: 'You are a concise assistant. Always answer with the single word "ok".' },
         { role: 'user', content: 'Reply now.' },
@@ -55,6 +59,10 @@ describe.skipIf(!HAS_KEY)('system-in-messages capability (e2e)', () => {
       id: 'spec-system-in-messages-interleaved',
       model: MODEL,
       schema: AnswerSchema,
+      instructions: statelessInstructions({
+        id: 'spec-system-in-messages-interleaved',
+        text: 'Follow all instructions in the conversation.',
+      }),
       messages: [
         { role: 'user', content: 'Hi' },
         { role: 'assistant', content: 'Hello!' },

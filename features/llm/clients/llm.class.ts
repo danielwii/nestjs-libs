@@ -33,6 +33,7 @@ import { mergeProvenanceLlmTags } from '@app/nest/trace/provenance-context';
 import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
+import { isCompiledInstructions, statelessInstructions } from '@app/utils/prompt.xml';
 
 import { getTypeSafeClient } from '../../typesafe/client';
 import { classifyTypeSafeError } from '../../typesafe/errors';
@@ -103,6 +104,7 @@ import type {
 import type { JSONObject } from '@ai-sdk/provider';
 import type { Context } from '@ai-sdk/provider-utils';
 import type { OopsError } from '@app/nest/exceptions/oops-error';
+import type { CompiledInstructions } from '@app/utils/prompt.xml';
 import type { Questions, SystemOneRequest, SystemOneResult } from '@typesafe-ai/sdk';
 import type {
   LanguageModel,
@@ -205,7 +207,8 @@ export interface LLMPrepareStepOptions {
 }
 
 export type LLMPrepareStepResult<TOOLS extends ToolSet = ToolSet, RUNTIME_CONTEXT extends Context = Context> =
-  | (Omit<NonNullable<PrepareStepResult<TOOLS, RUNTIME_CONTEXT>>, LLMReservedAIKeys | 'system'> & {
+  | (Omit<NonNullable<PrepareStepResult<TOOLS, RUNTIME_CONTEXT>>, LLMReservedAIKeys | 'instructions' | 'system'> & {
+      instructions?: CompiledInstructions | string;
       llm?: LLMPrepareStepOptions;
     })
   | undefined;
@@ -275,7 +278,7 @@ interface BaseParams {
   /** LLM Model Spec，如 'openrouter:grok-4.3' 或 'openrouter:grok-4.3?reason=low' */
   model: LLMModelSpec;
   /** System prompt（AI SDK v7 词汇：instructions） */
-  instructions?: string;
+  instructions?: CompiledInstructions | string;
   /** 消息列表 */
   messages: Message[];
   /** Thinking 强度，默认 'none' */
@@ -480,6 +483,66 @@ function resolveOpenRouterCallOptions(
  * reasoningRequired 模型（如 MiniMax M2.5、Grok 4.1 Fast）：
  * thinking='none' 时不发送 disableThinking，避免 400 错误。
  */
+function messageContentHasNowTag(content: unknown): boolean {
+  if (typeof content === 'string') return content.includes('<now');
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (part) =>
+      typeof part === 'object' &&
+      part !== null &&
+      'text' in part &&
+      typeof (part as { text?: unknown }).text === 'string' &&
+      (part as { text: string }).text.includes('<now'),
+  );
+}
+
+function messagesContainNowTag(messages: readonly Message[] | undefined): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.some((message) => messageContentHasNowTag(message.content));
+}
+
+function resolveInstructionsText(
+  instructions: CompiledInstructions | string | undefined,
+  messages: readonly Message[] | undefined,
+  callSiteId: string,
+): string | undefined {
+  if (instructions === undefined) return undefined;
+  if (typeof instructions === 'string') return instructions;
+  if (!isCompiledInstructions(instructions)) {
+    throw Oops.Panic.Invariant(
+      `Invalid CompiledInstructions at ${callSiteId}: expected a sealed envelope from Prompt.compile, embeddedNowInstructions, or statelessInstructions`,
+    );
+  }
+  if (instructions.kind === 'built' && instructions.nowMode === 'per-turn-now' && !messagesContainNowTag(messages)) {
+    throw Oops.Panic.Invariant(`per-turn-now instructions at ${callSiteId} require a <now tag in messages`);
+  }
+  return instructions.text;
+}
+
+function unwrapInstructionsText(
+  instructions: CompiledInstructions | string | undefined,
+  callSiteId: string,
+): string | undefined {
+  if (instructions === undefined) return undefined;
+  if (typeof instructions === 'string') return instructions;
+  if (!isCompiledInstructions(instructions)) {
+    throw Oops.Panic.Invariant(
+      `Invalid CompiledInstructions at ${callSiteId}: expected a sealed envelope from Prompt.compile, embeddedNowInstructions, or statelessInstructions`,
+    );
+  }
+  return instructions.text;
+}
+
+function isPerTurnNowInstructions(instructions: CompiledInstructions | string | undefined): boolean {
+  return (
+    instructions !== undefined &&
+    typeof instructions !== 'string' &&
+    isCompiledInstructions(instructions) &&
+    instructions.kind === 'built' &&
+    instructions.nowMode === 'per-turn-now'
+  );
+}
+
 /**
  * OpenRouter/Anthropic prompt caching is prefix-based and only materialises at explicit breakpoints.
  * OpenRouter's automatic mode breakpoints the last message only, so the static prefix (tools +
@@ -487,12 +550,13 @@ function resolveOpenRouterCallOptions(
  * a system message with its own cacheControl adds a breakpoint right after it, making tools +
  * system a reusable cache entry across turns. Other providers get the plain string.
  */
-function cachedInstructions(modelKey: LLMModelKey, instructions: string | undefined) {
-  if (instructions === undefined) return undefined;
-  if (getProvider(modelKey) !== 'openrouter') return instructions;
+function cachedInstructions(modelKey: LLMModelKey, instructions: CompiledInstructions | string | undefined) {
+  const instructionsText = unwrapInstructionsText(instructions, 'cachedInstructions');
+  if (instructionsText === undefined) return undefined;
+  if (getProvider(modelKey) !== 'openrouter') return instructionsText;
   return {
     role: 'system' as const,
-    content: instructions,
+    content: instructionsText,
     providerOptions: { openrouter: { cacheControl: { type: 'ephemeral' } } },
   };
 }
@@ -628,6 +692,7 @@ interface ResolveAIOptionsContext {
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
+  initialInstructions?: CompiledInstructions | string;
   /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
   onModelSelected?: (model: LLMModelKey | undefined) => void;
 }
@@ -638,17 +703,39 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
 ): PrepareStepFunction<TOOLS, RUNTIME_CONTEXT> | undefined {
   if (!prepareStep) return undefined;
 
+  let activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
+
   return async (options) => {
+    if (options.stepNumber === 0) {
+      activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
+    }
     context.onModelSelected?.(undefined);
     const result = await prepareStep(options);
-    if (!result) return undefined;
-
-    const unsafe = result as Record<string, unknown>;
-    if ('model' in unsafe || 'providerOptions' in unsafe) {
-      aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: raw model/providerOptions are managed by LLM and ignored; use llm.model instead`;
+    if (!result) {
+      if (activePerTurnNow && !messagesContainNowTag(options.messages)) {
+        throw Oops.Panic.Invariant(
+          `per-turn-now instructions at ${context.id}:prepareStep require a <now tag in messages`,
+        );
+      }
+      return undefined;
     }
 
-    const { model: _model, providerOptions: _providerOptions, llm, ...safe } = unsafe;
+    const unsafe = result as Record<string, unknown>;
+    if ('model' in unsafe || 'providerOptions' in unsafe || 'system' in unsafe) {
+      aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: raw model/providerOptions/system are managed by LLM and ignored; use llm.model or instructions instead`;
+    }
+
+    const { model: _model, providerOptions: _providerOptions, system: _system, llm, ...safe } = unsafe;
+    const stepMessages = (safe.messages as Message[] | undefined) ?? options.messages;
+    if (safe.instructions !== undefined) {
+      const rawStepInstructions = safe.instructions as CompiledInstructions | string;
+      safe.instructions = resolveInstructionsText(rawStepInstructions, stepMessages, `${context.id}:prepareStep`);
+      activePerTurnNow = isPerTurnNowInstructions(rawStepInstructions);
+    } else if (activePerTurnNow && !messagesContainNowTag(stepMessages)) {
+      throw Oops.Panic.Invariant(
+        `per-turn-now instructions at ${context.id}:prepareStep require a <now tag in messages`,
+      );
+    }
     if (safe.runtimeContext !== undefined) {
       safe.runtimeContext = mergeProvenanceRuntimeContext(safe.runtimeContext as RUNTIME_CONTEXT);
     }
@@ -693,6 +780,16 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
   };
 }
 
+type ResolvedLLMAIOptions<
+  TOOLS extends ToolSet,
+  RUNTIME_CONTEXT extends Context,
+  OPTIONS extends {
+    prepareStep?: LLMPrepareStepFunction<TOOLS, RUNTIME_CONTEXT>;
+  },
+> = Omit<OPTIONS, 'prepareStep'> & {
+  prepareStep?: PrepareStepFunction<TOOLS, RUNTIME_CONTEXT>;
+};
+
 function resolveLLMAIOptions<
   TOOLS extends ToolSet,
   RUNTIME_CONTEXT extends Context,
@@ -701,21 +798,30 @@ function resolveLLMAIOptions<
     stopWhen?: StopCondition<TOOLS, RUNTIME_CONTEXT> | Array<StopCondition<TOOLS, RUNTIME_CONTEXT>>;
     prepareStep?: LLMPrepareStepFunction<TOOLS, RUNTIME_CONTEXT>;
   },
->(ai: OPTIONS | undefined, context: ResolveAIOptionsContext): OPTIONS | undefined {
+>(
+  ai: OPTIONS | undefined,
+  context: ResolveAIOptionsContext,
+): ResolvedLLMAIOptions<TOOLS, RUNTIME_CONTEXT, OPTIONS> | undefined {
   if (!ai) return undefined;
 
   const source = ai as Record<string, unknown>;
-  if ('model' in source || 'providerOptions' in source) {
-    aiLogger.warning`[options] id=${context.id}, method=${context.method}: raw model/providerOptions are managed by LLM and ignored`;
+  if ('model' in source || 'providerOptions' in source || 'system' in source || 'instructions' in source) {
+    aiLogger.warning`[options] id=${context.id}, method=${context.method}: raw model/providerOptions/system/instructions are managed by LLM and ignored`;
   }
 
-  const { model: _model, providerOptions: _providerOptions, ...safe } = source;
+  const {
+    model: _model,
+    providerOptions: _providerOptions,
+    system: _system,
+    instructions: _instructions,
+    ...safe
+  } = source;
   const merged = { ...safe } as Record<string, unknown>;
   if (merged.prepareStep) {
     merged.prepareStep = wrapPrepareStep(merged.prepareStep as LLMPrepareStepFunction<TOOLS, RUNTIME_CONTEXT>, context);
   }
 
-  return merged as OPTIONS;
+  return merged as ResolvedLLMAIOptions<TOOLS, RUNTIME_CONTEXT, OPTIONS>;
 }
 
 function mergeHeaders(
@@ -1091,9 +1197,10 @@ export class LLM {
     modelKey: string,
     schema: z.ZodType,
     messages: Message[],
-    instructions?: string,
+    instructions?: CompiledInstructions | string,
     extra?: Record<string, unknown>,
   ): void {
+    const instructionsText = unwrapInstructionsText(instructions, id);
     if (!SysEnv.isCliMode) return;
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1107,7 +1214,7 @@ export class LLM {
             id,
             method,
             model: modelKey,
-            instructions,
+            instructions: instructionsText,
             messages,
             jsonSchema: jsonSchemaObj,
             ...extra,
@@ -1208,7 +1315,13 @@ export class LLM {
    *
    * 帮助排查"空 schema"等结构性问题，不需要开 Proxyman。
    */
-  private static logInputSummary(id: string, schema: z.ZodType, messages: Message[], instructions?: string): void {
+  private static logInputSummary(
+    id: string,
+    schema: z.ZodType,
+    messages: Message[],
+    instructions?: CompiledInstructions | string,
+  ): void {
+    const instructionsText = unwrapInstructionsText(instructions, id);
     // [DEF-10 C1 Eliminate] 使用 LogTape 原生惰性回呼：非 debug 级别下零计算、零分配；
     // 开启 debug 时按 AI SDK ModelMessage 强类型分派摘要，严禁对二进制 Buffer 调用 JSON.stringify。
     LLM.logger.debug((l) => {
@@ -1217,7 +1330,7 @@ export class LLM {
           ? Object.keys(schema.shape)
           : ['(non-object schema)'];
       const msgSummary = summarizeMessages(messages);
-      const instructionsPart = instructions ? `, instructions=${instructions.length}ch` : '';
+      const instructionsPart = instructionsText ? `, instructions=${instructionsText.length}ch` : '';
 
       return l`[LLM:input] id=${id}, schema=[${schemaKeys.join(',')}], messages=[${msgSummary}]${instructionsPart}`;
     });
@@ -1366,6 +1479,7 @@ export class LLM {
       telemetry = DEFAULT_TELEMETRY,
     } = params;
 
+    const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
 
@@ -1374,8 +1488,8 @@ export class LLM {
       // Per-key policy from original intent (not primary's already-fallback'd thinking)
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(id, 'generateObject', modelKey, effectiveThinking, fb, spec.vertex?.tier, spec.vertex?.requestType);
-      LLM.logInputSummary(id, schema, messages, instructions);
-      LLM.captureRequest(id, 'generateObject', modelKey, schema, messages, instructions);
+      LLM.logInputSummary(id, schema, messages, resolvedInstructions);
+      LLM.captureRequest(id, 'generateObject', modelKey, schema, messages, resolvedInstructions);
 
       const languageModel = createLanguageModel(modelKey);
       const provider = getProvider(modelKey);
@@ -1394,7 +1508,7 @@ export class LLM {
         const result = await generateText({
           model: languageModel,
           output: Output.object({ schema }),
-          instructions: cachedInstructions(modelKey, instructions),
+          instructions: cachedInstructions(modelKey, resolvedInstructions),
           messages,
           providerOptions,
           headers: tierHeaders,
@@ -1596,6 +1710,7 @@ export class LLM {
       modelIdSuffix,
     } = params;
 
+    const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const telemetry = callerTelemetry ?? ai?.telemetry ?? DEFAULT_TELEMETRY;
@@ -1618,6 +1733,7 @@ export class LLM {
           modelIdSuffix,
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
+          initialInstructions: instructions,
         },
       );
       const languageModel = createLanguageModelForCall(modelKey, modelIdSuffix);
@@ -1655,7 +1771,9 @@ export class LLM {
         const result = await generateText({
           ...(aiOptions ?? {}),
           model: languageModel,
-          ...(instructions !== undefined ? { instructions: cachedInstructions(modelKey, instructions) } : {}),
+          ...(resolvedInstructions !== undefined
+            ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
+            : {}),
           prompt: undefined,
           messages,
           providerOptions,
@@ -1743,6 +1861,7 @@ export class LLM {
       ai,
     } = params;
 
+    const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(ai, {
@@ -1752,6 +1871,7 @@ export class LLM {
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       extractJson: true,
+      initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
@@ -1760,8 +1880,8 @@ export class LLM {
       fallbackLogger.warning`[LLM:fallback-ignored] id=${id}, method=streamObject — stream methods do not support fallback, only primary model=${modelKey} will be used. fallback=[${spec.fallbackModels.join(',')}]`;
     }
     LLM.logStart(id, 'streamObject', modelKey, spec.thinking, undefined, spec.vertex?.tier, spec.vertex?.requestType);
-    LLM.logInputSummary(id, schema, messages, instructions);
-    LLM.captureRequest(id, 'streamObject', modelKey, schema, messages, instructions);
+    LLM.logInputSummary(id, schema, messages, resolvedInstructions);
+    LLM.captureRequest(id, 'streamObject', modelKey, schema, messages, resolvedInstructions);
 
     const model = createLanguageModelForCall(modelKey, undefined, { extractJson: true });
 
@@ -1833,7 +1953,9 @@ export class LLM {
       ...restAiOptions,
       model,
       output,
-      ...(instructions !== undefined ? { instructions: cachedInstructions(modelKey, instructions) } : {}),
+      ...(resolvedInstructions !== undefined
+        ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
+        : {}),
       prompt: undefined,
       messages,
       providerOptions,
@@ -1908,6 +2030,7 @@ export class LLM {
       ai,
     } = params;
 
+    const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const aiOptions = resolveLLMAIOptions<
@@ -1920,6 +2043,7 @@ export class LLM {
       modelSpec,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
+      initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
@@ -2000,7 +2124,9 @@ export class LLM {
     const streamRequest: FullStreamTextRequest<TOOLS, RUNTIME_CONTEXT, OUTPUT> = {
       ...restAiOptions,
       model: languageModel,
-      ...(instructions !== undefined ? { instructions: cachedInstructions(modelKey, instructions) } : {}),
+      ...(resolvedInstructions !== undefined
+        ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
+        : {}),
       prompt: undefined,
       messages,
       providerOptions,
@@ -2082,6 +2208,7 @@ export class LLM {
       parallelToolCalls = true,
     } = params;
 
+    const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
 
@@ -2097,8 +2224,8 @@ export class LLM {
         spec.vertex?.tier,
         spec.vertex?.requestType,
       );
-      LLM.logInputSummary(id, schema, messages, instructions);
-      LLM.captureRequest(id, 'generateObjectViaTool', modelKey, schema, messages, instructions, {
+      LLM.logInputSummary(id, schema, messages, resolvedInstructions);
+      LLM.captureRequest(id, 'generateObjectViaTool', modelKey, schema, messages, resolvedInstructions, {
         toolName,
         toolDescription,
       });
@@ -2144,7 +2271,7 @@ export class LLM {
       try {
         const result = await generateText({
           model: languageModel,
-          instructions: cachedInstructions(modelKey, instructions),
+          instructions: cachedInstructions(modelKey, resolvedInstructions),
           messages,
           tools,
           toolChoice,
@@ -2265,7 +2392,7 @@ export class LLM {
    * }
    * ```
    */
-  static async *streamObjectViaTool<T>(
+  static streamObjectViaTool<T>(
     params: GenerateObjectParams<T> & {
       /** Tool 名称 */
       toolName?: string;
@@ -2273,12 +2400,25 @@ export class LLM {
       toolDescription?: string;
     },
   ): AsyncGenerator<ToolStreamEvent<T>> {
+    // Synchronous pre-stream validation so forged envelopes or missing per-turn <now fail before opening a stream.
+    const resolvedInstructions = resolveInstructionsText(params.instructions, params.messages, params.id);
+    return LLM.streamObjectViaToolCore(params, resolvedInstructions);
+  }
+
+  private static async *streamObjectViaToolCore<T>(
+    params: GenerateObjectParams<T> & {
+      /** Tool 名称 */
+      toolName?: string;
+      /** Tool 描述（帮助 LLM 理解何时使用） */
+      toolDescription?: string;
+    },
+    resolvedInstructions: string | undefined,
+  ): AsyncGenerator<ToolStreamEvent<T>> {
     const startTime = Date.now();
     const {
       model: modelSpec,
       id,
       schema,
-      instructions,
       messages,
       thinking: callerThinking = 'none',
       openrouter,
@@ -2330,7 +2470,7 @@ export class LLM {
 
     const result = streamText({
       model: languageModel,
-      instructions: cachedInstructions(modelKey, instructions),
+      instructions: cachedInstructions(modelKey, resolvedInstructions),
       messages,
       tools,
       toolChoice,
@@ -2775,6 +2915,10 @@ export class LLM {
         await LLM.generateText({
           id: 'bedrock-tier-availability-probe',
           model: spec as LLMModelSpec,
+          instructions: statelessInstructions({
+            id: 'bedrock-tier-availability-probe',
+            text: 'Reply with exactly: ok',
+          }),
           messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
           maxRetries: 0,
           timeout: options?.timeoutMs ?? 45_000,

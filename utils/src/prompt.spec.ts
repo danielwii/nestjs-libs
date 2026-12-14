@@ -11,7 +11,16 @@ import {
   TimeSensitivity,
   zonedAt,
 } from './prompt';
-import { PromptBuilder, renderStandingLanguagePreference } from './prompt.xml';
+import {
+  appendBuiltPrompt,
+  appendCompiledInstructions,
+  embeddedNowInstructions,
+  isCompiledInstructions,
+  mapCompiledInstructions,
+  PromptBuilder,
+  renderStandingLanguagePreference,
+  statelessInstructions,
+} from './prompt.xml';
 
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
 import dedent from 'dedent';
@@ -95,7 +104,7 @@ describe('Prompt', () => {
       .language('中文')
       .build();
 
-    const result = prompt.render({ timezone: 'UTC', sensitivity: TimeSensitivity.Minute });
+    const result = prompt.compile({ timezone: 'UTC', sensitivity: TimeSensitivity.Minute }).text;
 
     expect(result).toBe(dedent`
       [emotion-analysis:1.0]
@@ -153,7 +162,7 @@ describe('PromptBuilder', () => {
       .language('zh-Hans')
       .build();
 
-    const result = prompt.render({ timezone: 'UTC', sensitivity: TimeSensitivity.Minute });
+    const result = prompt.compile({ timezone: 'UTC', sensitivity: TimeSensitivity.Minute }).text;
 
     expect(result).toBe(dedent`
       [builder-test:1.2]
@@ -193,11 +202,11 @@ describe('PromptBuilder', () => {
       language: 'en',
     };
 
-    const without = PromptBuilder.from({ ...base }).render({ timezone: 'UTC' });
+    const without = PromptBuilder.from({ ...base }).compile({ timezone: 'UTC' }).text;
     expect(without).not.toContain('Standing language request');
 
     const passage = 'The user explicitly asked you to speak English with them — treat this as a standing request.';
-    const withStanding = PromptBuilder.from({ ...base, languageStanding: passage }).render({ timezone: 'UTC' });
+    const withStanding = PromptBuilder.from({ ...base, languageStanding: passage }).compile({ timezone: 'UTC' }).text;
     expect(withStanding).toContain(
       `Standing language request (it takes precedence over the dominant language of the current message and over the configured fallback above, and stays in effect until the user makes a new explicit request): ${passage}`,
     );
@@ -215,7 +224,7 @@ describe('PromptBuilder', () => {
       objective: 'Reply',
       instructions: ['Be helpful'],
       languageStanding: passage,
-    }).render({ timezone: 'UTC' });
+    }).compile({ timezone: 'UTC' }).text;
     expect(rendered).toContain('<language priority="critical">');
     expect(rendered).toContain(
       `Standing language request (it takes precedence over the dominant language of the current message, and stays in effect until the user makes a new explicit request): ${passage}`,
@@ -235,7 +244,7 @@ describe('PromptBuilder', () => {
       language: 'en',
       languagePolicy: 'system-output',
       languageStanding: passage,
-    }).render({ timezone: 'UTC' });
+    }).compile({ timezone: 'UTC' }).text;
     expect(rendered).toContain('System output language: "en"');
     expect(rendered).not.toContain(passage);
     expect(rendered).not.toContain('Standing language request');
@@ -249,7 +258,7 @@ describe('PromptBuilder', () => {
       instructions: ['Be helpful'],
       languagePolicy: 'system-output',
       languageStanding: 'The user explicitly asked you to speak English with them.',
-    }).render({ timezone: 'UTC' });
+    }).compile({ timezone: 'UTC' }).text;
     expect(rendered).not.toContain('<language priority="critical">');
     expect(rendered).not.toContain('Standing language request');
   });
@@ -289,7 +298,7 @@ describe('PromptBuilder', () => {
       sensitivity: TimeSensitivity.Minute,
     } as const;
 
-    const fromConfig = PromptBuilder.from(config).render(renderOptions);
+    const fromConfig = PromptBuilder.from(config).compile(renderOptions).text;
     const fromChain = new PromptBuilder(config.id, config.version)
       .role(config.role)
       .objective(config.objective)
@@ -304,7 +313,7 @@ describe('PromptBuilder', () => {
       .language(config.language, config.languagePolicy)
       .epilogue(config.epilogue)
       .build()
-      .render(renderOptions);
+      .compile(renderOptions).text;
 
     expect(fromConfig).toBe(fromChain);
   });
@@ -314,11 +323,11 @@ describe('PromptBuilder', () => {
       id: 'fixed-clock',
       role: '测试角色',
       objective: '验证固定时钟',
-    }).render({
+    }).compile({
       now: '2024-01-15T02:30:00Z',
       timezone: 'Asia/Shanghai',
       sensitivity: TimeSensitivity.Minute,
-    });
+    }).text;
 
     expect(rendered).toContain('Now:2024-01-15 Monday 10:30 in the morning (Asia/Shanghai)');
   });
@@ -330,7 +339,7 @@ describe('PromptBuilder', () => {
       objective: '生成需要保存的摘要',
       language: 'zh-Hans',
       languagePolicy: 'system-output',
-    }).render({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' });
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
 
     expect(rendered).toContain('System output language: "zh-Hans"');
     expect(rendered).toContain('content intended for storage, cards, or other UI output');
@@ -341,7 +350,7 @@ describe('PromptBuilder', () => {
   for (const timezone of ['+8', '+08:00']) {
     it(`displays fixed offset ${timezone}`, () => {
       const prompt = new PromptBuilder('tz-test', '1.0').role('测试').objective('验证时区').build();
-      expect(prompt.render({ timezone, sensitivity: TimeSensitivity.Minute })).toContain(
+      expect(prompt.compile({ timezone, sensitivity: TimeSensitivity.Minute }).text).toContain(
         'Now:2024-01-15 Monday 18:30 in the evening (UTC+8)',
       );
     });
@@ -350,7 +359,7 @@ describe('PromptBuilder', () => {
   it('应该正确处理 IANA 格式时区 "Asia/Tokyo"', () => {
     const prompt = new PromptBuilder('tz-test', '1.0').role('测试').objective('验证时区').build();
 
-    const result = prompt.render({ timezone: 'Asia/Tokyo', sensitivity: TimeSensitivity.Minute });
+    const result = prompt.compile({ timezone: 'Asia/Tokyo', sensitivity: TimeSensitivity.Minute }).text;
     expect(result).toContain('Now:2024-01-15 Monday 19:30 in the evening (Asia/Tokyo)');
   });
 
@@ -548,10 +557,13 @@ describe('cache-aware prompt decorators', () => {
     expect(() => formatLocalDateTime(undefined, TimeSensitivity.Minute, 'not-a-real-zone')).toThrow(Oops.Block);
   });
 
-  it('render with now:null omits the trailing Now line so the system prompt stays static', () => {
+  it('compile with per-turn-now or timeless omits the trailing Now line so the system prompt stays static', () => {
     const prompt = PromptBuilder.from({ id: 't', role: 'r', objective: 'o' });
-    expect(prompt.render({ timezone: 'Asia/Hong_Kong' })).toMatch(/\nNow:/);
-    expect(prompt.render({ timezone: 'Asia/Hong_Kong', now: null })).not.toMatch(/Now:/);
+    expect(prompt.compile({ timezone: 'Asia/Hong_Kong' }).text).toMatch(/\nNow:/);
+    expect(prompt.compile({ nowMode: 'per-turn-now' }).text).not.toMatch(/Now:/);
+    expect(prompt.compile({ nowMode: 'timeless' }).text).not.toMatch(/Now:/);
+    // @deprecated transitional render() parity
+    expect(prompt.render({ timezone: 'Asia/Hong_Kong', now: null })).toBe(prompt.compile({ nowMode: 'timeless' }).text);
   });
 });
 
@@ -651,5 +663,154 @@ describe('readLocalTime (tz-d6: the one validate+project+render core)', () => {
 
     const unambiguous = readLocalTime('2026-11-01T12:00:00Z', LA, LA, TimeSensitivity.Hour);
     expect(unambiguous.text).toBe('2026-11-01 Sunday 04 AM in the morning (America/Los_Angeles)');
+  });
+});
+
+describe('CompiledInstructions nominal boundary (CALO-SPEC-113 S5a)', () => {
+  const samplePrompt = PromptBuilder.from({
+    id: 'compiled-boundary-test',
+    version: '1.0',
+    role: 'Assistant',
+    objective: 'Test compilation boundary',
+  });
+
+  it('Prompt.compile three overloads produce frozen sealed BuiltPrompt envelopes', () => {
+    const embeddedDefault = samplePrompt.compile({ timezone: 'UTC' });
+    const embeddedExplicit = samplePrompt.compile({
+      nowMode: 'embedded-now',
+      timezone: 'Asia/Tokyo',
+      now: '2024-01-15T10:30:00Z',
+    });
+    const perTurn = samplePrompt.compile({ nowMode: 'per-turn-now' });
+    const timeless = samplePrompt.compile({ nowMode: 'timeless' });
+
+    for (const compiled of [embeddedDefault, embeddedExplicit, perTurn, timeless]) {
+      expect(isCompiledInstructions(compiled)).toBe(true);
+      expect(Object.isFrozen(compiled)).toBe(true);
+      expect(compiled.kind).toBe('built');
+    }
+
+    expect(embeddedDefault.nowMode).toBe('embedded-now');
+    expect(embeddedDefault.text).toContain('Now:2024-01-15 Monday 10:30 in the morning (UTC)');
+    expect(embeddedExplicit.nowMode).toBe('embedded-now');
+    expect(embeddedExplicit.text).toContain('Now:2024-01-15 Monday 19:30 in the evening (Asia/Tokyo)');
+    expect(perTurn.nowMode).toBe('per-turn-now');
+    expect(perTurn.text).not.toContain('Now:');
+    expect(timeless.nowMode).toBe('timeless');
+    expect(timeless.text).not.toContain('Now:');
+  });
+
+  it('Prompt.compile rejects invalid embedded-now timezone, null now, and non-null timezone/now on per-turn-now/timeless', () => {
+    expect(() => samplePrompt.compile({ timezone: '' })).toThrow(Oops.Block);
+    expect(() => samplePrompt.compile({ timezone: 'invalid/zone' })).toThrow(Oops.Block);
+    expect(() =>
+      samplePrompt.compile({ nowMode: 'embedded-now', timezone: 'UTC', now: null } as unknown as Parameters<
+        typeof samplePrompt.compile
+      >[0]),
+    ).toThrow(Oops.Panic);
+    expect(() =>
+      samplePrompt.compile({ nowMode: 'per-turn-now', timezone: 'UTC' } as unknown as Parameters<
+        typeof samplePrompt.compile
+      >[0]),
+    ).toThrow(Oops.Panic);
+    expect(() =>
+      samplePrompt.compile({ nowMode: 'timeless', now: '2024-01-15T10:30:00Z' } as unknown as Parameters<
+        typeof samplePrompt.compile
+      >[0]),
+    ).toThrow(Oops.Panic);
+  });
+
+  it('Prompt.compile overload type checks reject mismatched options', () => {
+    const compileTimeOnly = () => {
+      // @ts-expect-error embedded-now requires timezone
+      samplePrompt.compile({});
+      // @ts-expect-error embedded-now forbids now: null
+      samplePrompt.compile({ nowMode: 'embedded-now', timezone: 'UTC', now: null });
+      // @ts-expect-error per-turn-now forbids string timezone
+      samplePrompt.compile({ nowMode: 'per-turn-now', timezone: 'UTC' });
+      // @ts-expect-error timeless forbids non-null now
+      samplePrompt.compile({ nowMode: 'timeless', now: '2024-01-15T10:30:00Z' });
+    };
+    expect(compileTimeOnly).toBeTypeOf('function');
+  });
+
+  it('embeddedNowInstructions validates <now tag, keeps uniform BuiltPrompt shape, and reports id on error', () => {
+    const valid = embeddedNowInstructions({
+      id: 'interview-system-prompt',
+      text: '<agent><now timezone="UTC">2024-01-15 Monday 10:30 in the morning</now></agent>',
+    });
+    expect(isCompiledInstructions(valid)).toBe(true);
+    expect(Object.isFrozen(valid)).toBe(true);
+    expect(valid.kind).toBe('built');
+    expect(valid.nowMode).toBe('embedded-now');
+    expect(Object.keys(valid).sort()).toEqual(['kind', 'nowMode', 'text']);
+
+    expect(() => embeddedNowInstructions({ id: 'missing-now-diag', text: '<agent>no time anchor</agent>' })).toThrow(
+      /missing-now-diag.*<now/,
+    );
+    try {
+      embeddedNowInstructions({ id: 'missing-now-diag', text: '<agent>no time anchor</agent>' });
+    } catch (error) {
+      expect(error).toBeInstanceOf(Oops.Panic);
+    }
+  });
+
+  it('statelessInstructions, mapCompiledInstructions, appendBuiltPrompt, and appendCompiledInstructions preserve seal and freeze', () => {
+    const baseStateless = statelessInstructions({ id: 'classifier', text: 'Classify input.' });
+    expect(isCompiledInstructions(baseStateless)).toBe(true);
+    expect(Object.isFrozen(baseStateless)).toBe(true);
+    expect(baseStateless.kind).toBe('stateless');
+    expect(baseStateless.id).toBe('classifier');
+
+    const mapped = mapCompiledInstructions(baseStateless, (raw) => `${raw}\nBe brief.`);
+    expect(isCompiledInstructions(mapped)).toBe(true);
+    expect(Object.isFrozen(mapped)).toBe(true);
+    expect(mapped.kind).toBe('stateless');
+    expect(mapped.id).toBe('classifier');
+    expect(mapped.text).toBe('Classify input.\nBe brief.');
+
+    const baseBuilt = samplePrompt.compile({ nowMode: 'per-turn-now' });
+    const appendedBuilt = appendBuiltPrompt(baseBuilt, '\nExtra rule');
+    expect(isCompiledInstructions(appendedBuilt)).toBe(true);
+    expect(Object.isFrozen(appendedBuilt)).toBe(true);
+    expect(appendedBuilt.nowMode).toBe('per-turn-now');
+    expect(appendedBuilt.text.endsWith('\nExtra rule')).toBe(true);
+
+    const appendedCompiled = appendCompiledInstructions(baseStateless, '\nExtra hint');
+    expect(isCompiledInstructions(appendedCompiled)).toBe(true);
+    expect(Object.isFrozen(appendedCompiled)).toBe(true);
+    expect(appendedCompiled.id).toBe('classifier');
+    expect(appendedCompiled.text).toBe('Classify input.\nExtra hint');
+
+    expect(appendBuiltPrompt(baseBuilt, '')).toBe(baseBuilt);
+    expect(appendCompiledInstructions(baseStateless, '')).toBe(baseStateless);
+  });
+
+  it('isCompiledInstructions rejects forged, spoofed-symbol, spread-copied, and non-frozen objects', () => {
+    const real = statelessInstructions({ id: 'real', text: 'Real prompt' });
+    const fakeSymbol = Symbol('nestjs-libs.compiledInstructions');
+
+    expect(isCompiledInstructions(null)).toBe(false);
+    expect(isCompiledInstructions('plain string')).toBe(false);
+    expect(isCompiledInstructions({ kind: 'stateless', id: 'fake', text: 'Fake' })).toBe(false);
+    expect(isCompiledInstructions({ [fakeSymbol]: true, kind: 'built', nowMode: 'timeless', text: 'Fake' })).toBe(
+      false,
+    );
+    expect(isCompiledInstructions({ ...real, text: 'Tampered via spread' })).toBe(false);
+    expect(isCompiledInstructions(Object.freeze({ ...real, text: 'Tampered and frozen' }))).toBe(false);
+    expect(isCompiledInstructions(Object.assign(Object.create(null), real, { text: 'Tampered via assign' }))).toBe(
+      false,
+    );
+
+    const forged = { kind: 'built', nowMode: 'timeless', text: 'forged' };
+    expect(() => appendBuiltPrompt(forged as unknown as Parameters<typeof appendBuiltPrompt>[0], '\nx')).toThrow(
+      Oops.Panic,
+    );
+    expect(() =>
+      appendCompiledInstructions(forged as unknown as Parameters<typeof appendCompiledInstructions>[0], '\nx'),
+    ).toThrow(Oops.Panic);
+    expect(() =>
+      mapCompiledInstructions(forged as unknown as Parameters<typeof mapCompiledInstructions>[0], (s) => s),
+    ).toThrow(Oops.Panic);
   });
 });
