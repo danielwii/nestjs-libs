@@ -8,19 +8,24 @@
  *
  * @example
  * ```typescript
- * import { LLM } from '@app/features/llm';
+ * import { LLM, statelessInstructions } from '@app/features/llm';
+ *
+ * const instructions = statelessInstructions({ id: 'analyzer', text: 'You are...' });
  *
  * const { object } = await LLM.generateObject({
+ *   id: 'example-object',
  *   model: 'openrouter:grok-4.3',
  *   schema: MySchema,
- *   instructions: 'You are...',
+ *   instructions,
  *   messages: [{ role: 'user', content: 'Hello' }],
  * });
  *
  * // 开启 thinking
- * const { object } = await LLM.generateObject({
+ * const { object: reasoned } = await LLM.generateObject({
+ *   id: 'example-object-thinking',
  *   model: 'openrouter:grok-4.3',
  *   schema: MySchema,
+ *   instructions,
  *   messages,
  *   thinking: 'high',
  * });
@@ -208,7 +213,7 @@ export interface LLMPrepareStepOptions {
 
 export type LLMPrepareStepResult<TOOLS extends ToolSet = ToolSet, RUNTIME_CONTEXT extends Context = Context> =
   | (Omit<NonNullable<PrepareStepResult<TOOLS, RUNTIME_CONTEXT>>, LLMReservedAIKeys | 'instructions' | 'system'> & {
-      instructions?: CompiledInstructions | string;
+      instructions?: CompiledInstructions;
       llm?: LLMPrepareStepOptions;
     })
   | undefined;
@@ -278,7 +283,7 @@ interface BaseParams {
   /** LLM Model Spec，如 'openrouter:grok-4.3' 或 'openrouter:grok-4.3?reason=low' */
   model: LLMModelSpec;
   /** System prompt（AI SDK v7 词汇：instructions） */
-  instructions?: CompiledInstructions | string;
+  instructions: CompiledInstructions;
   /** 消息列表 */
   messages: Message[];
   /** Thinking 强度，默认 'none' */
@@ -477,12 +482,6 @@ function resolveOpenRouterCallOptions(
   return callOpenRouter ?? specOpenRouter;
 }
 
-/**
- * 根据 Provider 和 thinking 强度生成 providerOptions
- *
- * reasoningRequired 模型（如 MiniMax M2.5、Grok 4.1 Fast）：
- * thinking='none' 时不发送 disableThinking，避免 400 错误。
- */
 function messageContentHasNowTag(content: unknown): boolean {
   if (typeof content === 'string') return content.includes('<now');
   if (!Array.isArray(content)) return false;
@@ -502,12 +501,10 @@ function messagesContainNowTag(messages: readonly Message[] | undefined): boolea
 }
 
 function resolveInstructionsText(
-  instructions: CompiledInstructions | string | undefined,
+  instructions: CompiledInstructions,
   messages: readonly Message[] | undefined,
   callSiteId: string,
-): string | undefined {
-  if (instructions === undefined) return undefined;
-  if (typeof instructions === 'string') return instructions;
+): string {
   if (!isCompiledInstructions(instructions)) {
     throw Oops.Panic.Invariant(
       `Invalid CompiledInstructions at ${callSiteId}: expected a sealed envelope from Prompt.compile, embeddedNowInstructions, or statelessInstructions`,
@@ -519,27 +516,9 @@ function resolveInstructionsText(
   return instructions.text;
 }
 
-function unwrapInstructionsText(
-  instructions: CompiledInstructions | string | undefined,
-  callSiteId: string,
-): string | undefined {
-  if (instructions === undefined) return undefined;
-  if (typeof instructions === 'string') return instructions;
-  if (!isCompiledInstructions(instructions)) {
-    throw Oops.Panic.Invariant(
-      `Invalid CompiledInstructions at ${callSiteId}: expected a sealed envelope from Prompt.compile, embeddedNowInstructions, or statelessInstructions`,
-    );
-  }
-  return instructions.text;
-}
-
-function isPerTurnNowInstructions(instructions: CompiledInstructions | string | undefined): boolean {
+function isPerTurnNowInstructions(instructions: CompiledInstructions): boolean {
   return (
-    instructions !== undefined &&
-    typeof instructions !== 'string' &&
-    isCompiledInstructions(instructions) &&
-    instructions.kind === 'built' &&
-    instructions.nowMode === 'per-turn-now'
+    isCompiledInstructions(instructions) && instructions.kind === 'built' && instructions.nowMode === 'per-turn-now'
   );
 }
 
@@ -550,9 +529,7 @@ function isPerTurnNowInstructions(instructions: CompiledInstructions | string | 
  * a system message with its own cacheControl adds a breakpoint right after it, making tools +
  * system a reusable cache entry across turns. Other providers get the plain string.
  */
-function cachedInstructions(modelKey: LLMModelKey, instructions: CompiledInstructions | string | undefined) {
-  const instructionsText = unwrapInstructionsText(instructions, 'cachedInstructions');
-  if (instructionsText === undefined) return undefined;
+function cachedInstructions(modelKey: LLMModelKey, instructionsText: string) {
   if (getProvider(modelKey) !== 'openrouter') return instructionsText;
   return {
     role: 'system' as const,
@@ -561,6 +538,12 @@ function cachedInstructions(modelKey: LLMModelKey, instructions: CompiledInstruc
   };
 }
 
+/**
+ * 根据 Provider 和 thinking 强度生成 providerOptions
+ *
+ * reasoningRequired 模型（如 MiniMax M2.5、Grok 4.1 Fast）：
+ * thinking='none' 时不发送 disableThinking，避免 400 错误。
+ */
 function buildProviderOptions(
   provider: LLMProviderType,
   thinking: ThinkingEffort,
@@ -692,7 +675,7 @@ interface ResolveAIOptionsContext {
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
-  initialInstructions?: CompiledInstructions | string;
+  initialInstructions: CompiledInstructions;
   /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
   onModelSelected?: (model: LLMModelKey | undefined) => void;
 }
@@ -728,7 +711,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const { model: _model, providerOptions: _providerOptions, system: _system, llm, ...safe } = unsafe;
     const stepMessages = (safe.messages as Message[] | undefined) ?? options.messages;
     if (safe.instructions !== undefined) {
-      const rawStepInstructions = safe.instructions as CompiledInstructions | string;
+      const rawStepInstructions = safe.instructions as CompiledInstructions;
       safe.instructions = resolveInstructionsText(rawStepInstructions, stepMessages, `${context.id}:prepareStep`);
       activePerTurnNow = isPerTurnNowInstructions(rawStepInstructions);
     } else if (activePerTurnNow && !messagesContainNowTag(stepMessages)) {
@@ -1197,10 +1180,9 @@ export class LLM {
     modelKey: string,
     schema: z.ZodType,
     messages: Message[],
-    instructions?: CompiledInstructions | string,
+    instructionsText: string,
     extra?: Record<string, unknown>,
   ): void {
-    const instructionsText = unwrapInstructionsText(instructions, id);
     if (!SysEnv.isCliMode) return;
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1315,13 +1297,7 @@ export class LLM {
    *
    * 帮助排查"空 schema"等结构性问题，不需要开 Proxyman。
    */
-  private static logInputSummary(
-    id: string,
-    schema: z.ZodType,
-    messages: Message[],
-    instructions?: CompiledInstructions | string,
-  ): void {
-    const instructionsText = unwrapInstructionsText(instructions, id);
+  private static logInputSummary(id: string, schema: z.ZodType, messages: Message[], instructionsText: string): void {
     // [DEF-10 C1 Eliminate] 使用 LogTape 原生惰性回呼：非 debug 级别下零计算、零分配；
     // 开启 debug 时按 AI SDK ModelMessage 强类型分派摘要，严禁对二进制 Buffer 调用 JSON.stringify。
     LLM.logger.debug((l) => {
@@ -1685,7 +1661,9 @@ export class LLM {
    * @example
    * ```typescript
    * const { text } = await LLM.generateText({
+   *   id: 'example-text',
    *   model: 'openrouter:grok-4.3',
+   *   instructions: statelessInstructions({ id: 'example-text', text: 'You are helpful.' }),
    *   messages: [{ role: 'user', content: 'Hello' }],
    * });
    * ```
@@ -1771,9 +1749,7 @@ export class LLM {
         const result = await generateText({
           ...(aiOptions ?? {}),
           model: languageModel,
-          ...(resolvedInstructions !== undefined
-            ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
-            : {}),
+          instructions: cachedInstructions(modelKey, resolvedInstructions),
           prompt: undefined,
           messages,
           providerOptions,
@@ -1830,8 +1806,10 @@ export class LLM {
    * @example
    * ```typescript
    * const stream = LLM.streamObject({
+   *   id: 'example-stream-object',
    *   model: 'openrouter:grok-4.3',
    *   schema: MySchema,
+   *   instructions: statelessInstructions({ id: 'example-stream-object', text: 'Extract schema.' }),
    *   messages,
    * });
    *
@@ -1953,9 +1931,7 @@ export class LLM {
       ...restAiOptions,
       model,
       output,
-      ...(resolvedInstructions !== undefined
-        ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
-        : {}),
+      instructions: cachedInstructions(modelKey, resolvedInstructions),
       prompt: undefined,
       messages,
       providerOptions,
@@ -1998,7 +1974,9 @@ export class LLM {
    * @example
    * ```typescript
    * const stream = LLM.streamText({
+   *   id: 'example-stream-text',
    *   model: 'openrouter:grok-4.3',
+   *   instructions: statelessInstructions({ id: 'example-stream-text', text: 'You are helpful.' }),
    *   messages,
    * });
    *
@@ -2124,9 +2102,7 @@ export class LLM {
     const streamRequest: FullStreamTextRequest<TOOLS, RUNTIME_CONTEXT, OUTPUT> = {
       ...restAiOptions,
       model: languageModel,
-      ...(resolvedInstructions !== undefined
-        ? { instructions: cachedInstructions(modelKey, resolvedInstructions) }
-        : {}),
+      instructions: cachedInstructions(modelKey, resolvedInstructions),
       prompt: undefined,
       messages,
       providerOptions,
@@ -2376,8 +2352,10 @@ export class LLM {
    * @example
    * ```typescript
    * const stream = LLM.streamObjectViaTool({
+   *   id: 'example-stream-tool',
    *   model: 'openrouter:gemini-3.7-flash',
    *   schema: MySchema,
+   *   instructions: statelessInstructions({ id: 'example-stream-tool', text: 'Analyze user input.' }),
    *   toolName: 'analyze',
    *   toolDescription: '分析用户输入',
    *   messages,
@@ -2412,7 +2390,7 @@ export class LLM {
       /** Tool 描述（帮助 LLM 理解何时使用） */
       toolDescription?: string;
     },
-    resolvedInstructions: string | undefined,
+    resolvedInstructions: string,
   ): AsyncGenerator<ToolStreamEvent<T>> {
     const startTime = Date.now();
     const {

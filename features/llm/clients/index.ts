@@ -5,15 +5,26 @@
  *
  * @example
  * ```typescript
- * import { LLM } from '@app/llm-core';
+ * import { LLM, statelessInstructions } from '@app/llm-core';
  * import { z } from 'zod';
  *
  * // streamText
- * LLM.streamText({ id: 'example', model: 'openrouter:gemini-2.5-flash', instructions: 'You are helpful', messages });
+ * LLM.streamText({
+ *   id: 'example',
+ *   model: 'openrouter:gemini-2.5-flash',
+ *   instructions: statelessInstructions({ id: 'example-stream', text: 'You are helpful' }),
+ *   messages,
+ * });
  *
  * // generateObject
  * const Schema = z.object({ type: z.string(), color: z.string() });
- * const { object } = await LLM.generateObject({ id: 'example', model: 'google:gemini-2.5-flash', instructions: 'Analyze the image', messages, schema: Schema });
+ * const { object } = await LLM.generateObject({
+ *   id: 'example',
+ *   model: 'google:gemini-2.5-flash',
+ *   instructions: statelessInstructions({ id: 'example-object', text: 'Analyze the image' }),
+ *   messages,
+ *   schema: Schema,
+ * });
  * ```
  */
 

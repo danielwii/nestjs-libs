@@ -562,8 +562,9 @@ describe('cache-aware prompt decorators', () => {
     expect(prompt.compile({ timezone: 'Asia/Hong_Kong' }).text).toMatch(/\nNow:/);
     expect(prompt.compile({ nowMode: 'per-turn-now' }).text).not.toMatch(/Now:/);
     expect(prompt.compile({ nowMode: 'timeless' }).text).not.toMatch(/Now:/);
-    // @deprecated transitional render() parity
-    expect(prompt.render({ timezone: 'Asia/Hong_Kong', now: null })).toBe(prompt.compile({ nowMode: 'timeless' }).text);
+    expect('render' in prompt).toBe(false);
+    // @ts-expect-error Prompt.render was removed in S9 Clean Cut
+    void prompt.render;
   });
 });
 
