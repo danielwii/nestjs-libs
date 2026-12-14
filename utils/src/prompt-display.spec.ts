@@ -20,10 +20,11 @@ describe('prompt clock display without geographic attribution', () => {
     test(`projects the same instant into ${zone}`, () => {
       expect(formatLocalDateTime(instant, TimeSensitivity.Minute, zone)).toBe(expected);
       expect(
-        PromptBuilder.from({ id: 'sample', role: 'assistant', objective: 'answer' }).render({
+        PromptBuilder.from({ id: 'sample', role: 'assistant', objective: 'answer' }).compile({
+          nowMode: 'embedded-now',
           now: instant,
           timezone: zone,
-        }),
+        }).text,
       ).toContain(`Now:${expected}`);
     });
   }
@@ -52,7 +53,9 @@ describe('prompt clock display without geographic attribution', () => {
 
   test('timeless prompts do not require a timezone', () => {
     expect(
-      PromptBuilder.from({ id: 'classification', role: 'assistant', objective: 'classify' }).render({ now: null }),
+      PromptBuilder.from({ id: 'classification', role: 'assistant', objective: 'classify' }).compile({
+        nowMode: 'timeless',
+      }).text,
     ).not.toContain('Now:');
   });
 

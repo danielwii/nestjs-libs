@@ -124,6 +124,192 @@ export interface PromptMetrics {
   readonly totalTokens: number;
 }
 
+// ==================== Compiled Instructions Envelope ====================
+
+const compiledInstructionsSymbol: unique symbol = Symbol('nestjs-libs.compiledInstructions');
+const validCompiledInstructions = new WeakSet<object>();
+
+export type BuiltPromptNowMode = 'embedded-now' | 'per-turn-now' | 'timeless';
+
+export interface BuiltPrompt<Mode extends BuiltPromptNowMode = BuiltPromptNowMode> {
+  readonly [compiledInstructionsSymbol]: true;
+  readonly kind: 'built';
+  readonly nowMode: Mode;
+  readonly text: string;
+}
+
+export interface StatelessInstructions {
+  readonly [compiledInstructionsSymbol]: true;
+  readonly kind: 'stateless';
+  readonly id: string;
+  readonly text: string;
+}
+
+export type CompiledInstructions = BuiltPrompt | StatelessInstructions;
+
+export interface CompileEmbeddedNowOptions {
+  readonly nowMode?: 'embedded-now';
+  /** Non-empty valid timezone (validated via normalizeTimezone; invalid throws OopsError). */
+  readonly timezone: string;
+  /** Instant for the trailing Now line; omit for current clock. Passing null is forbidden. */
+  readonly now?: PromptDateTime;
+  readonly sensitivity?: TimeSensitivity;
+  readonly verbose?: boolean;
+}
+
+export interface CompilePerTurnNowOptions {
+  readonly nowMode: 'per-turn-now';
+  readonly timezone?: null;
+  readonly now?: null;
+  readonly verbose?: boolean;
+}
+
+export interface CompileTimelessOptions {
+  readonly nowMode: 'timeless';
+  readonly timezone?: null;
+  readonly now?: null;
+  readonly sensitivity?: TimeSensitivity;
+  readonly verbose?: boolean;
+}
+
+type CompileOptions = CompileEmbeddedNowOptions | CompilePerTurnNowOptions | CompileTimelessOptions;
+
+function sealBuiltPrompt<Mode extends BuiltPromptNowMode>(nowMode: Mode, text: string): BuiltPrompt<Mode> {
+  const envelope = {
+    kind: 'built' as const,
+    nowMode,
+    text,
+  };
+  Object.defineProperty(envelope, compiledInstructionsSymbol, {
+    value: true as const,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  validCompiledInstructions.add(envelope);
+  return Object.freeze(envelope) as BuiltPrompt<Mode>;
+}
+
+function sealStatelessInstructions(id: string, text: string): StatelessInstructions {
+  const envelope = {
+    kind: 'stateless' as const,
+    id,
+    text,
+  };
+  Object.defineProperty(envelope, compiledInstructionsSymbol, {
+    value: true as const,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  validCompiledInstructions.add(envelope);
+  return Object.freeze(envelope) as StatelessInstructions;
+}
+
+/** Runtime guard verifying that `value` is a sealed, frozen `CompiledInstructions` envelope created by this module. */
+export function isCompiledInstructions(value: unknown): value is CompiledInstructions {
+  if (typeof value !== 'object' || value === null) return false;
+  if (!validCompiledInstructions.has(value) || !Object.isFrozen(value)) return false;
+  const candidate = value as {
+    readonly [compiledInstructionsSymbol]?: unknown;
+    readonly kind?: unknown;
+    readonly text?: unknown;
+    readonly nowMode?: unknown;
+    readonly id?: unknown;
+  };
+  if (candidate[compiledInstructionsSymbol] !== true || typeof candidate.text !== 'string') return false;
+  if (candidate.kind === 'built') {
+    return (
+      candidate.nowMode === 'embedded-now' || candidate.nowMode === 'per-turn-now' || candidate.nowMode === 'timeless'
+    );
+  }
+  if (candidate.kind === 'stateless') {
+    return typeof candidate.id === 'string';
+  }
+  return false;
+}
+
+function assertCompiledInstructions(value: unknown, caller: string): asserts value is CompiledInstructions {
+  if (!isCompiledInstructions(value)) {
+    throw Oops.Panic.Invariant(
+      `${caller}: expected a frozen CompiledInstructions envelope from Prompt.compile, embeddedNowInstructions, or statelessInstructions`,
+    );
+  }
+}
+
+/**
+ * Seal a custom-built XML prompt that already embeds a `<now` anchor as `BuiltPrompt<'embedded-now'>`.
+ * `id` is used exclusively for `OopsError` diagnostics/telemetry; the returned envelope keeps the uniform `BuiltPrompt` shape.
+ */
+export function embeddedNowInstructions(input: {
+  readonly id: string;
+  readonly text: string;
+}): BuiltPrompt<'embedded-now'> {
+  if (typeof input.id !== 'string' || input.id.trim().length === 0) {
+    throw Oops.Panic.Invariant('embeddedNowInstructions: id must be a non-empty string');
+  }
+  if (typeof input.text !== 'string' || !input.text.includes('<now')) {
+    throw Oops.Panic.Invariant(
+      `embeddedNowInstructions(${input.id}): text must contain a <now tag for embedded-now mode`,
+    );
+  }
+  return sealBuiltPrompt('embedded-now', input.text);
+}
+
+/** Seal static/timeless instructions that do not originate from `PromptBuilder`. */
+export function statelessInstructions(input: { readonly id: string; readonly text: string }): StatelessInstructions {
+  if (typeof input.id !== 'string' || input.id.trim().length === 0) {
+    throw Oops.Panic.Invariant('statelessInstructions: id must be a non-empty string');
+  }
+  if (typeof input.text !== 'string') {
+    throw Oops.Panic.Invariant(`statelessInstructions(${input.id}): text must be a string`);
+  }
+  return sealStatelessInstructions(input.id, input.text);
+}
+
+/** Transform the text of a sealed `CompiledInstructions` envelope while preserving its kind, mode, and seal. */
+export function mapCompiledInstructions<T extends CompiledInstructions>(
+  compiled: T,
+  transform: (raw: string) => string,
+): T {
+  assertCompiledInstructions(compiled, 'mapCompiledInstructions');
+  const nextText = transform(compiled.text);
+  if (typeof nextText !== 'string') {
+    throw Oops.Panic.Invariant('mapCompiledInstructions: transform must return a string');
+  }
+  if (compiled.kind === 'built') {
+    return sealBuiltPrompt(compiled.nowMode, nextText) as T;
+  }
+  return sealStatelessInstructions(compiled.id, nextText) as T;
+}
+
+/** Append an appendix string to a sealed `BuiltPrompt` while preserving its `nowMode` and seal. */
+export function appendBuiltPrompt<Mode extends BuiltPromptNowMode>(
+  base: BuiltPrompt<Mode>,
+  appendix: string,
+): BuiltPrompt<Mode> {
+  assertCompiledInstructions(base, 'appendBuiltPrompt');
+  const envelope = base as CompiledInstructions;
+  if (envelope.kind !== 'built') {
+    throw Oops.Panic.Invariant('appendBuiltPrompt: expected a BuiltPrompt');
+  }
+  if (typeof appendix !== 'string') {
+    throw Oops.Panic.Invariant('appendBuiltPrompt: appendix must be a string');
+  }
+  if (appendix.length === 0) return base;
+  return sealBuiltPrompt(envelope.nowMode as Mode, `${envelope.text}${appendix}`);
+}
+
+/** Append an appendix string to any sealed `CompiledInstructions` while preserving its kind, mode, and seal. */
+export function appendCompiledInstructions<T extends CompiledInstructions>(base: T, appendix: string): T {
+  assertCompiledInstructions(base, 'appendCompiledInstructions');
+  if (typeof appendix !== 'string') {
+    throw Oops.Panic.Invariant('appendCompiledInstructions: appendix must be a string');
+  }
+  if (appendix.length === 0) return base;
+  return mapCompiledInstructions(base, (raw) => `${raw}${appendix}`);
+}
+
 // ==================== Prompt Contract ====================
 
 /**
@@ -136,7 +322,11 @@ export interface Prompt {
   readonly id: string;
   readonly version: string;
   readonly data: PromptData;
+  /** @deprecated Transitional during S5a..S8; removed in S9 Clean Cut. */
   render(options?: RenderOptions): string;
+  compile(options: CompileEmbeddedNowOptions): BuiltPrompt<'embedded-now'>;
+  compile(options: CompilePerTurnNowOptions): BuiltPrompt<'per-turn-now'>;
+  compile(options: CompileTimelessOptions): BuiltPrompt<'timeless'>;
 }
 
 class XmlPrompt implements Prompt {
@@ -153,8 +343,60 @@ class XmlPrompt implements Prompt {
 
   /**
    * 渲染为最终 prompt 字符串
+   *
+   * @deprecated Transitional during S5a..S8; use `compile(...)` instead. Removed in S9 Clean Cut.
    */
   render(options: RenderOptions = {}): string {
+    return this.renderText(options);
+  }
+
+  compile(options: CompileEmbeddedNowOptions): BuiltPrompt<'embedded-now'>;
+  compile(options: CompilePerTurnNowOptions): BuiltPrompt<'per-turn-now'>;
+  compile(options: CompileTimelessOptions): BuiltPrompt<'timeless'>;
+  compile(options: CompileOptions): BuiltPrompt {
+    const rawOptions = options as unknown as {
+      readonly nowMode?: unknown;
+      readonly timezone?: unknown;
+      readonly now?: unknown;
+      readonly sensitivity?: TimeSensitivity;
+      readonly verbose?: boolean;
+    };
+    const mode = rawOptions.nowMode ?? 'embedded-now';
+    if (mode === 'embedded-now') {
+      if (rawOptions.now === null) {
+        throw Oops.Panic.Config('Prompt.compile(embedded-now): now cannot be null');
+      }
+      const text = this.renderText({
+        timezone: rawOptions.timezone as string,
+        now: rawOptions.now as PromptDateTime | undefined,
+        sensitivity: rawOptions.sensitivity,
+        verbose: rawOptions.verbose,
+      });
+      return sealBuiltPrompt('embedded-now', text);
+    }
+
+    if (mode !== 'per-turn-now' && mode !== 'timeless') {
+      const modeDesc = typeof mode === 'string' ? mode : typeof mode;
+      throw Oops.Panic.Config(`Prompt.compile: unsupported nowMode=${modeDesc}`);
+    }
+
+    if (
+      (rawOptions.timezone !== undefined && rawOptions.timezone !== null) ||
+      (rawOptions.now !== undefined && rawOptions.now !== null)
+    ) {
+      throw Oops.Panic.Config(`Prompt.compile(${mode}): timezone and now must be omitted or null`);
+    }
+
+    const text = this.renderText({
+      timezone: undefined,
+      now: null,
+      sensitivity: mode === 'timeless' ? rawOptions.sensitivity : undefined,
+      verbose: rawOptions.verbose,
+    });
+    return sealBuiltPrompt(mode, text);
+  }
+
+  private renderText(options: RenderOptions = {}): string {
     const { timezone, sensitivity = TimeSensitivity.Minute, now, verbose = false } = options;
 
     const sections = this.data.sections;

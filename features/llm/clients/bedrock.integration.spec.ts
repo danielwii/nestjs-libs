@@ -13,6 +13,7 @@ import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
 import { registerModel } from '../types/model.types';
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -113,6 +114,7 @@ function firstJsonBody(): Record<string, unknown> {
 }
 
 const SIMPLE_MESSAGE = [{ role: 'user' as const, content: 'test' }];
+const TEST_INSTRUCTIONS = statelessInstructions({ id: 'bedrock-integration', text: 'You are a test assistant.' });
 
 describe('bedrock client', () => {
   it('M5: LLM.model() routes bedrock keys to the bedrock provider', () => {
@@ -149,6 +151,7 @@ describe('bedrock client', () => {
       LLM.generateText({
         id: 'bedrock-sigv4',
         model: 'bedrock:claude-haiku-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -167,6 +170,7 @@ describe('bedrock client', () => {
       LLM.generateText({
         id: 'bedrock-aws-region',
         model: 'bedrock:claude-haiku-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -184,6 +188,7 @@ describe('bedrock client', () => {
       LLM.generateText({
         id: 'bedrock-region-precedence',
         model: 'bedrock:claude-haiku-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -198,6 +203,7 @@ describe('bedrock client', () => {
       LLM.generateText({
         id: 'bedrock-region-default',
         model: 'bedrock:claude-haiku-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -214,6 +220,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-service-tier-capable',
         model: 'bedrock:kimi-k2.5?bedrock.serviceTier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -235,6 +242,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-reason-budget',
         model: 'bedrock:claude-sonnet-4.5?reason=low',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -253,6 +261,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-tier-passthrough',
         model: 'bedrock:claude-sonnet-4.5?bedrock.serviceTier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -268,6 +277,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-no-thinking',
         model: 'bedrock:claude-haiku-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -290,6 +300,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-adaptive-thinking',
         model: 'bedrock:test-adaptive-only?reason=low' as LLMModelSpec,
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -308,6 +319,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-reasoning-required',
         model: 'bedrock:kimi-k2-thinking?reason=none',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -325,6 +337,7 @@ describe('bedrock request payload', () => {
       LLM.generateText({
         id: 'bedrock-prepare-step',
         model: 'openrouter:grok-4.3',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {

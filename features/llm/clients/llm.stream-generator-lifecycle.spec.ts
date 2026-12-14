@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -105,6 +106,7 @@ describe('LLM.streamObjectViaTool lifecycle', () => {
       id: 'generator-early-return',
       model: 'openrouter:grok-4.3',
       schema: z.object({ value: z.string() }),
+      instructions: statelessInstructions({ id: 'generator-early-return', text: 'Extract value.' }),
       messages: [{ role: 'user', content: 'extract value' }],
       abortSignal: tracking.signal,
       maxRetries: 0,

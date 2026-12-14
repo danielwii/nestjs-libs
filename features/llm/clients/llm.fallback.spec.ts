@@ -13,6 +13,7 @@ import 'reflect-metadata';
 import { Oops } from '@app/nest/exceptions/oops';
 
 import { parseModelSpec } from '../types/model.types';
+import { statelessInstructions } from './index';
 import { isRetryableError, LLM } from './llm.class';
 
 import { APICallError, NoObjectGeneratedError, NoOutputGeneratedError, RetryError } from 'ai';
@@ -193,6 +194,7 @@ describe('LLM safe API architecture', () => {
   const baseTextParams = {
     id: 'llm-test',
     model: 'vertex:gemini-2.5-flash-lite' as const,
+    instructions: statelessInstructions({ id: 'llm-test', text: 'You are a test assistant.' }),
     messages: [{ role: 'user' as const, content: 'hello' }],
   };
 

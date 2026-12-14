@@ -23,6 +23,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { statelessInstructions } from './index';
 import { LLM, VERTEX_REQUEST_TYPE_HEADER, VERTEX_TIER_HEADER } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -105,6 +106,7 @@ function assertVertexRequestTypeHeader(expected: 'shared'): void {
 
 const SIMPLE_MESSAGE = [{ role: 'user' as const, content: 'test' }];
 const SIMPLE_SCHEMA = z.object({ ok: z.boolean() });
+const TEST_INSTRUCTIONS = statelessInstructions({ id: 'tier-integration', text: 'You are a test assistant.' });
 
 // ─────────────────────────────────────────────────────────────────────────
 // 六个方法 × tier header 注入
@@ -116,6 +118,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       LLM.generateText({
         id: 'integration-generateText',
         model: 'vertex:gemini-3.1-flash-lite?vertex.tier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -128,6 +131,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       LLM.generateObject({
         id: 'integration-generateObject',
         model: 'vertex:gemini-3.1-flash-lite?vertex.tier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         schema: SIMPLE_SCHEMA,
         maxRetries: 0,
@@ -141,6 +145,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       LLM.generateObjectViaTool({
         id: 'integration-generateObjectViaTool',
         model: 'vertex:gemini-2.5-flash-lite?vertex.tier=priority',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         schema: SIMPLE_SCHEMA,
         maxRetries: 0,
@@ -154,6 +159,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       const stream = LLM.streamText({
         id: 'integration-streamText',
         model: 'vertex:gemini-2.5-flash?vertex.tier=priority',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       });
@@ -170,6 +176,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       const stream = LLM.streamObject({
         id: 'integration-streamObject',
         model: 'vertex:gemini-3.6-flash?vertex.tier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         schema: SIMPLE_SCHEMA,
         maxRetries: 0,
@@ -186,6 +193,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       const gen = LLM.streamObjectViaTool({
         id: 'integration-streamObjectViaTool',
         model: 'vertex:gemini-3.1-flash-lite?vertex.tier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         schema: SIMPLE_SCHEMA,
         maxRetries: 0,
@@ -202,6 +210,7 @@ describe('LLM tier headers: HTTP-level integration (regression guard)', () => {
       LLM.generateText({
         id: 'integration-generateText-priority-only',
         model: 'vertex:gemini-2.5-flash?vertex.tier=priority&vertex.requestType=shared',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -221,6 +230,7 @@ describe('LLM tier headers: downgrade does not send header', () => {
       LLM.generateText({
         id: 'integration-openrouter-downgrade',
         model: 'openrouter:gemini-2.5-flash?vertex.tier=flex' as never,
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -238,6 +248,7 @@ describe('LLM tier headers: downgrade does not send header', () => {
       LLM.generateText({
         id: 'integration-vertex-downgrade',
         model: 'vertex:gemini-2.5-flash-lite?vertex.tier=flex',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),

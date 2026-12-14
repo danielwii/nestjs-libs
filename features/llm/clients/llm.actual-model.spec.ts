@@ -5,6 +5,7 @@ import { ApiFetcher } from '@app/utils/fetch';
 
 import { getModel } from '../types/model.types';
 import { getCostFromUsage } from '../utils/cost-calculator';
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -89,6 +90,7 @@ async function invoke(
   const params = {
     id: `actual-model-${method}`,
     model,
+    instructions: statelessInstructions({ id: `actual-model-${method}`, text: 'Extract city.' }),
     messages: [{ role: 'user' as const, content: 'city' }],
     maxRetries: 0,
   };

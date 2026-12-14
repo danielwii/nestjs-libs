@@ -19,6 +19,7 @@
 import 'reflect-metadata';
 
 import { getRegisteredModels } from '../types/model.types';
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 
 import { describe, expect, it } from 'bun:test';
@@ -30,6 +31,7 @@ describe('bedrock live smoke', () => {
     const result = await LLM.generateText({
       id: 'bedrock-live-smoke',
       model: 'bedrock:claude-haiku-4.5',
+      instructions: statelessInstructions({ id: 'bedrock-live-smoke', text: 'Reply concisely.' }),
       messages: [{ role: 'user', content: 'Reply with exactly: hello bedrock' }],
       maxRetries: 0,
       timeout: 30_000,
@@ -58,6 +60,7 @@ describe('bedrock live smoke', () => {
         const r = await LLM.generateText({
           id: 'live-invocability',
           model: key,
+          instructions: statelessInstructions({ id: 'live-invocability', text: 'Reply concisely.' }),
           messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
           maxRetries: 0,
           timeout: 60_000,
@@ -78,6 +81,7 @@ describe('bedrock live smoke', () => {
     const r = await LLM.generateText({
       id: 'live-default-tier',
       model: 'bedrock:claude-haiku-4.5',
+      instructions: statelessInstructions({ id: 'live-default-tier', text: 'Reply concisely.' }),
       messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
       maxRetries: 0,
       timeout: 45_000,

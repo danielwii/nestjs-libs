@@ -1,3 +1,4 @@
+import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { openrouterOptions } from './openrouter.client';
 
@@ -27,7 +28,7 @@ const messages: ModelMessage[] = [{ role: 'user', content: 'test' }];
 const canonical: Parameters<typeof LLM.generateText>[0] = {
   id: 'v7-contract',
   model,
-  instructions: 'canonical prompt owner',
+  instructions: statelessInstructions({ id: 'v7-contract', text: 'canonical prompt owner' }),
   messages,
   openrouter: { provider: { sort: 'latency' } },
 };
@@ -156,7 +157,7 @@ type RuntimeContext = {
 const typedParams: ClientStreamTextParams<typeof validTools, RuntimeContext> = {
   id: 'typed-v7-contract',
   model,
-  instructions: 'Use the canonical boundary',
+  instructions: statelessInstructions({ id: 'typed-v7-contract', text: 'Use the canonical boundary' }),
   messages,
   ai: {
     tools: validTools,
@@ -166,7 +167,9 @@ const typedParams: ClientStreamTextParams<typeof validTools, RuntimeContext> = {
     telemetry: {
       includeRuntimeContext: { tags: true, requestId: true },
     },
-    prepareStep: () => ({ instructions: 'Canonical per-step instructions' }),
+    prepareStep: () => ({
+      instructions: statelessInstructions({ id: 'typed-v7-contract-step', text: 'Canonical per-step instructions' }),
+    }),
   },
 };
 

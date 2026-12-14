@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { LLM } from '@app/features/llm/clients/llm.class';
 import { ApiFetcher } from '@app/utils/fetch';
+import { statelessInstructions } from '@app/utils/prompt.xml';
 
 import { registerAiSdkOtel } from './ai-sdk-otel';
 
@@ -52,7 +53,7 @@ for (const { name, telemetry } of cases) {
   await LLM.generateText({
     id: name,
     model: 'openrouter:grok-4.3',
-    instructions: `instructions-probe-${name}`,
+    instructions: statelessInstructions({ id: name, text: `instructions-probe-${name}` }),
     messages: [{ role: 'user', content: `input-probe-${name}` }],
     maxRetries: 0,
     ai: { runtimeContext: { tags: [name] }, ...(telemetry ? { telemetry } : {}) },

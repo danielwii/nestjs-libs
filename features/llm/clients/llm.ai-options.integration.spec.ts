@@ -10,6 +10,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { statelessInstructions } from './index';
 import { LLM, VERTEX_TIER_HEADER } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
@@ -86,6 +87,7 @@ function firstJsonBody(): Record<string, unknown> {
 }
 
 const SIMPLE_MESSAGE = [{ role: 'user' as const, content: 'test' }];
+const TEST_INSTRUCTIONS = statelessInstructions({ id: 'ai-options-test', text: 'You are a test assistant.' });
 const lookupTool = tool({
   description: 'Lookup a city',
   inputSchema: z.object({ city: z.string() }),
@@ -151,6 +153,7 @@ describe('LLM ai namespace', () => {
     const stream = LLM.streamText({
       id: 'ai-stop-when',
       model: 'openrouter:grok-4.3',
+      instructions: TEST_INSTRUCTIONS,
       messages: SIMPLE_MESSAGE,
       maxRetries: 0,
       ai: {
@@ -174,6 +177,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-generateText-tools',
         model: 'openrouter:grok-4.3',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {
@@ -194,6 +198,7 @@ describe('LLM ai namespace', () => {
       const stream = LLM.streamText({
         id: 'ai-streamText-tools',
         model: 'openrouter:grok-4.3',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {
@@ -218,6 +223,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-prepareStep-llm-model',
         model: 'openrouter:grok-4.3',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {
@@ -241,6 +247,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-prepareStep-fallback-attempt',
         model: 'openrouter:grok-4.3?fallback=vertex:gemini-2.5-flash',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {
@@ -261,6 +268,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-openrouter-routing-bedrock',
         model: 'openrouter:claude-sonnet-4.5?openrouter.routing=bedrock',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -278,6 +286,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-openrouter-routing-call-override',
         model: 'openrouter:claude-sonnet-4.5?openrouter.routing=latency',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         openrouter: {
@@ -301,6 +310,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-openrouter-provider-sort',
         model: 'openrouter:claude-sonnet-4.5',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         openrouter: { provider: { sort: 'latency' } },
@@ -316,6 +326,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-prepareStep-openrouter-routing',
         model: 'openrouter:claude-sonnet-4.5?openrouter.routing=latency',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
         ai: {
@@ -344,6 +355,7 @@ describe('LLM ai namespace', () => {
       LLM.generateText({
         id: 'ai-deepseek-v41-flash-nitro-text',
         model: 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         maxRetries: 0,
       }),
@@ -358,6 +370,7 @@ describe('LLM ai namespace', () => {
       LLM.generateObject({
         id: 'ai-deepseek-v41-flash-nitro-object',
         model: 'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro?reason=none',
+        instructions: TEST_INSTRUCTIONS,
         messages: SIMPLE_MESSAGE,
         schema: z.object({ ok: z.boolean() }),
         maxRetries: 0,
