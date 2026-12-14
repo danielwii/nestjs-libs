@@ -133,12 +133,7 @@ describe('message-summary (binary-safe LLM input summary)', () => {
     const schema = z.object({ caption: z.string(), tags: z.array(z.string()) });
     const logInputSummary = (
       LLM as unknown as {
-        logInputSummary: (
-          id: string,
-          s: z.ZodType,
-          m: ModelMessage[],
-          instructions?: CompiledInstructions | string,
-        ) => void;
+        logInputSummary: (id: string, s: z.ZodType, m: ModelMessage[], instructions: CompiledInstructions) => void;
       }
     ).logInputSummary;
 

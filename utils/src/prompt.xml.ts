@@ -103,7 +103,7 @@ export interface PromptData {
   epilogue?: string;
 }
 
-export interface RenderOptions {
+interface RenderOptions {
   timezone?: string | null;
   sensitivity?: TimeSensitivity;
   /** Deterministic clock injection for evals/replays. Defaults to the current instant. */
@@ -322,8 +322,6 @@ export interface Prompt {
   readonly id: string;
   readonly version: string;
   readonly data: PromptData;
-  /** @deprecated Transitional during S5a..S8; removed in S9 Clean Cut. */
-  render(options?: RenderOptions): string;
   compile(options: CompileEmbeddedNowOptions): BuiltPrompt<'embedded-now'>;
   compile(options: CompilePerTurnNowOptions): BuiltPrompt<'per-turn-now'>;
   compile(options: CompileTimelessOptions): BuiltPrompt<'timeless'>;
@@ -339,15 +337,6 @@ class XmlPrompt implements Prompt {
     this.id = id;
     this.version = version;
     this.data = structuredClone(data);
-  }
-
-  /**
-   * 渲染为最终 prompt 字符串
-   *
-   * @deprecated Transitional during S5a..S8; use `compile(...)` instead. Removed in S9 Clean Cut.
-   */
-  render(options: RenderOptions = {}): string {
-    return this.renderText(options);
   }
 
   compile(options: CompileEmbeddedNowOptions): BuiltPrompt<'embedded-now'>;

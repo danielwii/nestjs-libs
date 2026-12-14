@@ -15,6 +15,7 @@ import type {
   StreamTextParams as ClientStreamTextParams,
   LLMStreamTextResult as ClientStreamTextResult,
   LLMPrepareStepOptions,
+  LLMPrepareStepResult,
 } from './index';
 import type { Context } from '@ai-sdk/provider-utils';
 import type { AbstractEnvironmentVariables } from '@app/env';
@@ -22,6 +23,7 @@ import type { ModelMessage, ToolSet } from 'ai';
 
 const model = 'openrouter:grok-4.3' as LLMModelKey;
 const messages: ModelMessage[] = [{ role: 'user', content: 'test' }];
+const validInstructions = statelessInstructions({ id: 'v7-contract-valid', text: 'canonical prompt owner' });
 
 // These are compile-time contract fixtures. `tsc --noEmit` must reject every
 // removed public alias; Bun does not execute them as assertions.
@@ -35,21 +37,73 @@ const canonical: Parameters<typeof LLM.generateText>[0] = {
 
 void canonical;
 
-// @ts-expect-error system is removed from the canonical shared API
-const legacySystem: Parameters<typeof LLM.generateText>[0] = { id: 'legacy-system', model, system: 'no', messages };
-// @ts-expect-error root-level tools are removed; they live under ai.tools
-const legacyTools: Parameters<typeof LLM.generateText>[0] = { id: 'legacy-tools', model, messages, tools: {} };
-// @ts-expect-error root-level stopWhen is removed; it lives under ai.stopWhen
-const legacyStopWhen: Parameters<typeof LLM.streamText>[0] = { id: 'legacy-stop', model, messages, stopWhen: [] };
-// @ts-expect-error maxSteps is not part of the AI SDK v7 canonical API
-const legacyMaxSteps: Parameters<typeof LLM.streamText>[0] = { id: 'legacy-max-steps', model, messages, maxSteps: 2 };
+const legacySystem: Parameters<typeof LLM.generateText>[0] = {
+  id: 'legacy-system',
+  model,
+  instructions: validInstructions,
+  // @ts-expect-error system is removed from the canonical shared API
+  system: 'no',
+  messages,
+};
+const legacyTools: Parameters<typeof LLM.generateText>[0] = {
+  id: 'legacy-tools',
+  model,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error root-level tools are removed; they live under ai.tools
+  tools: {},
+};
+const legacyStopWhen: Parameters<typeof LLM.streamText>[0] = {
+  id: 'legacy-stop',
+  model,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error root-level stopWhen is removed; it lives under ai.stopWhen
+  stopWhen: [],
+};
+const legacyMaxSteps: Parameters<typeof LLM.streamText>[0] = {
+  id: 'legacy-max-steps',
+  model,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error maxSteps is not part of the AI SDK v7 canonical API
+  maxSteps: 2,
+};
 
 const removedRootProviderSort: Parameters<typeof LLM.generateText>[0] = {
   id: 'removed-root-provider-sort',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error provider routing has one owner: openrouter.provider
   providerSort: 'latency',
+};
+
+const rawStringInstructions: Parameters<typeof LLM.generateText>[0] = {
+  id: 'raw-string-instructions',
+  model,
+  // @ts-expect-error BaseParams.instructions requires sealed CompiledInstructions (raw string forbidden)
+  instructions: 'raw string prompt',
+  messages,
+};
+
+// @ts-expect-error BaseParams.instructions is required (cannot be omitted)
+const omittedInstructions: Parameters<typeof LLM.generateText>[0] = {
+  id: 'omitted-instructions',
+  model,
+  messages,
+};
+
+// @ts-expect-error StreamTextParams.instructions is required (cannot be omitted)
+const omittedStreamInstructions: ClientStreamTextParams = {
+  id: 'omitted-stream-instructions',
+  model,
+  messages,
+};
+
+const rawStringPrepareStepResult: LLMPrepareStepResult = {
+  // @ts-expect-error LLMPrepareStepResult.instructions requires sealed CompiledInstructions (raw string forbidden)
+  instructions: 'raw step string',
 };
 
 const removedPrepareStepProviderSort: LLMPrepareStepOptions = {
@@ -200,6 +254,7 @@ const invalidRuntimeSelection: ClientStreamTextParams<typeof validTools, Runtime
 const nestedInstructions: ClientStreamTextParams = {
   id: 'nested-instructions',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error prompt ownership belongs to the wrapper top level
   ai: { instructions: 'duplicate owner' },
@@ -208,6 +263,7 @@ const nestedInstructions: ClientStreamTextParams = {
 const nestedSystem: ClientStreamTextParams = {
   id: 'nested-system',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error legacy prompt owner is not accepted under ai
   ai: { system: 'legacy duplicate owner' },
@@ -216,6 +272,7 @@ const nestedSystem: ClientStreamTextParams = {
 const nestedPrompt: ClientStreamTextParams = {
   id: 'nested-prompt',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error prompt ownership belongs to the wrapper top level
   ai: { prompt: 'duplicate owner' },
@@ -224,6 +281,7 @@ const nestedPrompt: ClientStreamTextParams = {
 const nestedMessages: ClientStreamTextParams = {
   id: 'nested-messages',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error message ownership belongs to the wrapper top level
   ai: { messages },
@@ -232,6 +290,7 @@ const nestedMessages: ClientStreamTextParams = {
 const nestedOnFinish: ClientStreamTextParams = {
   id: 'nested-on-finish',
   model,
+  instructions: validInstructions,
   messages,
   // @ts-expect-error onEnd is the only canonical completion callback
   ai: { onFinish: () => undefined },
@@ -240,10 +299,22 @@ const nestedOnFinish: ClientStreamTextParams = {
 const prepareStepSystem: ClientStreamTextParams = {
   id: 'prepare-step-system',
   model,
+  instructions: validInstructions,
   messages,
   ai: {
     // @ts-expect-error prepareStep.system is a deprecated AI SDK alias
     prepareStep: () => ({ system: 'legacy step prompt' }),
+  },
+};
+
+const prepareStepRawString: ClientStreamTextParams = {
+  id: 'prepare-step-raw-string',
+  model,
+  instructions: validInstructions,
+  messages,
+  ai: {
+    // @ts-expect-error prepareStep.instructions requires sealed CompiledInstructions
+    prepareStep: () => ({ instructions: 'raw step string' }),
   },
 };
 
@@ -273,6 +344,10 @@ void legacyTools;
 void legacyStopWhen;
 void legacyMaxSteps;
 void removedRootProviderSort;
+void rawStringInstructions;
+void omittedInstructions;
+void omittedStreamInstructions;
+void rawStringPrepareStepResult;
 void removedPrepareStepProviderSort;
 void canonicalOpenRouterOptions;
 void removedOpenRouterProviderSort;
@@ -288,6 +363,7 @@ void nestedPrompt;
 void nestedMessages;
 void nestedOnFinish;
 void prepareStepSystem;
+void prepareStepRawString;
 void assertCanonicalResult;
 void assertStreamTextMethodResult;
 void assertStreamObjectMethodResult;

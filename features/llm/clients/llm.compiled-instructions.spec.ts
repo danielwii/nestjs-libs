@@ -441,19 +441,100 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(body2Str).toContain('Verify per-turn-now guard');
   });
 
-  it('retains transitional S5a string compatibility on BaseParams.instructions and prepareStep.instructions', async () => {
-    await LLM.generateText({
-      id: 't5-transitional-string',
-      model: 'openrouter:grok-4.3',
-      instructions: 'Transitional top-level string',
-      messages: msgWithoutNow,
-      maxRetries: 0,
-      ai: {
-        prepareStep: () => ({ instructions: 'Transitional step string' }),
-      },
-    });
-    expect(capturedRequests).toHaveLength(1);
-    expect(JSON.stringify(capturedRequests[0]!.body)).toContain('Transitional step string');
+  it('rejects raw string and undefined instructions on BaseParams and prepareStep.instructions at runtime (S9 Clean Cut)', async () => {
+    const rawString = 'Raw string instructions' as unknown as typeof stateless;
+    const omitted = undefined as unknown as typeof stateless;
+
+    for (const invalid of [rawString, omitted]) {
+      await expect(
+        LLM.generateText({
+          id: 's9-invalid-gt',
+          model: 'openrouter:grok-4.3',
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).rejects.toBeInstanceOf(Oops.Panic);
+
+      const safeRes = await LLM.safeGenerateText({
+        id: 's9-invalid-sgt',
+        model: 'openrouter:grok-4.3',
+        instructions: invalid,
+        messages: msgWithoutNow,
+        maxRetries: 0,
+      });
+      expect(safeRes.isErr()).toBe(true);
+      expect(safeRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+
+      await expect(
+        LLM.generateObject({
+          id: 's9-invalid-go',
+          model: 'openrouter:grok-4.3',
+          schema,
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).rejects.toBeInstanceOf(Oops.Panic);
+
+      await expect(
+        LLM.generateObjectViaTool({
+          id: 's9-invalid-got',
+          model: 'openrouter:grok-4.3',
+          schema,
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).rejects.toBeInstanceOf(Oops.Panic);
+
+      expect(() =>
+        LLM.streamText({
+          id: 's9-invalid-st',
+          model: 'openrouter:grok-4.3',
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).toThrow(Oops.Panic);
+
+      expect(() =>
+        LLM.streamObject({
+          id: 's9-invalid-so',
+          model: 'openrouter:grok-4.3',
+          schema,
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).toThrow(Oops.Panic);
+
+      expect(() =>
+        LLM.streamObjectViaTool({
+          id: 's9-invalid-sot',
+          model: 'openrouter:grok-4.3',
+          schema,
+          instructions: invalid,
+          messages: msgWithoutNow,
+          maxRetries: 0,
+        }),
+      ).toThrow(Oops.Panic);
+    }
+
+    await expect(
+      LLM.generateText({
+        id: 's9-invalid-step-string',
+        model: 'openrouter:grok-4.3',
+        instructions: stateless,
+        messages: msgWithoutNow,
+        maxRetries: 0,
+        ai: {
+          prepareStep: () => ({ instructions: rawString }),
+        },
+      }),
+    ).rejects.toBeInstanceOf(Oops.Panic);
+
+    expect(capturedRequests).toHaveLength(0);
   });
 
   it('checkBedrockServiceTierSupport passes statelessInstructions probe prompt in Bedrock system payload', async () => {
