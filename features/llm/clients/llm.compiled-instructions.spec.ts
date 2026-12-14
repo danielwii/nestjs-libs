@@ -13,7 +13,7 @@ import { stepCountIs, tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
-import type { LLMPrepareStepResult } from './index';
+import type { CompiledInstructions, LLMPrepareStepResult } from './index';
 import type { LogRecord } from '@logtape/logtape';
 
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
@@ -441,7 +441,59 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(body2Str).toContain('Verify per-turn-now guard');
   });
 
-  it('rejects raw string and undefined instructions on BaseParams and prepareStep.instructions at runtime (S9 Clean Cut)', async () => {
+  it('strips standalone reserved system/model/providerOptions keys in wrapPrepareStep even without prepareStep.instructions (S5a N2)', async () => {
+    for (const withLlmOverride of [false, true]) {
+      capturedRequests = [];
+      await LLM.generateText({
+        id: `s9-standalone-reserved-${withLlmOverride ? 'llm' : 'no-llm'}`,
+        model: 'openrouter:grok-4.3',
+        instructions: stateless,
+        messages: msgWithoutNow,
+        maxRetries: 0,
+        ai: {
+          prepareStep: () =>
+            ({
+              system: 'EVIL_STANDALONE_SYSTEM',
+              model: 'evil:standalone-model',
+              providerOptions: { openrouter: { provider: { sort: 'price' } } },
+              ...(withLlmOverride ? { llm: { thinking: 'none' } } : {}),
+            }) as unknown as LLMPrepareStepResult,
+        },
+      });
+      expect(capturedRequests).toHaveLength(1);
+      const bodyStr = JSON.stringify(capturedRequests[0]!.body);
+      expect(bodyStr).not.toContain('EVIL_STANDALONE_SYSTEM');
+      expect(bodyStr).not.toContain('evil:standalone-model');
+      expect(bodyStr).not.toContain('"sort":"price"');
+      expect(bodyStr).toContain('System instructions.');
+    }
+  });
+
+  it('snapshots validated instructions synchronously on streamObjectViaTool before later parameter mutation (R1 N2)', async () => {
+    mockResponseMode = 'stream-tool';
+    const mutableParams = {
+      id: 's9-stream-tool-snapshot',
+      model: 'openrouter:grok-4.3' as const,
+      schema,
+      instructions: stateless as CompiledInstructions,
+      messages: msgWithoutNow,
+      maxRetries: 0,
+    };
+    const iterator = LLM.streamObjectViaTool(mutableParams);
+    mutableParams.instructions = perTurn;
+
+    const events = [];
+    for await (const event of iterator) {
+      events.push(event);
+    }
+    expect(events.some((e) => e.type === 'complete')).toBe(true);
+    expect(capturedRequests).toHaveLength(1);
+    const bodyStr = JSON.stringify(capturedRequests[0]!.body);
+    expect(bodyStr).toContain('System instructions.');
+    expect(bodyStr).not.toContain('Verify per-turn-now guard');
+  });
+
+  it('rejects raw string and undefined instructions on BaseParams and raw string on prepareStep.instructions at runtime (S9 Clean Cut)', async () => {
     const rawString = 'Raw string instructions' as unknown as typeof stateless;
     const omitted = undefined as unknown as typeof stateless;
 
@@ -535,6 +587,20 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     ).rejects.toBeInstanceOf(Oops.Panic);
 
     expect(capturedRequests).toHaveLength(0);
+
+    // Optional prepareStep.instructions: returning undefined keeps the initial CompiledInstructions (ADR-0100)
+    await LLM.generateText({
+      id: 's9-optional-step-undefined',
+      model: 'openrouter:grok-4.3',
+      instructions: stateless,
+      messages: msgWithoutNow,
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ instructions: undefined }),
+      },
+    });
+    expect(capturedRequests).toHaveLength(1);
+    expect(JSON.stringify(capturedRequests[0]!.body)).toContain('System instructions.');
   });
 
   it('checkBedrockServiceTierSupport passes statelessInstructions probe prompt in Bedrock system payload', async () => {

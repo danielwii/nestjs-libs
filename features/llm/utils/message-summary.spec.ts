@@ -1,4 +1,3 @@
-import { statelessInstructions } from '../clients';
 import { LLM } from '../clients/llm.class';
 import {
   formatByteLength,
@@ -12,7 +11,6 @@ import { configure, reset } from '@logtape/logtape';
 import { describe, expect, it, spyOn } from 'bun:test';
 import { z } from 'zod';
 
-import type { CompiledInstructions } from '../clients';
 import type { BinaryPartPayload } from './message-summary';
 import type { LogRecord } from '@logtape/logtape';
 import type { ModelMessage } from 'ai';
@@ -133,7 +131,7 @@ describe('message-summary (binary-safe LLM input summary)', () => {
     const schema = z.object({ caption: z.string(), tags: z.array(z.string()) });
     const logInputSummary = (
       LLM as unknown as {
-        logInputSummary: (id: string, s: z.ZodType, m: ModelMessage[], instructions: CompiledInstructions) => void;
+        logInputSummary: (id: string, s: z.ZodType, m: ModelMessage[], instructionsText: string) => void;
       }
     ).logInputSummary;
 
@@ -152,12 +150,7 @@ describe('message-summary (binary-safe LLM input summary)', () => {
         ],
       });
 
-      logInputSummary(
-        'vision-disabled',
-        schema,
-        batch,
-        statelessInstructions({ id: 'vision-disabled', text: 'Be concise' }),
-      );
+      logInputSummary('vision-disabled', schema, batch, 'Be concise');
       expect(records).toHaveLength(0);
       expect(contentReads).toBe(0);
 
@@ -172,12 +165,7 @@ describe('message-summary (binary-safe LLM input summary)', () => {
       });
       stringifySpy.mockClear();
 
-      logInputSummary(
-        'vision-enabled',
-        schema,
-        batch,
-        statelessInstructions({ id: 'vision-enabled', text: 'Be concise' }),
-      );
+      logInputSummary('vision-enabled', schema, batch, 'Be concise');
       expect(records).toHaveLength(1);
       // LogTape's `logLazily` evaluates the template callback when a sink/formatter reads `record.message`
       expect(records[0]?.message.join('')).toBe(

@@ -87,6 +87,14 @@ const rawStringInstructions: Parameters<typeof LLM.generateText>[0] = {
   messages,
 };
 
+const rawStringStreamInstructions: ClientStreamTextParams = {
+  id: 'raw-string-stream-instructions',
+  model,
+  // @ts-expect-error StreamTextParams.instructions requires sealed CompiledInstructions (raw string forbidden)
+  instructions: 'raw string stream prompt',
+  messages,
+};
+
 // @ts-expect-error BaseParams.instructions is required (cannot be omitted)
 const omittedInstructions: Parameters<typeof LLM.generateText>[0] = {
   id: 'omitted-instructions',
@@ -345,6 +353,7 @@ void legacyStopWhen;
 void legacyMaxSteps;
 void removedRootProviderSort;
 void rawStringInstructions;
+void rawStringStreamInstructions;
 void omittedInstructions;
 void omittedStreamInstructions;
 void rawStringPrepareStepResult;

@@ -24,17 +24,24 @@
  *   language: 'zh-CN',
  * });
  *
- * // 2a. 纯文本输出
+ * // 2a. 纯文本输出（直接传入 LLM.generateText 的 CompiledInstructions 边界）
  * const compiled = prompt.compile({ timezone: 'Asia/Shanghai' });
  *
- * await generateText({ model, prompt: compiled.text });
+ * await LLM.generateText({
+ *   id: 'analyzer-text',
+ *   model: 'openrouter:grok-4.3',
+ *   instructions: compiled,
+ *   messages,
+ * });
  *
  * // 2b. Schema 输出 - Schema 与验证交给 AI SDK
  * const userSchema = z.object({ emotion: z.string() });
  *
- * await generateObject({
- *   model,
- *   prompt: prompt.compile({ timezone: 'Asia/Shanghai' }).text,
+ * await LLM.generateObject({
+ *   id: 'analyzer-object',
+ *   model: 'openrouter:grok-4.3',
+ *   instructions: prompt.compile({ timezone: 'Asia/Shanghai' }),
+ *   messages,
  *   schema: userSchema,
  * });
  * ```
