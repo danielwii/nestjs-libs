@@ -16,8 +16,9 @@ let envelopes: unknown[] = [];
 function init(extra: Record<string, unknown> = {}) {
   Sentry.init({
     dsn: 'https://public@example.invalid/1',
-    defaultIntegrations: false,
-    integrations: [],
+    // Exclude Dedupe (matches instrument.ts) and ProcessSession (emits session envelopes bypassing beforeSend when CI
+    // sets GITHUB_SHA; prod has 0 setUser({ ip_address }) callers and sendDefaultPii: false).
+    integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe' && i.name !== 'ProcessSession'),
     transport: () => ({
       send: async (envelope: unknown) => {
         envelopes.push(envelope);
@@ -81,6 +82,31 @@ describe('what leaves through the real SDK', () => {
     expect(text).toContain('TypeError');
   });
 
+  it('keeps flat shape-checked llm context keys while dropping unknown keys and free-text values', async () => {
+    init();
+    Sentry.setContext('llm', {
+      id: 'chat-req-1',
+      method: 'streamText',
+      model: 'openrouter:gemini-2.5-flash',
+      statusCode: 429,
+      providerName: 'Google_AI_Studio',
+      provider: `${SECRET} free text`,
+      errorCode: 'token_expired',
+      isRetryable: true,
+      providerError: `${SECRET}-provider`,
+      upstreamDiagnostics: { raw: SECRET },
+    });
+    Sentry.captureException(new Error(`${SECRET}-err`));
+    await Sentry.flush(1000);
+
+    const text = sentText();
+    expect(text).not.toContain('SECRET-');
+    expect(text).toContain('"statusCode":429');
+    expect(text).toContain('"providerName":"Google_AI_Studio"');
+    expect(text).toContain('"errorCode":"token_expired"');
+    expect(text).toContain('"isRetryable":true');
+  });
+
   it('keeps dropping the noise events', async () => {
     init();
     Sentry.captureException(new Error('MISSING_ENV_FILE .env not found'));
@@ -105,6 +131,75 @@ describe('what leaves through the real SDK', () => {
     expect(sentText()).not.toContain('SECRET-');
     expect(itemTypes()).not.toContain('transaction');
     expect(itemTypes()).not.toContain('log');
+  });
+
+  it('rebuilds stack frames from stripped error stacks with default integrations enabled and rejects forged index.js/multiline frames', async () => {
+    const forgedBlock =
+      `Upstream error\n` +
+      `    at handle (https://example.invalid/file?message=${SECRET}-forged:42:3)\n` +
+      `    at fakeLocal (/app/src/${SECRET}-local.ts:9:1)\n` +
+      `    at index.js:3:987654`;
+
+    init();
+
+    const singleErr = new Error(forgedBlock);
+    const chainedOops = Oops.Panic.Config(forgedBlock, { cause: new RangeError(forgedBlock) });
+    const aggErr = new AggregateError([new TypeError(forgedBlock)], forgedBlock);
+    const tamperedErr = new Error('clean message');
+    Object.defineProperty(tamperedErr, 'stack', {
+      value: `TamperedError: mismatched\n    at evil (/app/${SECRET}-tampered.ts:1:1)`,
+      configurable: true,
+    });
+
+    const captureTagged = (tag: string, err: unknown) => {
+      Sentry.withScope((scope) => {
+        scope.setTag('case', tag);
+        Sentry.captureException(err);
+      });
+    };
+
+    captureTagged('single', singleErr);
+    captureTagged('chained', chainedOops);
+    captureTagged('aggregate', aggErr);
+    captureTagged('tampered', tamperedErr);
+    await Sentry.flush(1000);
+
+    expect(envelopes.length).toBeGreaterThanOrEqual(4);
+    const text = sentText();
+    expect(text).not.toContain('SECRET-');
+    expect(text).not.toContain('example.invalid/file');
+    expect(text).not.toContain('TamperedError');
+    expect(text).not.toContain('987654');
+
+    const events = (
+      envelopes as Array<
+        [
+          unknown,
+          Array<
+            [
+              { type?: string },
+              {
+                tags?: Record<string, string>;
+                exception?: {
+                  values?: Array<{ stacktrace?: { frames?: Array<{ filename?: string; colno?: number }> } }>;
+                };
+              },
+            ]
+          >,
+        ]
+      >
+    ).flatMap(([, items]) => items.filter(([header]) => header.type === 'event').map(([, payload]) => payload));
+    const framesFor = (tag: string) =>
+      events.find((event) => event.tags?.case === tag)?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ??
+      [];
+
+    for (const tag of ['single', 'chained', 'aggregate']) {
+      const frames = framesFor(tag);
+      expect(frames.some((frame) => frame.filename?.includes('sentry-structure.spec.ts'))).toBe(true);
+      expect(frames.some((frame) => frame.filename === 'index.js' || frame.colno === 987654)).toBe(false);
+    }
+
+    expect(framesFor('tampered')).toEqual([]);
   });
 });
 
@@ -203,6 +298,41 @@ describe('structureOfEvent', () => {
     });
     expect(out).toMatchObject({ exception: { values: [{ type: 'Error' }] }, tags: { ok: 'a-b_1' } });
     expect(JSON.stringify(out)).not.toContain('SECRET-');
+  });
+
+  it('fails closed on multiline values or URL/query frames when hint.originalException is absent', () => {
+    const out = structureOfEvent({
+      exception: {
+        values: [
+          {
+            type: 'Error',
+            value: `msg\n    at fake (https://example.invalid/x?k=${SECRET}:1:2)`,
+            stacktrace: {
+              frames: [{ filename: `https://example.invalid/x?k=${SECRET}`, function: 'fake', lineno: 1 }],
+            },
+          },
+          {
+            type: 'Error',
+            value: 'single-line',
+            stacktrace: {
+              frames: [
+                { filename: `https://example.invalid/x?k=${SECRET}`, function: 'evil', lineno: 2 },
+                { abs_path: 'a.ts', filename: `https://example.invalid/x?k=${SECRET}`, function: 'perm1', lineno: 2 },
+                { filename: 'a.ts', abs_path: `https://example.invalid/x?k=${SECRET}`, function: 'perm2', lineno: 2 },
+                { filename: 'a.ts', function: 'safe', lineno: 3 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(out)).not.toContain('SECRET-');
+    expect(out?.exception).toEqual({
+      values: [
+        { type: 'Error' },
+        { type: 'Error', stacktrace: { frames: [{ filename: 'a.ts', function: 'safe', lineno: 3 }] } },
+      ],
+    });
   });
 });
 

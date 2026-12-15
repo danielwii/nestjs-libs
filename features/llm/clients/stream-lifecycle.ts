@@ -8,13 +8,20 @@ export interface StreamLifecycleCallbacks<ERROR_EVENT, END_EVENT, ABORT_EVENT, E
   onAbort?: (event: ABORT_EVENT) => MaybePromise;
 }
 
-export interface StreamLifecycleEffects<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void> {
+export interface StreamLifecycleEffects<
+  ERROR_EVENT,
+  END_EVENT,
+  ABORT_EVENT,
+  ERROR_RESULT = void,
+  ERROR_DIAGNOSTICS = void,
+> {
   cleanup: () => void;
+  extractErrorDiagnostics?: (event: ERROR_EVENT) => ERROR_DIAGNOSTICS | undefined;
   /** `result` 是 caller onError 的返回值；caller 抛错时为 `undefined`。 */
-  logErrorEvent: (event: ERROR_EVENT, result: ERROR_RESULT | undefined) => void;
+  logErrorEvent: (event: ERROR_EVENT, result: ERROR_RESULT | undefined, diagnostics?: ERROR_DIAGNOSTICS) => void;
   logSuccess: (event: END_EVENT) => void;
   logAbort: (event: ABORT_EVENT) => void;
-  logFailure: (error: unknown) => void;
+  logFailure: (error: unknown, lastErrorDiagnostics?: ERROR_DIAGNOSTICS) => void;
 }
 
 export interface StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void> {
@@ -33,11 +40,18 @@ export interface StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESU
  * directives carried by the return value (e.g. `{ retry: true }`) survive the wrapper,
  * and hands the same value to `logErrorEvent` so the forwarded directive is observable.
  */
-export function createStreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void>(
+export function createStreamLifecycle<
+  ERROR_EVENT,
+  END_EVENT,
+  ABORT_EVENT,
+  ERROR_RESULT = void,
+  ERROR_DIAGNOSTICS = void,
+>(
   callbacks: StreamLifecycleCallbacks<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT>,
-  effects: StreamLifecycleEffects<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT>,
+  effects: StreamLifecycleEffects<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT, ERROR_DIAGNOSTICS>,
 ): StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT> {
   let state: StreamTerminalState = 'pending';
+  let lastErrorDiagnostics: ERROR_DIAGNOSTICS | undefined;
 
   const claim = (next: Exclude<StreamTerminalState, 'pending'>): boolean => {
     if (state !== 'pending') return false;
@@ -55,12 +69,16 @@ export function createStreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR
 
   return {
     onError: async (event) => {
+      const diagnostics = effects.extractErrorDiagnostics?.(event);
+      if (diagnostics !== undefined) {
+        lastErrorDiagnostics = diagnostics;
+      }
       let result: ERROR_RESULT | undefined;
       try {
         result = await callbacks.onError?.(event);
         return result;
       } finally {
-        effects.logErrorEvent(event, result);
+        effects.logErrorEvent(event, result, diagnostics);
       }
     },
     onEnd: async (event) => {
@@ -86,7 +104,7 @@ export function createStreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR
     fail: (error) => {
       if (!claim('failure')) return false;
       finalize(() => {
-        effects.logFailure(error);
+        effects.logFailure(error, lastErrorDiagnostics);
       });
       return true;
     },
