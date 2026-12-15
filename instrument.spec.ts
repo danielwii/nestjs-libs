@@ -219,6 +219,94 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
     // OpenRouter HTTP request body encodes 4 * 1.5MB as base64 (~8MB), far below the 76.9M-char byte-indexed expansion
     expect(result.maxStringifyLen).toBeLessThan(15_000_000);
   });
+
+  it('removes the default Dedupe integration so distinct consecutive failures with identical stack/type are all delivered while same-instance re-captures stay deduplicated', () => {
+    const probeScript = `
+      import * as Sentry from '@sentry/bun';
+      import { Oops } from './nest/src/exceptions/oops';
+
+      const client = Sentry.getClient();
+      if (!client) {
+        throw new Error('Expected Sentry client to be initialized by instrument.ts preload');
+      }
+
+      const hasDedupe = client.getIntegrationByName('Dedupe') !== undefined;
+      const hasBunRuntimeMetrics = client.getIntegrationByName('BunRuntimeMetrics') !== undefined;
+
+      let sentEvents = 0;
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('sentry.example.com')) {
+          const body =
+            typeof init?.body === 'string'
+              ? init.body
+              : init?.body instanceof Uint8Array
+                ? Buffer.from(init.body).toString('utf8')
+                : '';
+          for (const line of body.split('\\n')) {
+            if (!line) continue;
+            try {
+              const parsed = JSON.parse(line) as { type?: string };
+              if (parsed.type === 'event') sentEvents += 1;
+            } catch {
+              // ignore non-JSON lines if any
+            }
+          }
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return origFetch(input, init);
+      }) as unknown as typeof fetch;
+
+      function captureDatabaseFailure() {
+        Sentry.captureException(Oops.Panic.Database('query'));
+      }
+
+      captureDatabaseFailure();
+      captureDatabaseFailure();
+      await Sentry.flush(2000);
+      const distinctCount = sentEvents;
+
+      const sameInstance = Oops.Panic.Config('same-instance');
+      Sentry.captureException(sameInstance);
+      Sentry.captureException(sameInstance);
+      await Sentry.flush(2000);
+      const sameInstanceDelta = sentEvents - distinctCount;
+
+      console.log(JSON.stringify({ hasDedupe, hasBunRuntimeMetrics, distinctCount, sameInstanceDelta }));
+      process.exit(0);
+    `;
+
+    const proc = Bun.spawnSync(['bun', '--preload', './instrument.ts', '-e', probeScript], {
+      cwd: import.meta.dir,
+      env: {
+        ...process.env,
+        SENTRY_DSN: 'https://public@sentry.example.com/1',
+        OTEL_LOG_LEVEL: 'NONE',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const stdout = proc.stdout.toString().trim();
+    const stderr = proc.stderr.toString().trim();
+    if (proc.exitCode !== 0) {
+      throw new Error(`Dedupe preload probe failed (exit=${proc.exitCode}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
+    }
+
+    const lastLine = stdout.split('\n').at(-1) ?? '';
+    const result = JSON.parse(lastLine) as {
+      hasDedupe: boolean;
+      hasBunRuntimeMetrics: boolean;
+      distinctCount: number;
+      sameInstanceDelta: number;
+    };
+
+    expect(result.hasDedupe).toBe(false);
+    expect(result.hasBunRuntimeMetrics).toBe(true);
+    expect(result.distinctCount).toBe(2);
+    expect(result.sameInstanceDelta).toBe(1);
+  });
 });
 
 describe('flushOtel', () => {
