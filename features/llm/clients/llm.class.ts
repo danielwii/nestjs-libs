@@ -58,6 +58,7 @@ import {
 import { getCostFromUsage } from '../utils/cost-calculator';
 import { summarizeMessages } from '../utils/message-summary';
 import { bedrockServiceTierOptions } from './bedrock.client';
+import { extractSanitizedApiErrorDiagnostics, formatApiErrorDiagnostics } from './error-diagnostics';
 import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
 import { resolveOpenRouterOptions } from './openrouter.client';
@@ -1110,7 +1111,8 @@ async function withFallback<T>(
       }
       const nextModel = allModels.at(i + 1);
       const msg = error instanceof Error ? error.message : String(error);
-      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey} failed: ${msg}. Trying ${nextModel ?? 'none'}`;
+      const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
+      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey}${diagPart} failed: ${msg}. Trying ${nextModel ?? 'none'}`;
     }
   }
   throw lastError;
@@ -1370,12 +1372,9 @@ export class LLM {
    */
   private static logError(id: string, method: string, modelKey: string, error: unknown): void {
     const message = error instanceof Error ? error.message : JSON.stringify(error);
-    const providerData =
-      APICallError.isInstance(error) && error.data != null
-        ? (error.data as { code?: number; metadata?: unknown })
-        : undefined;
-    const extra = providerData ? ` providerData=${JSON.stringify(providerData)}` : '';
-    LLM.logger.error`[LLM:error] id=${id}, method=${method}, model=${modelKey}: ${message}${extra} ${error}`;
+    const diagnostics = extractSanitizedApiErrorDiagnostics(error);
+    const diagPart = formatApiErrorDiagnostics(diagnostics);
+    LLM.logger.error`[LLM:error] id=${id}, method=${method}, model=${modelKey}${diagPart}: ${message} ${error}`;
 
     // Log raw model output for object generation failures — empty/invalid responses are hard to debug otherwise
     if (NoObjectGeneratedError.isInstance(error)) {
@@ -1390,11 +1389,18 @@ export class LLM {
       scope.setTag('llm.id', id);
       scope.setTag('llm.method', method);
       scope.setTag('llm.model', modelKey);
+      if (diagnostics?.statusCode !== undefined) {
+        scope.setTag('llm.status_code', String(diagnostics.statusCode));
+      }
+      const upstreamProvider = diagnostics?.providerName ?? diagnostics?.provider;
+      if (upstreamProvider) {
+        scope.setTag('llm.upstream_provider', upstreamProvider);
+      }
       scope.setContext('llm', {
         id,
         method,
         model: modelKey,
-        ...(providerData && { providerError: providerData }),
+        ...(diagnostics && { upstreamDiagnostics: diagnostics }),
       });
       Sentry.captureException(error instanceof Error ? error : new Error(message));
     });
@@ -1416,8 +1422,9 @@ export class LLM {
     streamRetries?: number,
   ): void {
     // onErrorResult 原值直出，不经任何判断 —— 判断写错会让日志本身骗人
+    const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
     LLM.logger
-      .warning`[LLM:error-event] id=${id}, method=${method}, model=${modelKey}, onErrorResult=${onErrorResult} ${error}`;
+      .warning`[LLM:error-event] id=${id}, method=${method}, model=${modelKey}${diagPart}, onErrorResult=${onErrorResult} ${error}`;
     if (isStreamRetryRequested(onErrorResult) && streamRetries === undefined) {
       LLM.logger
         .warning`[LLM:retry-ignored] id=${id}, method=${method}, model=${modelKey} — onError returned {retry:true} but ai.streamRetries is unset, the AI SDK will ignore it`;
