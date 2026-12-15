@@ -16,7 +16,9 @@ let envelopes: unknown[] = [];
 function init(extra: Record<string, unknown> = {}) {
   Sentry.init({
     dsn: 'https://public@example.invalid/1',
-    integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe'),
+    // Exclude Dedupe (matches instrument.ts) and ProcessSession (emits session envelopes bypassing beforeSend when CI
+    // sets GITHUB_SHA; prod has 0 setUser({ ip_address }) callers and sendDefaultPii: false).
+    integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe' && i.name !== 'ProcessSession'),
     transport: () => ({
       send: async (envelope: unknown) => {
         envelopes.push(envelope);
