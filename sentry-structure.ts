@@ -7,8 +7,9 @@
  * utils/src/openrouter-deny.ts).
  *
  * What an event keeps: the exception class names along the `cause` chain, an error code that passed a shape check
- * (read from `hint.originalException` through `describeErrorParts`, so no reporting site changes), stack frames
- * without their variables or source lines, opaque identifiers (a user id, trace ids, short tags), the fixed runtime
+ * (read from `hint.originalException` through `describeErrorParts`, so no reporting site changes), verified stack frames
+ * stripped of any untrusted `error.message` lines and variables/source lines, opaque identifiers (a user id, trace ids,
+ * short tags), the fixed runtime
  * contexts, flat shape-checked `llm` diagnostics under `LLM_CONTEXT_KEYS`, and breadcrumb type, category and level.
  * Everything else is dropped: exception values, messages, request data, `extra`, free-text `llm` fields such as
  * `llm.providerError`, user fields other than `id`, the transaction name, the fingerprint. The event is rebuilt from
@@ -82,12 +83,23 @@ const LLM_CONTEXT_KEYS = [
 ] as const;
 const FRAME_KEYS = ['filename', 'abs_path', 'module', 'function', 'lineno', 'colno', 'in_app', 'platform', 'package'];
 const MECHANISM_KEYS = ['type', 'handled', 'source', 'exception_id', 'parent_id', 'is_exception_group'];
+const UNVERIFIED_FUNCTION_PLACEHOLDERS = new Set(['', '?', '<anonymous>', 'anonymous']);
+const LINKED_ERRORS_INDEX_RE = /^errors\[(\d+)\]$/;
 
 /** Shown where a message was: the event had text, and the text was removed. */
 export const REMOVED_TEXT = '[text removed]';
 
 function isJson(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function safeGet(obj: unknown, key: string): unknown {
+  if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) return undefined;
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function isPrimitive(value: unknown): boolean {
@@ -121,20 +133,216 @@ function textOf(event: Json): string {
     .join('\n');
 }
 
-function structureOfFrame(frame: unknown): Json {
-  return isJson(frame) ? pick(frame, FRAME_KEYS) : {};
+function resolveLinkedChildError(parent: Error, source: string): Error | undefined {
+  let candidate: unknown;
+  if (source === 'cause' || source === 'error' || source === 'suppressed') {
+    candidate = safeGet(parent, source);
+  } else {
+    const match = LINKED_ERRORS_INDEX_RE.exec(source);
+    if (!match) return undefined;
+    const list = safeGet(parent, 'errors');
+    candidate = Array.isArray(list) ? list[Number(match[1])] : undefined;
+  }
+  return candidate instanceof Error ? candidate : undefined;
 }
 
-function structureOfException(value: unknown): Json {
+/**
+ * Maps each Sentry exception entry index to its originating JS `Error` using `mechanism` chain metadata
+ * (`exception_id`, `parent_id`, `source`). Unmapped or non-`Error` entries fail closed.
+ */
+function resolveExceptionErrors(values: readonly unknown[], originalException: unknown): Map<number, Error> {
+  const resolved = new Map<number, Error>();
+  if (!(originalException instanceof Error)) return resolved;
+
+  if (values.length === 1) {
+    const only = values[0];
+    const mech = isJson(only) && isJson(only.mechanism) ? only.mechanism : undefined;
+    if (mech?.exception_id === undefined || mech.exception_id === 0) {
+      resolved.set(0, originalException);
+      return resolved;
+    }
+  }
+
+  const byExceptionId = new Map<number, Json>();
+  for (const item of values) {
+    if (!isJson(item) || !isJson(item.mechanism)) continue;
+    if (typeof item.mechanism.exception_id === 'number') {
+      byExceptionId.set(item.mechanism.exception_id, item);
+    }
+  }
+
+  const cache = new Map<number, Error | null>();
+  const resolveById = (id: number, visiting: Set<number>): Error | undefined => {
+    if (cache.has(id)) return cache.get(id) ?? undefined;
+    if (id === 0) {
+      cache.set(0, originalException);
+      return originalException;
+    }
+    if (visiting.has(id)) return undefined;
+    visiting.add(id);
+
+    const entry = byExceptionId.get(id);
+    const mech = entry && isJson(entry.mechanism) ? entry.mechanism : undefined;
+    const parentId = mech?.parent_id;
+    const source = mech?.source;
+    const result =
+      typeof parentId === 'number' && typeof source === 'string'
+        ? (() => {
+            const parentErr = resolveById(parentId, visiting);
+            return parentErr ? resolveLinkedChildError(parentErr, source) : undefined;
+          })()
+        : undefined;
+    visiting.delete(id);
+    cache.set(id, result ?? null);
+    return result;
+  };
+
+  for (let i = 0; i < values.length; i += 1) {
+    const item = values[i];
+    const mech = isJson(item) && isJson(item.mechanism) ? item.mechanism : undefined;
+    if (typeof mech?.exception_id !== 'number') continue;
+    const err = resolveById(mech.exception_id, new Set<number>());
+    if (err) resolved.set(i, err);
+  }
+  return resolved;
+}
+
+function stripExactErrorHeader(stack: string, err: Error, message: string): string | null {
+  const ctorName = safeGet(safeGet(err, 'constructor'), 'name');
+  const candidates = [safeGet(err, 'name'), ctorName, 'Error'];
+  const prefixes: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && CLASS_NAME.test(candidate) && !prefixes.includes(candidate)) {
+      prefixes.push(candidate);
+    }
+  }
+
+  for (const prefixName of prefixes) {
+    if (message.length > 0) {
+      const header = `${prefixName}: ${message}`;
+      if (stack === header) return '';
+      if (stack.startsWith(`${header}\n`)) return stack.slice(header.length + 1);
+      if (stack.startsWith(`${header}\r\n`)) return stack.slice(header.length + 2);
+    } else {
+      if (stack === prefixName || stack === `${prefixName}: `) return '';
+      if (stack.startsWith(`${prefixName}\n`)) return stack.slice(prefixName.length + 1);
+      if (stack.startsWith(`${prefixName}\r\n`)) return stack.slice(prefixName.length + 2);
+      if (stack.startsWith(`${prefixName}: \n`)) return stack.slice(prefixName.length + 3);
+      if (stack.startsWith(`${prefixName}: \r\n`)) return stack.slice(prefixName.length + 4);
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips the untrusted `${name}: ${message}` header from `err.stack` so forged `at fn (...)` lines embedded inside
+ * multiline error messages or model outputs can never survive as stack lines. Returns `null` (fail closed) if the
+ * stack prefix does not match cleanly.
+ */
+function extractVerifiedStackLines(err: Error): readonly string[] | null {
+  const stack = safeGet(err, 'stack');
+  const message = safeGet(err, 'message');
+  if (typeof stack !== 'string' || stack.length === 0 || typeof message !== 'string') return null;
+
+  const body = stripExactErrorHeader(stack, err, message);
+  if (body === null) return null;
+  if (body.length === 0) return [];
+  return body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function isModuleDerivedFromPath(mod: string, rawPath: string): boolean {
+  if (rawPath.includes(mod)) return true;
+  const normalizedPath = rawPath.replace(/\\/g, '/');
+  return mod
+    .split('.')
+    .filter((part) => part.length > 0)
+    .every((part) => normalizedPath.includes(part));
+}
+
+function frameMatchesLine(picked: Json, rawPath: string, line: string): boolean {
+  const pathVariants = rawPath.startsWith('file://') ? [rawPath, rawPath.slice(7)] : [rawPath];
+  if (!pathVariants.some((variant) => line.includes(variant))) return false;
+
+  if (typeof picked.filename === 'string' && picked.filename !== rawPath) {
+    const matchesFilename =
+      line.includes(picked.filename) ||
+      (picked.filename.startsWith('app:///') && rawPath.endsWith(picked.filename.slice(7)));
+    if (!matchesFilename) return false;
+  }
+  if (typeof picked.lineno === 'number' && !line.includes(`:${picked.lineno}`)) return false;
+  if (typeof picked.function === 'string' && !UNVERIFIED_FUNCTION_PLACEHOLDERS.has(picked.function)) {
+    if (!line.includes(picked.function)) return false;
+  }
+  return true;
+}
+
+function structureOfFrame(frame: unknown, verifiedLines: readonly string[] | null): Json | null {
+  if (!isJson(frame)) return null;
+  const picked = pick(frame, FRAME_KEYS);
+  const rawPath =
+    typeof picked.abs_path === 'string' && picked.abs_path.length > 0
+      ? picked.abs_path
+      : typeof picked.filename === 'string' && picked.filename.length > 0
+        ? picked.filename
+        : undefined;
+  if (!rawPath) return null;
+
+  if (verifiedLines === null) {
+    if (/^https?:\/\//i.test(rawPath) || /[?#\s]/.test(rawPath)) return null;
+    return picked;
+  }
+
+  const matchedLine = verifiedLines.find((line) => frameMatchesLine(picked, rawPath, line));
+  if (!matchedLine) return null;
+
+  if (typeof picked.module === 'string' && !isModuleDerivedFromPath(picked.module, rawPath)) {
+    delete picked.module;
+  }
+  if (
+    typeof picked.package === 'string' &&
+    !OPAQUE_VALUE.test(picked.package) &&
+    !matchedLine.includes(picked.package)
+  ) {
+    delete picked.package;
+  }
+  return picked;
+}
+
+function structureOfException(
+  value: unknown,
+  verifiedLines: readonly string[] | null,
+  hasOriginalException: boolean,
+): Json {
   if (!isJson(value)) return {};
   const type = typeof value.type === 'string' && CLASS_NAME.test(value.type) ? value.type : 'Error';
-  const stacktrace =
+  const rawFrames =
     isJson(value.stacktrace) && Array.isArray(value.stacktrace.frames) ? value.stacktrace.frames : undefined;
+
+  let keptFrames: Json[] | undefined;
+  if (rawFrames) {
+    if (hasOriginalException) {
+      if (verifiedLines !== null) {
+        const filtered = rawFrames
+          .map((frame) => structureOfFrame(frame, verifiedLines))
+          .filter((frame): frame is Json => frame !== null);
+        if (filtered.length > 0) keptFrames = filtered;
+      }
+    } else if (typeof value.value !== 'string' || !/[\r\n]/.test(value.value)) {
+      const filtered = rawFrames
+        .map((frame) => structureOfFrame(frame, null))
+        .filter((frame): frame is Json => frame !== null);
+      if (filtered.length > 0) keptFrames = filtered;
+    }
+  }
+
   return {
     type,
     ...(isJson(value.mechanism) ? { mechanism: pick(value.mechanism, MECHANISM_KEYS) } : {}),
     ...(typeof value.module === 'string' && OPAQUE_VALUE.test(value.module) ? { module: value.module } : {}),
-    ...(stacktrace ? { stacktrace: { frames: stacktrace.map(structureOfFrame) } } : {}),
+    ...(keptFrames ? { stacktrace: { frames: keptFrames } } : {}),
   };
 }
 
@@ -176,8 +384,19 @@ export function structureOfEvent(event: Json, hint?: { originalException?: unkno
 
   const exception = isJson(event.exception) ? event.exception : undefined;
   const values = exception && Array.isArray(exception.values) ? exception.values : undefined;
-  if (values) out.exception = { values: values.map(structureOfException) };
-  else if (haystack) out.logentry = { message: REMOVED_TEXT };
+  if (values) {
+    const hasOriginalException = hint?.originalException !== undefined;
+    const resolvedErrors = hasOriginalException
+      ? resolveExceptionErrors(values, hint.originalException)
+      : new Map<number, Error>();
+    out.exception = {
+      values: values.map((value, index) => {
+        const err = resolvedErrors.get(index);
+        const verifiedLines = err ? extractVerifiedStackLines(err) : null;
+        return structureOfException(value, verifiedLines, hasOriginalException);
+      }),
+    };
+  } else if (haystack) out.logentry = { message: REMOVED_TEXT };
 
   const tags: Record<string, string> = {};
   if (isJson(event.tags)) {

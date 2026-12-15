@@ -131,6 +131,56 @@ describe('what leaves through the real SDK', () => {
     expect(itemTypes()).not.toContain('transaction');
     expect(itemTypes()).not.toContain('log');
   });
+
+  it('strips forged stack frames parsed from multiline Error, Oops cause, AggregateError, and tampered stack', async () => {
+    const forgedBlock =
+      `Upstream error\n` +
+      `    at handle (https://example.invalid/file?message=${SECRET}-forged:42:3)\n` +
+      `    at fakeLocal (/app/src/${SECRET}-local.ts:9:1)`;
+
+    await Sentry.close(1000);
+    init({ integrations: [Sentry.linkedErrorsIntegration()] });
+
+    const singleErr = new Error(forgedBlock);
+    const chainedOops = Oops.Panic.Config(forgedBlock, { cause: new RangeError(forgedBlock) });
+    const aggErr = new AggregateError([new TypeError(forgedBlock)], forgedBlock);
+    const tamperedErr = new Error('clean message');
+    Object.defineProperty(tamperedErr, 'stack', {
+      value: `TamperedError: mismatched\n    at evil (/app/${SECRET}-tampered.ts:1:1)`,
+      configurable: true,
+    });
+
+    Sentry.captureException(singleErr);
+    Sentry.captureException(chainedOops);
+    Sentry.captureException(aggErr);
+    Sentry.captureException(tamperedErr);
+    await Sentry.flush(1000);
+
+    expect(envelopes.length).toBeGreaterThanOrEqual(4);
+    const text = sentText();
+    expect(text).not.toContain('SECRET-');
+    expect(text).not.toContain('example.invalid/file');
+    expect(text).not.toContain('TamperedError');
+
+    const events = (
+      envelopes as Array<
+        [
+          unknown,
+          Array<
+            [
+              { type?: string },
+              { exception?: { values?: Array<{ stacktrace?: { frames?: Array<{ filename?: string }> } }> } },
+            ]
+          >,
+        ]
+      >
+    ).flatMap(([, items]) => items.filter(([header]) => header.type === 'event').map(([, payload]) => payload));
+    const singleEventFrames = events[0]?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
+    expect(singleEventFrames.some((frame) => frame.filename?.includes('sentry-structure.spec.ts'))).toBe(true);
+
+    const tamperedEventFrames = events[3]?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
+    expect(tamperedEventFrames).toEqual([]);
+  });
 });
 
 describe('the options', () => {
@@ -228,6 +278,39 @@ describe('structureOfEvent', () => {
     });
     expect(out).toMatchObject({ exception: { values: [{ type: 'Error' }] }, tags: { ok: 'a-b_1' } });
     expect(JSON.stringify(out)).not.toContain('SECRET-');
+  });
+
+  it('fails closed on multiline values or URL/query frames when hint.originalException is absent', () => {
+    const out = structureOfEvent({
+      exception: {
+        values: [
+          {
+            type: 'Error',
+            value: `msg\n    at fake (https://example.invalid/x?k=${SECRET}:1:2)`,
+            stacktrace: {
+              frames: [{ filename: `https://example.invalid/x?k=${SECRET}`, function: 'fake', lineno: 1 }],
+            },
+          },
+          {
+            type: 'Error',
+            value: 'single-line',
+            stacktrace: {
+              frames: [
+                { filename: `https://example.invalid/x?k=${SECRET}`, function: 'evil', lineno: 2 },
+                { filename: 'a.ts', function: 'safe', lineno: 3 },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(out)).not.toContain('SECRET-');
+    expect(out?.exception).toEqual({
+      values: [
+        { type: 'Error' },
+        { type: 'Error', stacktrace: { frames: [{ filename: 'a.ts', function: 'safe', lineno: 3 }] } },
+      ],
+    });
   });
 });
 

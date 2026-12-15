@@ -728,4 +728,138 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(allText).not.toContain('dummy123456');
     expect(allText).not.toContain('PRIVATE_PROMPT_ADVERSARIAL');
   });
+
+  it('strips forged stack frames from multiline 403 errors and invalid JSON model outputs across all generation entrypoints', async () => {
+    const poisonText =
+      'Upstream error\n' +
+      '    at handle (https://example.invalid/file?message=PRIVATE_MARKER:42:3)\n' +
+      '    at fakeLocal (/app/src/SECRET_LOCAL.ts:9:1)';
+
+    await Sentry.close(1000);
+    Sentry.init({
+      dsn: 'https://public@example.invalid/1',
+      defaultIntegrations: false,
+      integrations: [Sentry.linkedErrorsIntegration()],
+      transport: () => ({
+        send: async (envelope: unknown) => {
+          envelopes.push(envelope);
+          return {};
+        },
+        flush: async () => true,
+      }),
+      ...(sentryStructureOptions() as unknown as Partial<Sentry.BunOptions>),
+    });
+
+    const assertNoStackFrameLeak = async (runCall: () => Promise<unknown>, expectStatusCode?: number) => {
+      envelopes = [];
+      capturedLogs.length = 0;
+
+      await expect(runCall()).rejects.toThrow();
+      await Sentry.flush(1000);
+
+      const events = sentEvents();
+      expect(events.length).toBeGreaterThanOrEqual(1);
+      const event = events.at(-1)!;
+      if (expectStatusCode !== undefined) {
+        expect(event.tags?.['llm.status_code']).toBe(String(expectStatusCode));
+      }
+
+      const frames =
+        (
+          event.exception?.values as
+            Array<{ stacktrace?: { frames?: Array<{ filename?: string; module?: string }> } }> | undefined
+        )?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
+      expect(frames.some((frame) => frame.filename?.includes('llm.class.ts'))).toBe(true);
+
+      const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+      expect(allText).not.toContain('PRIVATE_MARKER');
+      expect(allText).not.toContain('SECRET_LOCAL');
+      expect(allText).not.toContain('example.invalid/file');
+    };
+
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            message: poisonText,
+            metadata: {
+              provider_name: 'Google',
+              raw: poisonText,
+            },
+          },
+        }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    await assertNoStackFrameLeak(
+      () =>
+        LLM.generateText({
+          id: 'mis-2406-frame-403-text',
+          model: 'openrouter:gemini-2.5-flash',
+          instructions: statelessInstructions({ id: 'mis-2406-frame-403-text', text: 'System' }),
+          messages: [{ role: 'user', content: 'USER_PROMPT' }],
+          maxRetries: 0,
+        }),
+      403,
+    );
+
+    await assertNoStackFrameLeak(
+      () =>
+        LLM.generateObject({
+          id: 'mis-2406-frame-403-object',
+          model: 'openrouter:gemini-2.5-flash',
+          schema: z.object({ ok: z.boolean() }),
+          instructions: statelessInstructions({ id: 'mis-2406-frame-403-object', text: 'System' }),
+          messages: [{ role: 'user', content: 'USER_PROMPT' }],
+          maxRetries: 0,
+        }),
+      403,
+    );
+
+    await assertNoStackFrameLeak(
+      () =>
+        LLM.generateObjectViaTool({
+          id: 'mis-2406-frame-403-tool',
+          model: 'openrouter:gemini-2.5-flash',
+          schema: z.object({ ok: z.boolean() }),
+          toolName: 'emit_result',
+          toolDescription: 'Emit structured result',
+          instructions: statelessInstructions({ id: 'mis-2406-frame-403-tool', text: 'System' }),
+          messages: [{ role: 'user', content: 'USER_PROMPT' }],
+          maxRetries: 0,
+        }),
+      403,
+    );
+
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-poison-json',
+          object: 'chat.completion',
+          created: 1700000000,
+          model: 'google/gemini-2.5-flash',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: poisonText },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    await assertNoStackFrameLeak(() =>
+      LLM.generateObject({
+        id: 'mis-2406-frame-json-parse',
+        model: 'openrouter:gemini-2.5-flash',
+        schema: z.object({ ok: z.boolean() }),
+        instructions: statelessInstructions({ id: 'mis-2406-frame-json-parse', text: 'System' }),
+        messages: [{ role: 'user', content: 'USER_PROMPT' }],
+        maxRetries: 0,
+      }),
+    );
+  });
 });
