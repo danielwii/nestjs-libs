@@ -437,19 +437,27 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(allLogsText).not.toContain(userPrompt);
 
     const events = sentEvents();
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    const event = events.at(-1)!;
-    expect(event.tags?.['llm.status_code']).toBe('502');
-    expect(event.tags?.['llm.upstream_provider']).toBe('Google');
-    expect(event.contexts?.llm).toMatchObject({
-      id: 'mis-2406-fallback-502',
-      method: 'generateText',
-      model: 'openrouter:gemini-2.5-flash-lite',
-      statusCode: 502,
-      providerName: 'Google',
-      errorCode: 502,
-      isRetryable: true,
-    });
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    const primaryEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash');
+    const fallbackEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash-lite');
+    expect(primaryEvent).toBeDefined();
+    expect(fallbackEvent).toBeDefined();
+    for (const [model, event] of [
+      ['openrouter:gemini-2.5-flash', primaryEvent!],
+      ['openrouter:gemini-2.5-flash-lite', fallbackEvent!],
+    ] as const) {
+      expect(event.tags?.['llm.status_code']).toBe('502');
+      expect(event.tags?.['llm.upstream_provider']).toBe('Google');
+      expect(event.contexts?.llm).toMatchObject({
+        id: 'mis-2406-fallback-502',
+        method: 'generateText',
+        model,
+        statusCode: 502,
+        providerName: 'Google',
+        errorCode: 502,
+        isRetryable: true,
+      });
+    }
     const sentryText = JSON.stringify(envelopes);
     expect(sentryText).not.toContain('TOP_SECRET_CHAT_MESSAGE_502');
     expect(sentryText).not.toContain('sk-raw-secret-abcdef123456');
