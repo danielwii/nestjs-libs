@@ -13,7 +13,7 @@ import type {
 /** Single resolved candidate model in a streaming fallback chain. */
 export interface StreamFallbackCandidate {
   readonly modelKey: LLMModelKey;
-  readonly model: LanguageModelV4;
+  readonly model: LanguageModelV4 | (() => LanguageModelV4);
   readonly providerOptions?: SharedV4ProviderOptions;
   readonly headers?: SharedV4Headers;
 }
@@ -60,21 +60,38 @@ function defaultRetryDelayMs(attemptIndex: number): number {
 
 /**
  * Returns `true` when a `LanguageModelV4StreamPart` represents real generated output sent to the caller.
- * Metadata, keep-alive, error, and terminal `finish` parts stay pre-commit so pre-first-chunk fallback
- * can switch cleanly without splicing partial output from multiple models.
+ * Metadata, structural block boundaries (`*-start`/`*-end`), keep-alive, empty deltas, error, and terminal
+ * `finish` parts stay pre-commit so pre-first-chunk fallback can switch cleanly without splicing partial output.
  */
 export function isCommitStreamPart(part: LanguageModelV4StreamPart): boolean {
   switch (part.type) {
     case 'stream-start':
     case 'response-metadata':
+    case 'text-start':
+    case 'text-end':
+    case 'reasoning-start':
+    case 'reasoning-end':
     case 'ping':
     case 'raw':
     case 'error':
     case 'finish':
       return false;
+    case 'text-delta':
+    case 'reasoning-delta':
+      return part.delta.length > 0;
     default:
       return true;
   }
+}
+
+const resolvedCandidateModels = new WeakMap<StreamFallbackCandidate, LanguageModelV4>();
+
+function resolveCandidateModel(candidate: StreamFallbackCandidate): LanguageModelV4 {
+  const cached = resolvedCandidateModels.get(candidate);
+  if (cached) return cached;
+  const resolved = typeof candidate.model === 'function' ? candidate.model() : candidate.model;
+  resolvedCandidateModels.set(candidate, resolved);
+  return resolved;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -103,7 +120,7 @@ function normalizeStreamPartError(rawError: unknown, candidate: StreamFallbackCa
     }
     return new APICallError({
       message,
-      url: candidate.model.provider,
+      url: resolveCandidateModel(candidate).provider,
       requestBodyValues: {},
       statusCode,
       responseBody,
@@ -185,7 +202,8 @@ async function openCommittedCandidateStream(
     ...(Object.hasOwn(candidate, 'headers') ? { headers: candidate.headers } : {}),
   };
 
-  const rawResult = await candidate.model.doStream(candidateCallOptions);
+  const model = resolveCandidateModel(candidate);
+  const rawResult = await model.doStream(candidateCallOptions);
   const reader = rawResult.stream.getReader();
   const bufferedParts: LanguageModelV4StreamPart[] = [];
 
@@ -239,13 +257,14 @@ export function createFallbackStreamModel(options: CreateFallbackStreamModelOpti
   if (!primary) {
     throw new TypeError('createFallbackStreamModel requires at least one candidate');
   }
+  const primaryModel = resolveCandidateModel(primary);
 
   return {
-    specificationVersion: primary.model.specificationVersion,
-    provider: primary.model.provider,
-    modelId: primary.model.modelId,
-    supportedUrls: primary.model.supportedUrls,
-    doGenerate: (callOptions) => primary.model.doGenerate(callOptions),
+    specificationVersion: primaryModel.specificationVersion,
+    provider: primaryModel.provider,
+    modelId: primaryModel.modelId,
+    supportedUrls: primaryModel.supportedUrls,
+    doGenerate: (callOptions) => primaryModel.doGenerate(callOptions),
     doStream: async (callOptions) => {
       const total = candidates.length;
       const tried: LLMModelKey[] = [];

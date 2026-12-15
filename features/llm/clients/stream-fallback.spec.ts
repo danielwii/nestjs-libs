@@ -22,6 +22,7 @@ import type { LogRecord } from '@logtape/logtape';
 
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 const originalOpenRouterKey = sysEnvMut.AI_OPENROUTER_API_KEY;
+const originalGoogleKey = sysEnvMut.AI_GOOGLE_API_KEY;
 const originalFetch = ApiFetcher.fetch;
 
 const EMPTY_USAGE = {
@@ -124,9 +125,15 @@ function openRouterToolSse(jsonPayload: string): string {
 }
 
 describe('isCommitStreamPart & createFallbackStreamModel', () => {
-  it('classifies metadata, keep-alive, error, and finish parts as pre-commit', () => {
+  it('classifies metadata, structural start/end blocks, keep-alive, empty deltas, error, and finish parts as pre-commit', () => {
     expect(isCommitStreamPart({ type: 'stream-start', warnings: [] })).toBe(false);
     expect(isCommitStreamPart({ type: 'response-metadata', id: 'r1' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'text-start', id: 't1' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'text-end', id: 't1' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'reasoning-start', id: 'rs1' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'reasoning-end', id: 'rs1' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'text-delta', id: 't1', delta: '' })).toBe(false);
+    expect(isCommitStreamPart({ type: 'reasoning-delta', id: 'rs1', delta: '' })).toBe(false);
     expect(isCommitStreamPart({ type: 'ping' })).toBe(false);
     expect(isCommitStreamPart({ type: 'raw', rawValue: {} })).toBe(false);
     expect(isCommitStreamPart({ type: 'error', error: new Error('boom') })).toBe(false);
@@ -138,9 +145,108 @@ describe('isCommitStreamPart & createFallbackStreamModel', () => {
       }),
     ).toBe(false);
 
-    expect(isCommitStreamPart({ type: 'text-start', id: 't1' })).toBe(true);
     expect(isCommitStreamPart({ type: 'text-delta', id: 't1', delta: 'hi' })).toBe(true);
+    expect(isCommitStreamPart({ type: 'reasoning-delta', id: 'rs1', delta: 'think' })).toBe(true);
     expect(isCommitStreamPart({ type: 'tool-input-start', id: 'tc1', toolName: 'extract' })).toBe(true);
+  });
+
+  it('buffers structural text-start/reasoning-start/empty deltas until generated content arrives before committing', async () => {
+    const sseErrorPrimary: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash', async () => ({
+        stream: makePartStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 'p-text' },
+          { type: 'text-delta', id: 'p-text', delta: '' },
+          { type: 'error', error: { code: 502, message: 'Bad Gateway', metadata: { provider_name: 'Google' } } },
+        ]),
+      })),
+    };
+    const sseFallback: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash-lite',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash-lite', async () => ({
+        stream: makePartStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 'f-text' },
+          { type: 'text-delta', id: 'f-text', delta: 'recovered' },
+          { type: 'text-end', id: 'f-text' },
+          { type: 'finish', usage: EMPTY_USAGE, finishReason: { unified: 'stop', raw: undefined } },
+        ]),
+      })),
+    };
+
+    const sseModel = createFallbackStreamModel({
+      candidates: [sseErrorPrimary, sseFallback],
+      maxRetriesPerCandidate: 0,
+      isRetryable: isRetryableError,
+      retryDelayMs: () => 0,
+    });
+    const sseResult = await sseModel.doStream({ prompt: [] });
+    const sseParts: LanguageModelV4StreamPart[] = [];
+    const sseReader = sseResult.stream.getReader();
+    for (;;) {
+      const { done, value } = await sseReader.read();
+      if (done) break;
+      sseParts.push(value);
+    }
+    expect(sseParts.map((p) => ('id' in p ? `${p.type}:${p.id}` : p.type))).toEqual([
+      'stream-start',
+      'text-start:f-text',
+      'text-delta:f-text',
+      'text-end:f-text',
+      'finish',
+    ]);
+
+    const emptyReasoningPrimary: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash', async () => ({
+        stream: makePartStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'reasoning-start', id: 'p-reason' },
+          { type: 'reasoning-end', id: 'p-reason' },
+          {
+            type: 'finish',
+            usage: {
+              inputTokens: { total: 2, noCache: 2, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 0, text: 0, reasoning: 0 },
+            },
+            finishReason: { unified: 'stop', raw: undefined },
+          },
+        ]),
+      })),
+    };
+    const emptyReasoningFallback: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash-lite',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash-lite', async () => ({
+        stream: makePartStream([
+          { type: 'text-start', id: 'f-text-2' },
+          { type: 'text-delta', id: 'f-text-2', delta: 'after-empty-reasoning' },
+          { type: 'text-end', id: 'f-text-2' },
+          { type: 'finish', usage: EMPTY_USAGE, finishReason: { unified: 'stop', raw: undefined } },
+        ]),
+      })),
+    };
+
+    const emptyModel = createFallbackStreamModel({
+      candidates: [emptyReasoningPrimary, emptyReasoningFallback],
+      maxRetriesPerCandidate: 0,
+      isRetryable: isRetryableError,
+      retryDelayMs: () => 0,
+    });
+    const emptyResult = await emptyModel.doStream({ prompt: [] });
+    const emptyParts: LanguageModelV4StreamPart[] = [];
+    const emptyReader = emptyResult.stream.getReader();
+    for (;;) {
+      const { done, value } = await emptyReader.read();
+      if (done) break;
+      emptyParts.push(value);
+    }
+    expect(emptyParts.map((p) => ('id' in p ? `${p.type}:${p.id}` : p.type))).toEqual([
+      'text-start:f-text-2',
+      'text-delta:f-text-2',
+      'text-end:f-text-2',
+      'finish',
+    ]);
   });
 
   it('switches to fallback cleanly on pre-commit SSE error part or empty finish without leaking primary parts', async () => {
@@ -417,6 +523,7 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
   afterEach(async () => {
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalFetch;
     sysEnvMut.AI_OPENROUTER_API_KEY = originalOpenRouterKey;
+    sysEnvMut.AI_GOOGLE_API_KEY = originalGoogleKey;
     resetLLMClients();
     await resetLogTape();
   });
@@ -641,5 +748,29 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     expect(formattedLogs().join('\n')).toContain(
       '[LLM:fallback-exhausted] id=mis-2404-401, method=streamText, attempt=1/2',
     );
+  });
+
+  it('defers fallback provider initialization until attempted so unconfigured backup keys do not break healthy primary', async () => {
+    sysEnvMut.AI_GOOGLE_API_KEY = undefined;
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(openRouterTextSse('primary-ok-without-google-key'), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+
+    const stream = LLM.streamText({
+      id: 'mis-2404-lazy-fallback-client',
+      model: 'openrouter:gemini-2.5-flash?fallback=google:gemini-2.5-flash',
+      instructions: statelessInstructions({ id: 'mis-2404-lazy-fallback-client', text: 'Reply.' }),
+      messages: [{ role: 'user', content: 'hi' }],
+      maxRetries: 0,
+    });
+
+    let text = '';
+    for await (const chunk of stream.textStream) {
+      text += chunk;
+    }
+    await stream.usage;
+    expect(text).toBe('primary-ok-without-google-key');
   });
 });

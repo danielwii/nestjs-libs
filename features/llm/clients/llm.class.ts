@@ -1166,7 +1166,7 @@ function createStreamingFallbackSetup(params: {
   let currentAttempt = 1;
   const total = allModels.length;
 
-  const candidates: StreamFallbackCandidate[] = allModels.map((candidateKey) => {
+  const candidates: StreamFallbackCandidate[] = allModels.map((candidateKey, candidateIndex) => {
     const effectiveThinking = resolveThinkingForModel(candidateKey, spec.requestedThinking).thinking;
     const candidateProvider = getProvider(candidateKey);
     const providerOptions = buildProviderOptions(
@@ -1178,14 +1178,13 @@ function createStreamingFallbackSetup(params: {
     );
     const tierHeaders = buildTierHeaders(candidateKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(callerHeaders, tierHeaders) as SharedV4Headers | undefined;
-    const languageModel = createLanguageModelForCall(
-      candidateKey,
-      undefined,
-      extractJson ? { extractJson: true } : undefined,
-    );
+    const modelOptions = extractJson ? { extractJson: true } : undefined;
+    const buildCandidateModel = () =>
+      createLanguageModelForCall(candidateKey, undefined, modelOptions) as unknown as LanguageModelV4;
     return {
       modelKey: candidateKey,
-      model: languageModel as unknown as LanguageModelV4,
+      // Primary still constructs eagerly so missing primary credentials fail fast; fallbacks defer until attempted.
+      model: candidateIndex === 0 ? buildCandidateModel() : buildCandidateModel,
       providerOptions,
       headers,
     };
