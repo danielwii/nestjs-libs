@@ -729,17 +729,17 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(allText).not.toContain('PRIVATE_PROMPT_ADVERSARIAL');
   });
 
-  it('strips forged stack frames from multiline 403 errors and invalid JSON model outputs across all generation entrypoints', async () => {
+  it('rebuilds stack frames cleanly across all 4 generation vectors with real default integrations and drops forged index.js/multiline frames', async () => {
     const poisonText =
       'Upstream error\n' +
       '    at handle (https://example.invalid/file?message=PRIVATE_MARKER:42:3)\n' +
-      '    at fakeLocal (/app/src/SECRET_LOCAL.ts:9:1)';
+      '    at fakeLocal (/app/src/SECRET_LOCAL.ts:9:1)\n' +
+      '    at index.js:3:987654';
 
     await Sentry.close(1000);
     Sentry.init({
       dsn: 'https://public@example.invalid/1',
-      defaultIntegrations: false,
-      integrations: [Sentry.linkedErrorsIntegration()],
+      integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe'),
       transport: () => ({
         send: async (envelope: unknown) => {
           envelopes.push(envelope);
@@ -767,13 +767,16 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
       const frames =
         (
           event.exception?.values as
-            Array<{ stacktrace?: { frames?: Array<{ filename?: string; module?: string }> } }> | undefined
+            | Array<{ stacktrace?: { frames?: Array<{ filename?: string; module?: string; colno?: number }> } }>
+            | undefined
         )?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
       expect(frames.some((frame) => frame.filename?.includes('llm.class.ts'))).toBe(true);
+      expect(frames.some((frame) => frame.filename === 'index.js' || frame.colno === 987654)).toBe(false);
 
       const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
       expect(allText).not.toContain('PRIVATE_MARKER');
       expect(allText).not.toContain('SECRET_LOCAL');
+      expect(allText).not.toContain('987654');
       expect(allText).not.toContain('example.invalid/file');
     };
 
@@ -861,5 +864,40 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
         maxRetries: 0,
       }),
     );
+  });
+
+  it('survives throwing cause getters in findApiCallError and LLM.generateText error logging (F5)', async () => {
+    const throwingCauseError = new Error('outer-boom');
+    Object.defineProperty(throwingCauseError, 'cause', {
+      get() {
+        throw new Error('getter-boom');
+      },
+      configurable: true,
+    });
+
+    expect(findApiCallError(throwingCauseError)).toBeUndefined();
+    expect(extractSanitizedApiErrorDiagnostics(throwingCauseError)).toBeUndefined();
+
+    await expect(
+      LLM.generateText({
+        id: 'mis-2406-throwing-cause-getter',
+        model: 'openrouter:gemini-2.5-flash',
+        instructions: statelessInstructions({ id: 'mis-2406-throwing-cause-getter', text: 'System' }),
+        messages: [{ role: 'user', content: 'USER_PROMPT' }],
+        maxRetries: 0,
+        ai: {
+          prepareStep: () => {
+            throw throwingCauseError;
+          },
+        },
+      }),
+    ).rejects.toThrow();
+
+    await Sentry.flush(1000);
+
+    const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
+    expect(errorLine).toBeDefined();
+    expect(errorLine).not.toContain('getter-boom');
+    expect(sentEvents().length).toBeGreaterThanOrEqual(1);
   });
 });

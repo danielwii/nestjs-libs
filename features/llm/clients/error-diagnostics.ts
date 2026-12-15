@@ -187,6 +187,14 @@ function toSentryOpaqueToken(value: string): string | undefined {
   return OPAQUE_VALUE.test(normalized) && !looksLikeCredentialToken(normalized) ? normalized : undefined;
 }
 
+function safeReadProp(target: object, key: string): unknown {
+  try {
+    return (target as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function findInErrorChain<T>(
   error: unknown,
   match: (candidate: unknown) => candidate is T,
@@ -202,15 +210,18 @@ function findInErrorChain<T>(
     visited.add(current);
 
     if (RetryError.isInstance(current)) {
-      const fromLast = visit(current.lastError, depth + 1);
+      const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1);
       if (fromLast) return fromLast;
-      for (let i = current.errors.length - 1; i >= 0; i -= 1) {
-        const fromList = visit(current.errors.at(i), depth + 1);
-        if (fromList) return fromList;
+      const errorsList = safeReadProp(current, 'errors');
+      if (Array.isArray(errorsList)) {
+        for (let i = errorsList.length - 1; i >= 0; i -= 1) {
+          const fromList = visit(errorsList.at(i), depth + 1);
+          if (fromList) return fromList;
+        }
       }
     }
 
-    const cause = (current as { cause?: unknown }).cause;
+    const cause = safeReadProp(current, 'cause');
     return cause !== undefined ? visit(cause, depth + 1) : undefined;
   };
 

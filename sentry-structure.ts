@@ -83,8 +83,9 @@ const LLM_CONTEXT_KEYS = [
 ] as const;
 const FRAME_KEYS = ['filename', 'abs_path', 'module', 'function', 'lineno', 'colno', 'in_app', 'platform', 'package'];
 const MECHANISM_KEYS = ['type', 'handled', 'source', 'exception_id', 'parent_id', 'is_exception_group'];
-const UNVERIFIED_FUNCTION_PLACEHOLDERS = new Set(['', '?', '<anonymous>', 'anonymous']);
 const LINKED_ERRORS_INDEX_RE = /^errors\[(\d+)\]$/;
+const STACK_LINE_COL_RE = /^(.+?):(\d+):(\d+)$/;
+const STACK_LINE_ONLY_RE = /^(.+?):(\d+)$/;
 
 /** Shown where a message was: the event had text, and the text was removed. */
 export const REMOVED_TEXT = '[text removed]';
@@ -253,33 +254,76 @@ function extractVerifiedStackLines(err: Error): readonly string[] | null {
     .filter((line) => line.length > 0);
 }
 
-function isModuleDerivedFromPath(mod: string, rawPath: string): boolean {
-  if (rawPath.includes(mod)) return true;
-  const normalizedPath = rawPath.replace(/\\/g, '/');
-  return mod
-    .split('.')
-    .filter((part) => part.length > 0)
-    .every((part) => normalizedPath.includes(part));
+function isUnsafeUnverifiedPath(value: string): boolean {
+  return /^https?:\/\//i.test(value) || /[?#\s]/.test(value);
 }
 
-function frameMatchesLine(picked: Json, rawPath: string, line: string): boolean {
-  const pathVariants = rawPath.startsWith('file://') ? [rawPath, rawPath.slice(7)] : [rawPath];
-  if (!pathVariants.some((variant) => line.includes(variant))) return false;
-
-  if (typeof picked.filename === 'string' && picked.filename !== rawPath) {
-    const matchesFilename =
-      line.includes(picked.filename) ||
-      (picked.filename.startsWith('app:///') && rawPath.endsWith(picked.filename.slice(7)));
-    if (!matchesFilename) return false;
-  }
-  if (typeof picked.lineno === 'number' && !line.includes(`:${picked.lineno}`)) return false;
-  if (typeof picked.function === 'string' && !UNVERIFIED_FUNCTION_PLACEHOLDERS.has(picked.function)) {
-    if (!line.includes(picked.function)) return false;
-  }
-  return true;
+function isInAppFilename(filename: string): boolean {
+  return (
+    !filename.includes('/node_modules/') &&
+    !filename.includes('\\node_modules\\') &&
+    !filename.startsWith('node:') &&
+    !filename.startsWith('bun:') &&
+    filename !== 'native' &&
+    filename !== 'unknown' &&
+    filename !== ':0'
+  );
 }
 
-function structureOfFrame(frame: unknown, verifiedLines: readonly string[] | null): Json | null {
+/**
+ * Reconstructs a single structured Sentry frame exclusively from an engine stack line whose `${name}: ${message}`
+ * prefix has already been stripped, ensuring untrusted message or model output bytes can never enter frame fields.
+ */
+function parseVerifiedStackLine(line: string): Json | null {
+  if (!line.startsWith('at ')) return null;
+  const rest = line.slice(3).trim();
+  if (!rest) return null;
+
+  let fnName = '?';
+  let location = rest;
+  if (rest.endsWith(')') && rest.includes(' (')) {
+    const openParen = rest.lastIndexOf(' (');
+    fnName = rest.slice(0, openParen).trim();
+    location = rest.slice(openParen + 2, -1).trim();
+  }
+
+  let filename = location;
+  let lineno: number | undefined;
+  let colno: number | undefined;
+  const lineColMatch = STACK_LINE_COL_RE.exec(location);
+  if (lineColMatch) {
+    filename = lineColMatch[1] ?? '';
+    lineno = Number(lineColMatch[2]);
+    colno = Number(lineColMatch[3]);
+  } else {
+    const lineOnlyMatch = STACK_LINE_ONLY_RE.exec(location);
+    if (lineOnlyMatch) {
+      filename = lineOnlyMatch[1] ?? '';
+      lineno = Number(lineOnlyMatch[2]);
+    }
+  }
+  if (!filename) return null;
+
+  return {
+    filename,
+    function: fnName.length > 0 ? fnName : '?',
+    ...(lineno !== undefined ? { lineno } : {}),
+    ...(colno !== undefined ? { colno } : {}),
+    in_app: isInAppFilename(filename),
+  };
+}
+
+/** Rebuilds Sentry bottom-to-top frames strictly from verified header-stripped stack lines. */
+function parseVerifiedStackFrames(verifiedLines: readonly string[]): Json[] {
+  const frames: Json[] = [];
+  for (const line of verifiedLines) {
+    const frame = parseVerifiedStackLine(line);
+    if (frame) frames.push(frame);
+  }
+  return frames.reverse();
+}
+
+function structureOfUnverifiedFrame(frame: unknown): Json | null {
   if (!isJson(frame)) return null;
   const picked = pick(frame, FRAME_KEYS);
   const rawPath =
@@ -290,24 +334,9 @@ function structureOfFrame(frame: unknown, verifiedLines: readonly string[] | nul
         : undefined;
   if (!rawPath) return null;
 
-  if (verifiedLines === null) {
-    if (/^https?:\/\//i.test(rawPath) || /[?#\s]/.test(rawPath)) return null;
-    return picked;
-  }
-
-  const matchedLine = verifiedLines.find((line) => frameMatchesLine(picked, rawPath, line));
-  if (!matchedLine) return null;
-
-  if (typeof picked.module === 'string' && !isModuleDerivedFromPath(picked.module, rawPath)) {
-    delete picked.module;
-  }
-  if (
-    typeof picked.package === 'string' &&
-    !OPAQUE_VALUE.test(picked.package) &&
-    !matchedLine.includes(picked.package)
-  ) {
-    delete picked.package;
-  }
+  if (typeof picked.abs_path === 'string' && isUnsafeUnverifiedPath(picked.abs_path)) return null;
+  if (typeof picked.filename === 'string' && isUnsafeUnverifiedPath(picked.filename)) return null;
+  if (typeof picked.module === 'string' && isUnsafeUnverifiedPath(picked.module)) return null;
   return picked;
 }
 
@@ -318,21 +347,19 @@ function structureOfException(
 ): Json {
   if (!isJson(value)) return {};
   const type = typeof value.type === 'string' && CLASS_NAME.test(value.type) ? value.type : 'Error';
-  const rawFrames =
-    isJson(value.stacktrace) && Array.isArray(value.stacktrace.frames) ? value.stacktrace.frames : undefined;
 
   let keptFrames: Json[] | undefined;
-  if (rawFrames) {
-    if (hasOriginalException) {
-      if (verifiedLines !== null) {
-        const filtered = rawFrames
-          .map((frame) => structureOfFrame(frame, verifiedLines))
-          .filter((frame): frame is Json => frame !== null);
-        if (filtered.length > 0) keptFrames = filtered;
-      }
-    } else if (typeof value.value !== 'string' || !/[\r\n]/.test(value.value)) {
+  if (hasOriginalException) {
+    if (verifiedLines && verifiedLines.length > 0) {
+      const rebuilt = parseVerifiedStackFrames(verifiedLines);
+      if (rebuilt.length > 0) keptFrames = rebuilt;
+    }
+  } else if (typeof value.value !== 'string' || !/[\r\n]/.test(value.value)) {
+    const rawFrames =
+      isJson(value.stacktrace) && Array.isArray(value.stacktrace.frames) ? value.stacktrace.frames : undefined;
+    if (rawFrames) {
       const filtered = rawFrames
-        .map((frame) => structureOfFrame(frame, null))
+        .map((frame) => structureOfUnverifiedFrame(frame))
         .filter((frame): frame is Json => frame !== null);
       if (filtered.length > 0) keptFrames = filtered;
     }
@@ -373,8 +400,10 @@ export function structureOfBreadcrumb<T extends Json>(crumb: T | null): Json | n
 /**
  * `beforeSend`: the event rebuilt from structure only, or `null` for noise.
  *
- * `hint.originalException` is where the error code and the `cause` class names come from; it is never read for its
- * message. An event with text but no exception (a captured message) keeps a fixed marker where the text was.
+ * `hint.originalException` supplies the error code/`cause` class names (`describeErrorParts`) and the raw `Error.stack`
+ * verified after stripping the exact `${name}: ${message}` header so stack frames are rebuilt strictly from trusted
+ * engine lines; message text is never emitted. An event with text but no exception (a captured message) keeps a fixed
+ * marker where the text was.
  */
 export function structureOfEvent(event: Json, hint?: { originalException?: unknown }): Json | null {
   const haystack = textOf(event);

@@ -132,14 +132,18 @@ describe('what leaves through the real SDK', () => {
     expect(itemTypes()).not.toContain('log');
   });
 
-  it('strips forged stack frames parsed from multiline Error, Oops cause, AggregateError, and tampered stack', async () => {
+  it('rebuilds stack frames from stripped error stacks with default integrations enabled and rejects forged index.js/multiline frames', async () => {
     const forgedBlock =
       `Upstream error\n` +
       `    at handle (https://example.invalid/file?message=${SECRET}-forged:42:3)\n` +
-      `    at fakeLocal (/app/src/${SECRET}-local.ts:9:1)`;
+      `    at fakeLocal (/app/src/${SECRET}-local.ts:9:1)\n` +
+      `    at index.js:3:987654`;
 
     await Sentry.close(1000);
-    init({ integrations: [Sentry.linkedErrorsIntegration()] });
+    init({
+      defaultIntegrations: undefined,
+      integrations: (defaults: Array<{ name?: string }>) => defaults.filter((i) => i.name !== 'Dedupe'),
+    });
 
     const singleErr = new Error(forgedBlock);
     const chainedOops = Oops.Panic.Config(forgedBlock, { cause: new RangeError(forgedBlock) });
@@ -150,10 +154,17 @@ describe('what leaves through the real SDK', () => {
       configurable: true,
     });
 
-    Sentry.captureException(singleErr);
-    Sentry.captureException(chainedOops);
-    Sentry.captureException(aggErr);
-    Sentry.captureException(tamperedErr);
+    const captureTagged = (tag: string, err: unknown) => {
+      Sentry.withScope((scope) => {
+        scope.setTag('case', tag);
+        Sentry.captureException(err);
+      });
+    };
+
+    captureTagged('single', singleErr);
+    captureTagged('chained', chainedOops);
+    captureTagged('aggregate', aggErr);
+    captureTagged('tampered', tamperedErr);
     await Sentry.flush(1000);
 
     expect(envelopes.length).toBeGreaterThanOrEqual(4);
@@ -161,6 +172,7 @@ describe('what leaves through the real SDK', () => {
     expect(text).not.toContain('SECRET-');
     expect(text).not.toContain('example.invalid/file');
     expect(text).not.toContain('TamperedError');
+    expect(text).not.toContain('987654');
 
     const events = (
       envelopes as Array<
@@ -169,17 +181,28 @@ describe('what leaves through the real SDK', () => {
           Array<
             [
               { type?: string },
-              { exception?: { values?: Array<{ stacktrace?: { frames?: Array<{ filename?: string }> } }> } },
+              {
+                tags?: Record<string, string>;
+                exception?: {
+                  values?: Array<{ stacktrace?: { frames?: Array<{ filename?: string; colno?: number }> } }>;
+                };
+              },
             ]
           >,
         ]
       >
     ).flatMap(([, items]) => items.filter(([header]) => header.type === 'event').map(([, payload]) => payload));
-    const singleEventFrames = events[0]?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
-    expect(singleEventFrames.some((frame) => frame.filename?.includes('sentry-structure.spec.ts'))).toBe(true);
+    const framesFor = (tag: string) =>
+      events.find((event) => event.tags?.case === tag)?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ??
+      [];
 
-    const tamperedEventFrames = events[3]?.exception?.values?.flatMap((v) => v.stacktrace?.frames ?? []) ?? [];
-    expect(tamperedEventFrames).toEqual([]);
+    for (const tag of ['single', 'chained', 'aggregate']) {
+      const frames = framesFor(tag);
+      expect(frames.some((frame) => frame.filename?.includes('sentry-structure.spec.ts'))).toBe(true);
+      expect(frames.some((frame) => frame.filename === 'index.js' || frame.colno === 987654)).toBe(false);
+    }
+
+    expect(framesFor('tampered')).toEqual([]);
   });
 });
 
@@ -297,6 +320,8 @@ describe('structureOfEvent', () => {
             stacktrace: {
               frames: [
                 { filename: `https://example.invalid/x?k=${SECRET}`, function: 'evil', lineno: 2 },
+                { abs_path: 'a.ts', filename: `https://example.invalid/x?k=${SECRET}`, function: 'perm1', lineno: 2 },
+                { filename: 'a.ts', abs_path: `https://example.invalid/x?k=${SECRET}`, function: 'perm2', lineno: 2 },
                 { filename: 'a.ts', function: 'safe', lineno: 3 },
               ],
             },
