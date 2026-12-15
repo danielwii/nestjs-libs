@@ -81,6 +81,31 @@ describe('what leaves through the real SDK', () => {
     expect(text).toContain('TypeError');
   });
 
+  it('keeps flat shape-checked llm context keys while dropping unknown keys and free-text values', async () => {
+    init();
+    Sentry.setContext('llm', {
+      id: 'chat-req-1',
+      method: 'streamText',
+      model: 'openrouter:gemini-2.5-flash',
+      statusCode: 429,
+      providerName: 'Google_AI_Studio',
+      provider: `${SECRET} free text`,
+      errorCode: 'token_expired',
+      isRetryable: true,
+      providerError: `${SECRET}-provider`,
+      upstreamDiagnostics: { raw: SECRET },
+    });
+    Sentry.captureException(new Error(`${SECRET}-err`));
+    await Sentry.flush(1000);
+
+    const text = sentText();
+    expect(text).not.toContain('SECRET-');
+    expect(text).toContain('"statusCode":429');
+    expect(text).toContain('"providerName":"Google_AI_Studio"');
+    expect(text).toContain('"errorCode":"token_expired"');
+    expect(text).toContain('"isRetryable":true');
+  });
+
   it('keeps dropping the noise events', async () => {
     init();
     Sentry.captureException(new Error('MISSING_ENV_FILE .env not found'));

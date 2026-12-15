@@ -176,4 +176,43 @@ describe('createStreamLifecycle', () => {
     expect(lifecycle.getState()).toBe('success');
     expect(trace).toEqual(['caller-end', 'cleanup', 'success:1']);
   });
+
+  it('captures non-undefined error diagnostics synchronously before caller onError and forwards them to fail()', async () => {
+    const recordedEventDiags: Array<string | undefined> = [];
+    const recordedFailDiags: Array<string | undefined> = [];
+    let call = 0;
+
+    const lifecycle = createStreamLifecycle<ErrorEvent, EndEvent, AbortEvent, void, string>(
+      {
+        onError: () => {
+          throw new Error('caller failed');
+        },
+      },
+      {
+        cleanup: () => {},
+        extractErrorDiagnostics: () => {
+          call += 1;
+          return call === 1 ? 'status=429' : undefined;
+        },
+        logErrorEvent: (_event, _result, diagnostics) => {
+          recordedEventDiags.push(diagnostics);
+        },
+        logSuccess: () => {},
+        logAbort: () => {},
+        logFailure: (_error, lastErrorDiagnostics) => {
+          recordedFailDiags.push(lastErrorDiagnostics);
+        },
+      },
+    );
+
+    expect(lifecycle.onError({ error: new Error('first') })).rejects.toThrow('caller failed');
+    await Promise.resolve();
+    expect(lifecycle.onError({ error: new Error('second without diag') })).rejects.toThrow('caller failed');
+    await Promise.resolve();
+
+    lifecycle.fail(new Error('NoOutputGeneratedError'));
+
+    expect(recordedEventDiags).toEqual(['status=429', undefined]);
+    expect(recordedFailDiags).toEqual(['status=429']);
+  });
 });

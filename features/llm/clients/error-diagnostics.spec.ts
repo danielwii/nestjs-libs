@@ -4,21 +4,38 @@ import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 import { APP_NAME } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
+import { prodFormatter } from '@app/utils/log-formatter';
 
-import { extractSanitizedApiErrorDiagnostics, findApiCallError, formatApiErrorDiagnostics } from './error-diagnostics';
+import { sentryStructureOptions } from '../../../sentry-structure';
+import {
+  extractSanitizedApiErrorDiagnostics,
+  findApiCallError,
+  formatApiErrorDiagnostics,
+  projectLlmDiagnosticsForSentry,
+} from './error-diagnostics';
 import { LLM, statelessInstructions } from './index';
 import { resetLLMClients } from './llm.clients';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
 import { APICallError, NoOutputGeneratedError, RetryError } from 'ai';
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { z } from 'zod';
 
 import type { LogRecord } from '@logtape/logtape';
 
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 const originalOpenRouterKey = sysEnvMut.AI_OPENROUTER_API_KEY;
 const originalFetch = ApiFetcher.fetch;
+
+interface CapturedSentryEnvelopeEvent {
+  tags?: Record<string, string>;
+  contexts?: {
+    llm?: Record<string, unknown>;
+    error?: { name?: string; code?: string; causes?: string[] };
+  };
+  exception?: { values?: Array<{ type?: string; value?: string }> };
+}
 
 function makeApiCallError(overrides: {
   statusCode?: number;
@@ -78,7 +95,7 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     expect(serialized).not.toContain('Customer PII');
   });
 
-  it('unwraps APICallError through RetryError, NoOutputGeneratedError, and OopsError chains', () => {
+  it('unwraps APICallError through RetryError (lastError and errors[] fallback), NoOutputGeneratedError, OopsError, depth 8/9, and cycles', () => {
     const apiError = makeApiCallError({
       statusCode: 502,
       isRetryable: true,
@@ -104,96 +121,212 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
       isRetryable: true,
     });
 
-    // No lastError? RetryError exposes errors[] (check fallback search in errors array)
-    const noOutput = new NoOutputGeneratedError({ cause: apiError });
-    const oopsWrapped = Oops.Block.AIModelRateLimited('openrouter:gemini-2.5-flash', { cause: retryFromLast });
-    expect(extractSanitizedApiErrorDiagnostics(noOutput)?.providerName).toBe('Vertex');
-    expect(extractSanitizedApiErrorDiagnostics(oopsWrapped)?.statusCode).toBe(502);
-    expect(
-      extractSanitizedApiErrorDiagnostics(LLM.classifyError(apiError, 'openrouter:gemini-2.5-flash')),
-    ).toMatchObject({
-      statusCode: 502,
-      providerName: 'Vertex',
+    // When lastError is a plain Error without APICallError, findApiCallError walks RetryError.errors[] in reverse.
+    const retryFromEarlierEntry = new RetryError({
+      message: 'Failed after fallback',
+      reason: 'maxRetriesExceeded',
+      errors: [apiError, new Error('non-api-last-error')],
     });
+    expect(findApiCallError(retryFromEarlierEntry)).toBe(apiError);
+
+    const noOutput = new NoOutputGeneratedError({ cause: apiError });
+    const oopsWrapped = Oops.Block.AIModelRateLimited('openrouter:gemini-2.5-flash', {
+      cause: new Error('mid', { cause: noOutput }),
+    });
+    expect(findApiCallError(oopsWrapped)).toBe(apiError);
+
+    // Depth guard: 8 wrapper hops succeed; 9 wrapper hops stop cleanly.
+    let depth8: Error = apiError;
+    for (let i = 0; i < 8; i += 1) {
+      depth8 = new Error(`hop-${i}`, { cause: depth8 });
+    }
+    expect(findApiCallError(depth8)).toBe(apiError);
+    const depth9 = new Error('hop-9', { cause: depth8 });
+    expect(findApiCallError(depth9)).toBeUndefined();
+
+    // Circular cause chain guard must terminate cleanly without APICallError.
+    const cyclicA: { cause?: unknown } = {};
+    const cyclicB: { cause?: unknown } = { cause: cyclicA };
+    cyclicA.cause = cyclicB;
+    expect(findApiCallError(cyclicA)).toBeUndefined();
+    expect(extractSanitizedApiErrorDiagnostics(new Error('non-api'))).toBeUndefined();
   });
 
-  it('guards against circular causes, oversized or malformed responseBody, control chars, and secret-shaped fields', () => {
-    // Circular cause
-    const a: { cause?: unknown } = {};
-    const b: { cause?: unknown } = { cause: a };
-    a.cause = b;
-    expect(findApiCallError(a)).toBeUndefined();
-    expect(extractSanitizedApiErrorDiagnostics(a)).toBeUndefined();
-    expect(extractSanitizedApiErrorDiagnostics('plain string')).toBeUndefined();
-
-    // Oversized body (> 65_536) is skipped safely without crashing; statusCode still survives
-    const hugeBody = `{"error":{"metadata":{"provider_name":"Google"},"pad":"${'x'.repeat(70_000)}"}}`;
-    const hugeError = makeApiCallError({ statusCode: 403, isRetryable: false, responseBody: hugeBody });
-    expect(extractSanitizedApiErrorDiagnostics(hugeError)).toEqual({
+  it('enforces positive structural allowlists, UTF-8 64KB byte cap, C0/C1 control cleanup, and individual negative controls', () => {
+    const positiveError = makeApiCallError({
       statusCode: 403,
-      isRetryable: false,
-    });
-
-    // Malformed JSON and non-object `error` do not throw
-    const badJson = makeApiCallError({ statusCode: 500, isRetryable: true, responseBody: '{broken-json' });
-    expect(extractSanitizedApiErrorDiagnostics(badJson)).toEqual({ statusCode: 500, isRetryable: true });
-
-    // Secret-like values in allowlisted keys are dropped; control chars stripped; > 64 chars truncated
-    const secretInProvider = makeApiCallError({
-      statusCode: 401,
       isRetryable: false,
       responseBody: JSON.stringify({
         error: {
-          code: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
-          type: 'auth\nerror\r\tmasked',
+          code: 'token_expired',
+          type: 'auth_error',
           metadata: {
-            provider_name: 'https://user:pass@secret.example.com',
-            provider: 'A'.repeat(80),
+            provider_name: 'Google\u0085AI\r\n\tStudio',
           },
         },
       }),
     });
-    const diag = extractSanitizedApiErrorDiagnostics(secretInProvider);
-    expect(diag?.statusCode).toBe(401);
-    expect(diag?.errorCode).toBeUndefined();
-    expect(diag?.providerName).toBeUndefined();
-    expect(diag?.errorType).toBe('auth error masked');
-    expect(diag?.provider).toHaveLength(64);
-    expect(diag?.provider?.endsWith('…')).toBe(true);
-  });
-
-  it('formats diagnostics in deterministic key=value order and quotes spaced values', () => {
-    expect(formatApiErrorDiagnostics(undefined)).toBe('');
+    const positiveDiag = extractSanitizedApiErrorDiagnostics(positiveError);
+    expect(positiveDiag).toEqual({
+      statusCode: 403,
+      providerName: 'Google AI Studio',
+      errorCode: 'token_expired',
+      errorType: 'auth_error',
+      isRetryable: false,
+    });
+    expect(formatApiErrorDiagnostics(positiveDiag)).toBe(
+      ' statusCode=403 providerName="Google AI Studio" errorCode=token_expired errorType=auth_error isRetryable=false',
+    );
     expect(
-      formatApiErrorDiagnostics({
-        statusCode: 429,
-        providerName: 'Google AI Studio',
-        errorCode: 'rate_limit',
-        isRetryable: true,
+      projectLlmDiagnosticsForSentry({ id: 'req-1', method: 'generateText', model: 'openrouter:gemini' }, positiveDiag),
+    ).toEqual({
+      tags: {
+        'llm.id': 'req-1',
+        'llm.method': 'generateText',
+        'llm.model': 'openrouter:gemini',
+        'llm.status_code': '403',
+        'llm.upstream_provider': 'Google_AI_Studio',
+        'llm.error_code': 'token_expired',
+        'llm.error_type': 'auth_error',
+      },
+      context: {
+        id: 'req-1',
+        method: 'generateText',
+        model: 'openrouter:gemini',
+        statusCode: 403,
+        providerName: 'Google_AI_Studio',
+        errorCode: 'token_expired',
+        errorType: 'auth_error',
+        isRetryable: false,
+      },
+    });
+
+    // UTF-8 byte boundary: 22,000 CJK chars => UTF-16 length ~22,056 < 65,536, UTF-8 bytes ~66,056 > 65,536.
+    const largeUtf8Body = JSON.stringify({
+      error: {
+        metadata: {
+          provider_name: 'Google',
+          note: '字'.repeat(22_000),
+        },
+      },
+    });
+    expect(largeUtf8Body.length).toBeLessThan(65_536);
+    expect(Buffer.byteLength(largeUtf8Body, 'utf8')).toBeGreaterThan(65_536);
+    const largeUtf8Error = makeApiCallError({ statusCode: 429, isRetryable: true, responseBody: largeUtf8Body });
+    expect(extractSanitizedApiErrorDiagnostics(largeUtf8Error)).toEqual({
+      statusCode: 429,
+      isRetryable: true,
+    });
+
+    // Invalid JSON string and valid JSON with non-object error field must not break extraction.
+    expect(
+      extractSanitizedApiErrorDiagnostics(
+        makeApiCallError({ statusCode: 500, isRetryable: false, responseBody: '{broken-json' }),
+      ),
+    ).toEqual({ statusCode: 500, isRetryable: false });
+    expect(
+      extractSanitizedApiErrorDiagnostics(
+        makeApiCallError({
+          statusCode: 500,
+          isRetryable: false,
+          responseBody: JSON.stringify({ error: 'string-error' }),
+        }),
+      ),
+    ).toEqual({ statusCode: 500, isRetryable: false });
+
+    // Non-string object/array fields must be ignored.
+    const nonStringFields = makeApiCallError({
+      statusCode: 429,
+      isRetryable: true,
+      responseBody: JSON.stringify({
+        error: {
+          code: ['nested'],
+          type: { nested: true },
+          metadata: { provider_name: { object: 'value' }, provider: ['array'] },
+        },
       }),
-    ).toBe(' statusCode=429 providerName="Google AI Studio" errorCode=rate_limit isRetryable=true');
+    });
+    expect(extractSanitizedApiErrorDiagnostics(nonStringFields)).toEqual({
+      statusCode: 429,
+      isRetryable: true,
+    });
+
+    // Individual sensitive/PII/URL/secret negative controls — tested one by one.
+    const rejectedInputs = [
+      'Bearer my-secret-token',
+      'sk-1234567890abcdef',
+      'org_sk-123456789',
+      'AIzaSyD1234567890abcdef12',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig',
+      'https://x.test/?access_token=abc123456',
+      'user@example.com',
+      'x'.repeat(120),
+    ];
+
+    for (const bad of rejectedInputs) {
+      const err = makeApiCallError({
+        statusCode: 429,
+        isRetryable: true,
+        responseBody: JSON.stringify({
+          error: {
+            code: bad,
+            type: bad,
+            metadata: {
+              provider_name: bad,
+              provider: bad,
+            },
+          },
+        }),
+      });
+      expect(extractSanitizedApiErrorDiagnostics(err)).toEqual({
+        statusCode: 429,
+        isRetryable: true,
+      });
+    }
   });
 });
 
-describe('LLM.logError & Sentry upstream diagnostics integration ($0)', () => {
+describe('LLM runtime diagnostics integration with real Sentry structure and prodFormatter', () => {
   const capturedLogs: LogRecord[] = [];
-  let withScopeSpy: ReturnType<typeof spyOn> | undefined;
-  let captureExceptionSpy: ReturnType<typeof spyOn> | undefined;
+  let envelopes: unknown[] = [];
+
+  const formattedLogs = () => capturedLogs.map((record) => prodFormatter(record));
+
+  const sentEvents = (): CapturedSentryEnvelopeEvent[] =>
+    (envelopes as Array<[unknown, Array<[{ type?: string }, CapturedSentryEnvelopeEvent]>]>).flatMap(([, items]) =>
+      items.filter(([header]) => header.type === 'event').map(([, payload]) => payload),
+    );
 
   beforeEach(async () => {
-    sysEnvMut.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
-    resetLLMClients();
     capturedLogs.length = 0;
+    envelopes = [];
+    sysEnvMut.AI_OPENROUTER_API_KEY = 'sk-or-test-key';
+    resetLLMClients();
+
+    Sentry.init({
+      dsn: 'https://public@example.invalid/1',
+      defaultIntegrations: false,
+      integrations: [],
+      transport: () => ({
+        send: async (envelope: unknown) => {
+          envelopes.push(envelope);
+          return {};
+        },
+        flush: async () => true,
+      }),
+      ...(sentryStructureOptions() as unknown as Partial<Sentry.BunOptions>),
+    });
+
+    await resetLogTape();
     await configure({
-      reset: true,
       sinks: {
-        mem: (record) => {
+        capture: (record) => {
           capturedLogs.push(record);
         },
       },
       loggers: [
-        { category: [APP_NAME], lowestLevel: 'trace', sinks: ['mem'] },
         { category: ['logtape', 'meta'], lowestLevel: 'warning', sinks: [] },
+        { category: [APP_NAME], lowestLevel: 'debug', sinks: ['capture'] },
       ],
     });
   });
@@ -202,106 +335,294 @@ describe('LLM.logError & Sentry upstream diagnostics integration ($0)', () => {
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalFetch;
     sysEnvMut.AI_OPENROUTER_API_KEY = originalOpenRouterKey;
     resetLLMClients();
-    withScopeSpy?.mockRestore();
-    captureExceptionSpy?.mockRestore();
+    await Sentry.close(1000);
     await resetLogTape();
   });
 
-  it('emits sanitized statusCode and provider_name in [LLM:error], [LLM:fallback], and Sentry without raw PII', async () => {
-    const scopeTags: Record<string, string> = {};
-    const scopeContexts: Record<string, unknown> = {};
-    withScopeSpy = spyOn(Sentry, 'withScope').mockImplementation(((cb: (scope: Sentry.Scope) => void) => {
-      const fakeScope = {
-        setUser: () => fakeScope,
-        setTag: (key: string, val: string) => {
-          scopeTags[key] = val;
-          return fakeScope;
-        },
-        setContext: (name: string, ctx: Record<string, unknown>) => {
-          scopeContexts[name] = ctx;
-          return fakeScope;
-        },
-      } as unknown as Sentry.Scope;
-      cb(fakeScope);
-      return '';
-    }) as typeof Sentry.withScope);
-    captureExceptionSpy = spyOn(Sentry, 'captureException').mockImplementation(() => '');
+  it('redacts raw errors and secrets in prodFormatter and keeps flat diagnostics through real Sentry beforeSend on 502 fallback', async () => {
+    const rawSecret = 'TOP_SECRET_CHAT_MESSAGE_502 sk-raw-secret-abcdef123456';
+    const userPrompt = 'USER_PROMPT_PRIVATE_BODY_502';
+
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 502,
+            message: `Upstream failed: ${rawSecret}`,
+            metadata: {
+              provider_name: 'Google',
+              raw: rawSecret,
+            },
+          },
+        }),
+        { status: 502, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    await expect(
+      LLM.generateText({
+        id: 'mis-2406-fallback-502',
+        model: 'openrouter:gemini-2.5-flash?fallback=openrouter:gemini-2.5-flash-lite',
+        instructions: statelessInstructions({ id: 'mis-2406-fallback-502', text: 'System prompt' }),
+        messages: [{ role: 'user', content: userPrompt }],
+        maxRetries: 0,
+      }),
+    ).rejects.toThrow();
+
+    await Sentry.flush(1000);
+
+    const lines = formattedLogs();
+    const fallbackLine = lines.find((line) => line.includes('[LLM:fallback]'));
+    const errorLine = lines.find((line) => line.includes('[LLM:error]'));
+    expect(fallbackLine).toBeDefined();
+    expect(fallbackLine).toContain('statusCode=502');
+    expect(fallbackLine).toContain('providerName=Google');
+    expect(fallbackLine).toContain('error=');
+    expect(errorLine).toBeDefined();
+    expect(errorLine).toContain('statusCode=502');
+    expect(errorLine).toContain('providerName=Google');
+    expect(errorLine).not.toContain('providerData=');
+
+    const allLogsText = lines.join('\n');
+    expect(allLogsText).not.toContain('TOP_SECRET_CHAT_MESSAGE_502');
+    expect(allLogsText).not.toContain('sk-raw-secret-abcdef123456');
+    expect(allLogsText).not.toContain(userPrompt);
+
+    const events = sentEvents();
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    const event = events.at(-1)!;
+    expect(event.tags?.['llm.status_code']).toBe('502');
+    expect(event.tags?.['llm.upstream_provider']).toBe('Google');
+    expect(event.contexts?.llm).toMatchObject({
+      id: 'mis-2406-fallback-502',
+      method: 'generateText',
+      model: 'openrouter:gemini-2.5-flash-lite',
+      statusCode: 502,
+      providerName: 'Google',
+      errorCode: 502,
+      isRetryable: true,
+    });
+    const sentryText = JSON.stringify(envelopes);
+    expect(sentryText).not.toContain('TOP_SECRET_CHAT_MESSAGE_502');
+    expect(sentryText).not.toContain('sk-raw-secret-abcdef123456');
+    expect(sentryText).not.toContain(userPrompt);
+  });
+
+  it('normalizes multi-word providerName for real Sentry tags/context while preserving spaces in logs (403 Google AI Studio)', async () => {
+    const rawSecret = 'SECRET_RAW_403 sk-raw-secret-403xyz123';
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 'forbidden_region',
+            message: `Denied: ${rawSecret}`,
+            metadata: {
+              provider_name: 'Google AI Studio',
+              raw: rawSecret,
+            },
+          },
+        }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    await expect(
+      LLM.generateText({
+        id: 'mis-2406-403-space',
+        model: 'openrouter:gemini-2.5-flash',
+        instructions: statelessInstructions({ id: 'mis-2406-403-space', text: 'System prompt' }),
+        messages: [{ role: 'user', content: 'PRIVATE_PROMPT_403' }],
+        maxRetries: 0,
+      }),
+    ).rejects.toThrow();
+
+    await Sentry.flush(1000);
+
+    const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
+    expect(errorLine).toBeDefined();
+    const errorMessage = (JSON.parse(errorLine!) as { message: string }).message;
+    expect(errorMessage).toContain('statusCode=403');
+    expect(errorMessage).toContain('providerName="Google AI Studio"');
+    expect(errorLine).not.toContain('SECRET_RAW_403');
+    expect(errorLine).not.toContain('PRIVATE_PROMPT_403');
+
+    const event = sentEvents().at(-1)!;
+    expect(event.tags?.['llm.status_code']).toBe('403');
+    expect(event.tags?.['llm.upstream_provider']).toBe('Google_AI_Studio');
+    expect(event.contexts?.llm).toMatchObject({
+      statusCode: 403,
+      providerName: 'Google_AI_Studio',
+      errorCode: 'forbidden_region',
+    });
+    const sentryText = JSON.stringify(envelopes);
+    expect(sentryText).not.toContain('SECRET_RAW_403');
+    expect(sentryText).not.toContain('PRIVATE_PROMPT_403');
+  });
+
+  it('preserves upstream diagnostics from onError to terminal NoOutputGeneratedError and Sentry across all 3 streaming entrypoints on 429', async () => {
+    const rawSecret = 'STREAM_SECRET_RAW Bearer sk-stream-secret-999999';
+    const userPrompt = 'USER_PROMPT_STREAM_SECRET';
 
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
       new Response(
         JSON.stringify({
           error: {
             code: 429,
-            message: 'Provider returned error',
+            message: `Rate limit: ${rawSecret}`,
             metadata: {
               provider_name: 'Google',
-              raw: 'TOP_SECRET_CHAT_MESSAGE sk-raw-token-999999',
+              raw: rawSecret,
             },
           },
         }),
         { status: 429, headers: { 'content-type': 'application/json' } },
       )) as unknown as typeof fetch;
 
+    const assertStreamDiagnostics = async (runStream: () => Promise<void>, method: string, id: string) => {
+      capturedLogs.length = 0;
+      envelopes.length = 0;
+
+      await runStream();
+      // Allow observeStreamFailure's promise microtask and Sentry transport flush to settle.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await Sentry.flush(1000);
+
+      const lines = formattedLogs();
+      const errorEventLine = lines.find(
+        (line) => line.includes('[LLM:error-event]') && line.includes(`method=${method}`),
+      );
+      const terminalErrorLine = lines.find((line) => line.includes('[LLM:error]') && line.includes(`method=${method}`));
+
+      expect(errorEventLine).toBeDefined();
+      expect(errorEventLine).toContain('statusCode=429');
+      expect(errorEventLine).toContain('providerName=Google');
+
+      expect(terminalErrorLine).toBeDefined();
+      expect(terminalErrorLine).toContain('statusCode=429');
+      expect(terminalErrorLine).toContain('providerName=Google');
+
+      const allLogsText = lines.join('\n');
+      expect(allLogsText).not.toContain('STREAM_SECRET_RAW');
+      expect(allLogsText).not.toContain('sk-stream-secret-999999');
+      expect(allLogsText).not.toContain(userPrompt);
+
+      const events = sentEvents();
+      expect(events.length).toBeGreaterThanOrEqual(1);
+      const event = events.at(-1)!;
+      expect(event.tags?.['llm.status_code']).toBe('429');
+      expect(event.tags?.['llm.upstream_provider']).toBe('Google');
+      expect(event.contexts?.llm).toMatchObject({
+        id,
+        method,
+        statusCode: 429,
+        providerName: 'Google',
+      });
+      const sentryText = JSON.stringify(envelopes);
+      expect(sentryText).not.toContain('STREAM_SECRET_RAW');
+      expect(sentryText).not.toContain('sk-stream-secret-999999');
+      expect(sentryText).not.toContain(userPrompt);
+    };
+
+    await assertStreamDiagnostics(
+      async () => {
+        const stream = LLM.streamText({
+          id: 'stream-text-429',
+          model: 'openrouter:gemini-2.5-flash',
+          instructions: statelessInstructions({ id: 'stream-text-429', text: 'System' }),
+          messages: [{ role: 'user', content: userPrompt }],
+          maxRetries: 0,
+        });
+        for await (const _ of stream.textStream) {
+          // drain
+        }
+        await Promise.allSettled([stream.usage]);
+      },
+      'streamText',
+      'stream-text-429',
+    );
+
+    await assertStreamDiagnostics(
+      async () => {
+        const stream = LLM.streamObject({
+          id: 'stream-object-429',
+          model: 'openrouter:gemini-2.5-flash',
+          schema: z.object({ ok: z.boolean() }),
+          instructions: statelessInstructions({ id: 'stream-object-429', text: 'System' }),
+          messages: [{ role: 'user', content: userPrompt }],
+          maxRetries: 0,
+        });
+        for await (const _ of stream.partialOutputStream) {
+          // drain
+        }
+        await Promise.allSettled([stream.usage]);
+      },
+      'streamObject',
+      'stream-object-429',
+    );
+
+    await assertStreamDiagnostics(
+      async () => {
+        try {
+          for await (const _ of LLM.streamObjectViaTool({
+            id: 'stream-tool-429',
+            model: 'openrouter:gemini-2.5-flash',
+            schema: z.object({ ok: z.boolean() }),
+            toolName: 'emit_result',
+            toolDescription: 'Emit structured result',
+            instructions: statelessInstructions({ id: 'stream-tool-429', text: 'System' }),
+            messages: [{ role: 'user', content: userPrompt }],
+            maxRetries: 0,
+          })) {
+            // drain
+          }
+        } catch {
+          // terminal stream failure logs before rethrowing
+        }
+      },
+      'streamObjectViaTool',
+      'stream-tool-429',
+    );
+  });
+
+  it('logs rawTextLength without rawText on NoObjectGeneratedError', async () => {
+    const secretModelOutput = 'SECRET_RAW_MODEL_TEXT_NEVER_LOG_THIS';
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-invalid-obj',
+          object: 'chat.completion',
+          created: 1700000000,
+          model: 'google/gemini-2.5-flash',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: secretModelOutput },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
     await expect(
-      LLM.generateText({
-        id: 'mis-2406-test',
-        model: 'openrouter:gemini-2.5-flash?fallback=openrouter:gemini-2.5-flash-lite',
-        instructions: statelessInstructions({ id: 'mis-2406-test', text: 'System prompt' }),
-        messages: [{ role: 'user', content: 'USER_PROMPT_DO_NOT_LOG_IN_DIAGNOSTICS' }],
+      LLM.generateObject({
+        id: 'mis-2406-no-object',
+        model: 'openrouter:gemini-2.5-flash',
+        schema: z.object({ ok: z.boolean() }),
+        instructions: statelessInstructions({ id: 'mis-2406-no-object', text: 'System' }),
+        messages: [{ role: 'user', content: 'PRIVATE_PROMPT_NO_OBJ' }],
         maxRetries: 0,
       }),
     ).rejects.toThrow();
 
-    const fallbackText = capturedLogs
-      .map((r) => r.message.map(String).join(''))
-      .find((line) => line.includes('[LLM:fallback]'));
-    expect(fallbackText).toBeDefined();
-    expect(fallbackText).toContain('statusCode=429');
-    expect(fallbackText).toContain('providerName=Google');
+    await Sentry.flush(1000);
 
-    const errorLine = capturedLogs
-      .map((r) => r.message.map(String).join(''))
-      .find((line) => line.includes('[LLM:error]'));
-    expect(errorLine).toBeDefined();
-    expect(errorLine).toContain('statusCode=429');
-    expect(errorLine).toContain('providerName=Google');
-    expect(errorLine).not.toContain('providerData=');
+    const noObjectLine = formattedLogs().find((line) => line.includes('[LLM:no-object]'));
+    expect(noObjectLine).toBeDefined();
+    const noObjectMessage = (JSON.parse(noObjectLine!) as { message: string }).message;
+    expect(noObjectMessage).toContain(`rawTextLength=${secretModelOutput.length}`);
 
-    expect(scopeTags['llm.status_code']).toBe('429');
-    expect(scopeTags['llm.upstream_provider']).toBe('Google');
-    expect(scopeContexts.llm).toEqual({
-      id: 'mis-2406-test',
-      method: 'generateText',
-      model: 'openrouter:gemini-2.5-flash-lite',
-      upstreamDiagnostics: {
-        statusCode: 429,
-        providerName: 'Google',
-        errorCode: 429,
-        isRetryable: true,
-      },
-    });
-    const sentrySerialized = JSON.stringify({ scopeTags, scopeContexts });
-    expect(sentrySerialized).not.toContain('TOP_SECRET_CHAT_MESSAGE');
-    expect(sentrySerialized).not.toContain('sk-raw-token-999999');
-    expect(sentrySerialized).not.toContain('USER_PROMPT_DO_NOT_LOG_IN_DIAGNOSTICS');
-
-    // Also verify streamText [LLM:error-event] includes sanitized upstream diagnostics
-    capturedLogs.length = 0;
-    const stream = LLM.streamText({
-      id: 'mis-2406-stream-test',
-      model: 'openrouter:gemini-2.5-flash',
-      instructions: statelessInstructions({ id: 'mis-2406-stream-test', text: 'System prompt' }),
-      messages: [{ role: 'user', content: 'USER_PROMPT_DO_NOT_LOG_IN_DIAGNOSTICS' }],
-      maxRetries: 0,
-    });
-    for await (const _ of stream.textStream) {
-      // consume stream so onError fires
-    }
-    const errorEventLine = capturedLogs
-      .map((r) => r.message.map(String).join(''))
-      .find((line) => line.includes('[LLM:error-event]'));
-    expect(errorEventLine).toBeDefined();
-    expect(errorEventLine).toContain('statusCode=429');
-    expect(errorEventLine).toContain('providerName=Google');
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+    expect(allText).not.toContain(secretModelOutput);
+    expect(allText).not.toContain('PRIVATE_PROMPT_NO_OBJ');
   });
 });

@@ -9,10 +9,10 @@
  * What an event keeps: the exception class names along the `cause` chain, an error code that passed a shape check
  * (read from `hint.originalException` through `describeErrorParts`, so no reporting site changes), stack frames
  * without their variables or source lines, opaque identifiers (a user id, trace ids, short tags), the fixed runtime
- * contexts, and breadcrumb type, category and level. Everything else is dropped: exception values, messages,
- * request data, `extra`, free-text contexts such as `llm.providerError`, user fields other than `id`, the
- * transaction name, the fingerprint. The event is rebuilt from an allowlist, so a field the SDK adds later is dropped
- * until it is added here.
+ * contexts, flat shape-checked `llm` diagnostics under `LLM_CONTEXT_KEYS`, and breadcrumb type, category and level.
+ * Everything else is dropped: exception values, messages, request data, `extra`, free-text `llm` fields such as
+ * `llm.providerError`, user fields other than `id`, the transaction name, the fingerprint. The event is rebuilt from
+ * an allowlist, so a field the SDK adds later is dropped until it is added here.
  *
  * Not covered: transactions and Sentry Logs. They are not enabled (`tracesSampleRate`, `tracesSampler` and
  * `enableLogs` are left out of the options), and `beforeSendTransaction` and `beforeSendLog` drop everything so that
@@ -69,6 +69,17 @@ const CONTEXT_KEYS: Record<string, readonly string[]> = {
   cloud_resource: ['cloud.provider', 'cloud.region', 'cloud.platform'],
 };
 const TRACE_KEYS = ['trace_id', 'span_id', 'parent_span_id', 'op', 'status', 'origin'];
+const LLM_CONTEXT_KEYS = [
+  'id',
+  'method',
+  'model',
+  'statusCode',
+  'providerName',
+  'provider',
+  'errorCode',
+  'errorType',
+  'isRetryable',
+] as const;
 const FRAME_KEYS = ['filename', 'abs_path', 'module', 'function', 'lineno', 'colno', 'in_app', 'platform', 'package'];
 const MECHANISM_KEYS = ['type', 'handled', 'source', 'exception_id', 'parent_id', 'is_exception_group'];
 
@@ -92,6 +103,12 @@ function pick(source: Json, keys: readonly string[]): Json {
 function opaque(value: unknown): string | undefined {
   const text = typeof value === 'number' ? String(value) : value;
   return typeof text === 'string' && OPAQUE_VALUE.test(text) ? text : undefined;
+}
+
+function opaqueContextValue(value: unknown): string | number | boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  return typeof value === 'string' ? opaque(value) : undefined;
 }
 
 function textOf(event: Json): string {
@@ -182,6 +199,14 @@ export function structureOfEvent(event: Json, hint?: { originalException?: unkno
       contexts.trace = Object.fromEntries(
         Object.entries(pick(event.contexts.trace, TRACE_KEYS)).filter(([, value]) => isPrimitive(value)),
       );
+    }
+    if (isJson(event.contexts.llm)) {
+      const kept: Json = {};
+      for (const key of LLM_CONTEXT_KEYS) {
+        const shaped = opaqueContextValue(event.contexts.llm[key]);
+        if (shaped !== undefined) kept[key] = shaped;
+      }
+      if (Object.keys(kept).length > 0) contexts.llm = kept;
     }
   }
   if (hint?.originalException instanceof Error) {

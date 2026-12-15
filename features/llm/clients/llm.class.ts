@@ -37,6 +37,7 @@ import { Oops } from '@app/nest/exceptions/oops';
 import { mergeProvenanceLlmTags } from '@app/nest/trace/provenance-context';
 import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
+import { describeError } from '@app/utils/describe-error';
 import { ApiFetcher } from '@app/utils/fetch';
 import { isCompiledInstructions, statelessInstructions } from '@app/utils/prompt.xml';
 
@@ -58,7 +59,12 @@ import {
 import { getCostFromUsage } from '../utils/cost-calculator';
 import { summarizeMessages } from '../utils/message-summary';
 import { bedrockServiceTierOptions } from './bedrock.client';
-import { extractSanitizedApiErrorDiagnostics, formatApiErrorDiagnostics } from './error-diagnostics';
+import {
+  extractSanitizedApiErrorDiagnostics,
+  findNoObjectGeneratedError,
+  formatApiErrorDiagnostics,
+  projectLlmDiagnosticsForSentry,
+} from './error-diagnostics';
 import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
 import { resolveOpenRouterOptions } from './openrouter.client';
@@ -98,6 +104,7 @@ import type {
   VertexRequestType,
   VertexTier,
 } from '../types/model.types';
+import type { SanitizedApiErrorDiagnostics } from './error-diagnostics';
 /**
  * 仅对已知会包裹 markdown 代码块的模型启用 extractJsonMiddleware。
  *
@@ -1110,9 +1117,9 @@ async function withFallback<T>(
         throw error;
       }
       const nextModel = allModels.at(i + 1);
-      const msg = error instanceof Error ? error.message : String(error);
+      const errorDesc = describeError(error);
       const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
-      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey}${diagPart} failed: ${msg}. Trying ${nextModel ?? 'none'}`;
+      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey}${diagPart} error=${errorDesc}. Trying ${nextModel ?? 'none'}`;
     }
   }
   throw lastError;
@@ -1370,39 +1377,34 @@ export class LLM {
    * 1. NestJS logger → Loki 可查
    * 2. Sentry.captureException → 结构化上报，附带 id/method/model 上下文
    */
-  private static logError(id: string, method: string, modelKey: string, error: unknown): void {
-    const message = error instanceof Error ? error.message : JSON.stringify(error);
-    const diagnostics = extractSanitizedApiErrorDiagnostics(error);
+  private static logError(
+    id: string,
+    method: string,
+    modelKey: string,
+    error: unknown,
+    fallbackDiagnostics?: SanitizedApiErrorDiagnostics,
+  ): void {
+    const errorDesc = describeError(error);
+    const diagnostics = extractSanitizedApiErrorDiagnostics(error) ?? fallbackDiagnostics;
     const diagPart = formatApiErrorDiagnostics(diagnostics);
-    LLM.logger.error`[LLM:error] id=${id}, method=${method}, model=${modelKey}${diagPart}: ${message} ${error}`;
+    LLM.logger.error`[LLM:error] id=${id}, method=${method}, model=${modelKey}${diagPart} error=${errorDesc}`;
 
-    // Log raw model output for object generation failures — empty/invalid responses are hard to debug otherwise
-    if (NoObjectGeneratedError.isInstance(error)) {
-      const rawText = error.text;
+    const noObjectError = findNoObjectGeneratedError(error);
+    if (noObjectError) {
+      const rawTextLength = noObjectError.text !== undefined ? String(noObjectError.text.length) : '-1';
       LLM.logger
-        .warn`[LLM:no-object] id=${id}, finishReason=${error.finishReason ?? 'unknown'}, rawText=${rawText !== undefined ? JSON.stringify(rawText) : '(missing)'}`;
+        .warn`[LLM:no-object] id=${id}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}`;
     }
 
+    const sentryProjection = projectLlmDiagnosticsForSentry({ id, method, model: modelKey }, diagnostics);
     Sentry.withScope((scope) => {
       const userId = RequestContext.get<string>('userId');
       if (userId) scope.setUser({ id: userId });
-      scope.setTag('llm.id', id);
-      scope.setTag('llm.method', method);
-      scope.setTag('llm.model', modelKey);
-      if (diagnostics?.statusCode !== undefined) {
-        scope.setTag('llm.status_code', String(diagnostics.statusCode));
+      for (const [key, value] of Object.entries(sentryProjection.tags)) {
+        scope.setTag(key, value);
       }
-      const upstreamProvider = diagnostics?.providerName ?? diagnostics?.provider;
-      if (upstreamProvider) {
-        scope.setTag('llm.upstream_provider', upstreamProvider);
-      }
-      scope.setContext('llm', {
-        id,
-        method,
-        model: modelKey,
-        ...(diagnostics && { upstreamDiagnostics: diagnostics }),
-      });
-      Sentry.captureException(error instanceof Error ? error : new Error(message));
+      scope.setContext('llm', sentryProjection.context);
+      Sentry.captureException(error instanceof Error ? error : new Error(errorDesc));
     });
   }
 
@@ -1420,11 +1422,13 @@ export class LLM {
     error: unknown,
     onErrorResult?: StreamOnErrorResult,
     streamRetries?: number,
+    preExtractedDiagnostics?: SanitizedApiErrorDiagnostics,
   ): void {
     // onErrorResult 原值直出，不经任何判断 —— 判断写错会让日志本身骗人
-    const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
+    const errorDesc = describeError(error);
+    const diagPart = formatApiErrorDiagnostics(preExtractedDiagnostics ?? extractSanitizedApiErrorDiagnostics(error));
     LLM.logger
-      .warning`[LLM:error-event] id=${id}, method=${method}, model=${modelKey}${diagPart}, onErrorResult=${onErrorResult} ${error}`;
+      .warning`[LLM:error-event] id=${id}, method=${method}, model=${modelKey}${diagPart}, onErrorResult=${onErrorResult}, error=${errorDesc}`;
     if (isStreamRetryRequested(onErrorResult) && streamRetries === undefined) {
       LLM.logger
         .warning`[LLM:retry-ignored] id=${id}, method=${method}, model=${modelKey} — onError returned {retry:true} but ai.streamRetries is unset, the AI SDK will ignore it`;
@@ -1898,7 +1902,8 @@ export class LLM {
       StreamOnErrorEvent,
       StreamOnEndEvent,
       StreamOnAbortEvent,
-      StreamOnErrorResult
+      StreamOnErrorResult,
+      SanitizedApiErrorDiagnostics
     >(
       {
         onError: callerOnError,
@@ -1907,8 +1912,9 @@ export class LLM {
       },
       {
         cleanup,
-        logErrorEvent: (event, result) => {
-          LLM.logErrorEvent(id, 'streamObject', modelKey, event.error, result, aiOptions?.streamRetries);
+        extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
+        logErrorEvent: (event, result, diagnostics) => {
+          LLM.logErrorEvent(id, 'streamObject', modelKey, event.error, result, aiOptions?.streamRetries, diagnostics);
         },
         logSuccess: (event) => {
           LLM.logEnd(
@@ -1927,8 +1933,8 @@ export class LLM {
           LLM.logger
             .info`[LLM:abort] id=${id}, method=streamObject, model=${modelKey}, duration=${Date.now() - startTime}ms`;
         },
-        logFailure: (error) => {
-          LLM.logError(id, 'streamObject', modelKey, error);
+        logFailure: (error, lastErrorDiagnostics) => {
+          LLM.logError(id, 'streamObject', modelKey, error, lastErrorDiagnostics);
         },
       },
     );
@@ -2071,7 +2077,8 @@ export class LLM {
       StreamOnErrorEvent,
       StreamOnEndEvent,
       StreamOnAbortEvent,
-      StreamOnErrorResult
+      StreamOnErrorResult,
+      SanitizedApiErrorDiagnostics
     >(
       {
         onError: callerOnError,
@@ -2080,8 +2087,9 @@ export class LLM {
       },
       {
         cleanup,
-        logErrorEvent: (event, result) => {
-          LLM.logErrorEvent(id, 'streamText', modelKey, event.error, result, aiOptions?.streamRetries);
+        extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
+        logErrorEvent: (event, result, diagnostics) => {
+          LLM.logErrorEvent(id, 'streamText', modelKey, event.error, result, aiOptions?.streamRetries, diagnostics);
         },
         logSuccess: (event) => {
           LLM.logEnd(
@@ -2100,8 +2108,8 @@ export class LLM {
           LLM.logger
             .info`[LLM:abort] id=${id}, method=streamText, model=${modelKey}, duration=${Date.now() - startTime}ms`;
         },
-        logFailure: (error) => {
-          LLM.logError(id, 'streamText', modelKey, error);
+        logFailure: (error, lastErrorDiagnostics) => {
+          LLM.logError(id, 'streamText', modelKey, error, lastErrorDiagnostics);
         },
       },
     );
@@ -2452,6 +2460,7 @@ export class LLM {
     const toolChoice = { type: 'tool' as const, toolName };
 
     const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal);
+    let lastErrorDiagnostics: SanitizedApiErrorDiagnostics | undefined;
 
     const result = streamText({
       model: languageModel,
@@ -2469,7 +2478,11 @@ export class LLM {
       runtimeContext: mergeProvenanceRuntimeContext(),
       allowSystemInMessages: allowsSystemInMessages(modelKey),
       onError: ({ error }) => {
-        LLM.logErrorEvent(id, 'streamObjectViaTool', modelKey, error);
+        const diagnostics = extractSanitizedApiErrorDiagnostics(error);
+        if (diagnostics !== undefined) {
+          lastErrorDiagnostics = diagnostics;
+        }
+        LLM.logErrorEvent(id, 'streamObjectViaTool', modelKey, error, undefined, undefined, diagnostics);
       },
     });
 
@@ -2522,7 +2535,7 @@ export class LLM {
       );
       yield { type: 'usage', usage };
     } catch (error) {
-      LLM.logError(id, 'streamObjectViaTool', modelKey, error);
+      LLM.logError(id, 'streamObjectViaTool', modelKey, error, lastErrorDiagnostics);
       throw error;
     } finally {
       cleanup();
