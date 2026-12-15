@@ -16,8 +16,7 @@ let envelopes: unknown[] = [];
 function init(extra: Record<string, unknown> = {}) {
   Sentry.init({
     dsn: 'https://public@example.invalid/1',
-    defaultIntegrations: false,
-    integrations: [],
+    integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe'),
     transport: () => ({
       send: async (envelope: unknown) => {
         envelopes.push(envelope);
@@ -139,11 +138,7 @@ describe('what leaves through the real SDK', () => {
       `    at fakeLocal (/app/src/${SECRET}-local.ts:9:1)\n` +
       `    at index.js:3:987654`;
 
-    await Sentry.close(1000);
-    init({
-      defaultIntegrations: undefined,
-      integrations: (defaults: Array<{ name?: string }>) => defaults.filter((i) => i.name !== 'Dedupe'),
-    });
+    init();
 
     const singleErr = new Error(forgedBlock);
     const chainedOops = Oops.Panic.Config(forgedBlock, { cause: new RangeError(forgedBlock) });

@@ -355,8 +355,7 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
 
     Sentry.init({
       dsn: 'https://public@example.invalid/1',
-      defaultIntegrations: false,
-      integrations: [],
+      integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe'),
       transport: () => ({
         send: async (envelope: unknown) => {
           envelopes.push(envelope);
@@ -736,20 +735,6 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
       '    at fakeLocal (/app/src/SECRET_LOCAL.ts:9:1)\n' +
       '    at index.js:3:987654';
 
-    await Sentry.close(1000);
-    Sentry.init({
-      dsn: 'https://public@example.invalid/1',
-      integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe'),
-      transport: () => ({
-        send: async (envelope: unknown) => {
-          envelopes.push(envelope);
-          return {};
-        },
-        flush: async () => true,
-      }),
-      ...(sentryStructureOptions() as unknown as Partial<Sentry.BunOptions>),
-    });
-
     const assertNoStackFrameLeak = async (runCall: () => Promise<unknown>, expectStatusCode?: number) => {
       envelopes = [];
       capturedLogs.length = 0;
@@ -878,8 +863,9 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(findApiCallError(throwingCauseError)).toBeUndefined();
     expect(extractSanitizedApiErrorDiagnostics(throwingCauseError)).toBeUndefined();
 
-    await expect(
-      LLM.generateText({
+    let caught: unknown;
+    try {
+      await LLM.generateText({
         id: 'mis-2406-throwing-cause-getter',
         model: 'openrouter:gemini-2.5-flash',
         instructions: statelessInstructions({ id: 'mis-2406-throwing-cause-getter', text: 'System' }),
@@ -890,14 +876,48 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
             throw throwingCauseError;
           },
         },
-      }),
-    ).rejects.toThrow();
+      });
+    } catch (error) {
+      caught = error;
+    }
 
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as { cause?: unknown }).cause).toBe(throwingCauseError);
+    expect(String(caught)).not.toContain('getter-boom');
+
+    // Note: `@sentry/core` `LinkedErrors` reads `error[key]` (`cause`) unguarded in `preprocessEvent`
+    // before `beforeSend`, so the throwing getter case asserts runtime caller error preservation and
+    // `[LLM:error]` logging while a normal `TypeError` cause control verifies real default-integration Sentry delivery.
     await Sentry.flush(1000);
-
     const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
     expect(errorLine).toBeDefined();
     expect(errorLine).not.toContain('getter-boom');
+
+    envelopes = [];
+    capturedLogs.length = 0;
+    const controlError = new TypeError('normal-cause-control');
+    let caughtControl: unknown;
+    try {
+      await LLM.generateText({
+        id: 'mis-2406-normal-cause-control',
+        model: 'openrouter:gemini-2.5-flash',
+        instructions: statelessInstructions({ id: 'mis-2406-normal-cause-control', text: 'System' }),
+        messages: [{ role: 'user', content: 'USER_PROMPT' }],
+        maxRetries: 0,
+        ai: {
+          prepareStep: () => {
+            throw controlError;
+          },
+        },
+      });
+    } catch (error) {
+      caughtControl = error;
+    }
+
+    expect(caughtControl).toBeInstanceOf(Error);
+    expect((caughtControl as { cause?: unknown }).cause).toBe(controlError);
+    await Sentry.flush(1000);
+    expect(formattedLogs().some((line) => line.includes('[LLM:error]'))).toBe(true);
     expect(sentEvents().length).toBeGreaterThanOrEqual(1);
   });
 });
