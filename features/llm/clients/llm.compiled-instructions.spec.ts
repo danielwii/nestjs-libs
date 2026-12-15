@@ -838,4 +838,32 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(capturedRequests).toHaveLength(1);
     expect(JSON.stringify(capturedRequests[0]!.body.messages)).toContain('System instructions.');
   });
+
+  it('omits empty system instructions from outbound OpenRouter request while keeping non-empty cache_control', async () => {
+    await LLM.generateText({
+      id: 'i18n-translate-empty',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: statelessInstructions({ id: 'i18n-translate', text: '' }),
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+    });
+    expect(capturedRequests).toHaveLength(1);
+    const emptyMsgs = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(emptyMsgs.some((m) => m.role === 'system')).toBe(false);
+    expect(emptyMsgs).toEqual([{ role: 'user', content: 'Hello' }]);
+
+    capturedRequests = [];
+    await LLM.generateText({
+      id: 'i18n-translate-nonempty',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: statelessInstructions({ id: 'i18n-translate', text: 'Translate.' }),
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+    });
+    expect(capturedRequests).toHaveLength(1);
+    const nonEmptyMsgs = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(nonEmptyMsgs.some((m) => m.role === 'system')).toBe(true);
+    expect(JSON.stringify(nonEmptyMsgs)).toContain('cache_control');
+    expect(JSON.stringify(nonEmptyMsgs)).toContain('ephemeral');
+  });
 });
