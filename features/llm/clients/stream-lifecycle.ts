@@ -1,5 +1,47 @@
 export type StreamTerminalState = 'pending' | 'success' | 'failure' | 'abort';
 
+/** Explicit outcome recorded inside `createStreamLifecycle` for internal LLM streaming calls. */
+export type StreamTerminalOutcome<DIAGNOSTICS = void> =
+  | { readonly status: 'completed' }
+  | { readonly status: 'failed'; readonly error: unknown; readonly diagnostics?: DIAGNOSTICS }
+  | { readonly status: 'aborted'; readonly reason?: unknown };
+
+/**
+ * Discriminated terminal state contract for downstream stream consumers (for example gateway adapters),
+ * distinguishing explicit completion from silent EOF (`incomplete`) so streams without a terminal event
+ * cannot be mistakenly finalized as successful.
+ */
+export type StreamTerminalResult<T> =
+  | { readonly status: 'completed'; readonly value: T }
+  | { readonly status: 'failed'; readonly error: unknown }
+  | { readonly status: 'aborted'; readonly reason?: unknown }
+  | { readonly status: 'incomplete' };
+
+export interface StreamTerminalTracker<T> {
+  complete: (value: T) => boolean;
+  fail: (error: unknown) => boolean;
+  abort: (reason?: unknown) => boolean;
+  finalize: () => StreamTerminalResult<T>;
+}
+
+/** Tracks an external stream consumer's single terminal transition; silent EOF yields `{ status: 'incomplete' }`. */
+export function createStreamTerminalTracker<T>(): StreamTerminalTracker<T> {
+  let settled: Exclude<StreamTerminalResult<T>, { readonly status: 'incomplete' }> | null = null;
+
+  const setTerminal = (next: Exclude<StreamTerminalResult<T>, { readonly status: 'incomplete' }>): boolean => {
+    if (settled !== null) return false;
+    settled = next;
+    return true;
+  };
+
+  return {
+    complete: (value) => setTerminal({ status: 'completed', value }),
+    fail: (error) => setTerminal({ status: 'failed', error }),
+    abort: (reason) => setTerminal({ status: 'aborted', reason }),
+    finalize: () => settled ?? { status: 'incomplete' },
+  };
+}
+
 type MaybePromise<T = void> = T | PromiseLike<T>;
 
 export interface StreamLifecycleCallbacks<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void> {
@@ -24,12 +66,13 @@ export interface StreamLifecycleEffects<
   logFailure: (error: unknown, lastErrorDiagnostics?: ERROR_DIAGNOSTICS) => void;
 }
 
-export interface StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void> {
+export interface StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT = void, ERROR_DIAGNOSTICS = void> {
   onError: (event: ERROR_EVENT) => Promise<ERROR_RESULT | undefined>;
   onEnd: (event: END_EVENT) => Promise<void>;
   onAbort: (event: ABORT_EVENT) => Promise<void>;
   fail: (error: unknown) => boolean;
   getState: () => StreamTerminalState;
+  getOutcome: () => StreamTerminalOutcome<ERROR_DIAGNOSTICS> | null;
 }
 
 /**
@@ -49,13 +92,18 @@ export function createStreamLifecycle<
 >(
   callbacks: StreamLifecycleCallbacks<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT>,
   effects: StreamLifecycleEffects<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT, ERROR_DIAGNOSTICS>,
-): StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT> {
+): StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT, ERROR_DIAGNOSTICS> {
   let state: StreamTerminalState = 'pending';
   let lastErrorDiagnostics: ERROR_DIAGNOSTICS | undefined;
+  let outcome: StreamTerminalOutcome<ERROR_DIAGNOSTICS> | null = null;
 
-  const claim = (next: Exclude<StreamTerminalState, 'pending'>): boolean => {
+  const claim = (
+    next: Exclude<StreamTerminalState, 'pending'>,
+    nextOutcome: StreamTerminalOutcome<ERROR_DIAGNOSTICS>,
+  ): boolean => {
     if (state !== 'pending') return false;
     state = next;
+    outcome = nextOutcome;
     return true;
   };
 
@@ -82,7 +130,7 @@ export function createStreamLifecycle<
       }
     },
     onEnd: async (event) => {
-      if (!claim('success')) return;
+      if (!claim('success', { status: 'completed' })) return;
       try {
         await callbacks.onEnd?.(event);
       } finally {
@@ -92,7 +140,11 @@ export function createStreamLifecycle<
       }
     },
     onAbort: async (event) => {
-      if (!claim('abort')) return;
+      const reason =
+        typeof event === 'object' && event !== null && 'reason' in event
+          ? (event as { reason?: unknown }).reason
+          : undefined;
+      if (!claim('abort', reason !== undefined ? { status: 'aborted', reason } : { status: 'aborted' })) return;
       try {
         await callbacks.onAbort?.(event);
       } finally {
@@ -102,12 +154,21 @@ export function createStreamLifecycle<
       }
     },
     fail: (error) => {
-      if (!claim('failure')) return false;
+      if (
+        !claim('failure', {
+          status: 'failed',
+          error,
+          ...(lastErrorDiagnostics !== undefined ? { diagnostics: lastErrorDiagnostics } : {}),
+        })
+      ) {
+        return false;
+      }
       finalize(() => {
         effects.logFailure(error, lastErrorDiagnostics);
       });
       return true;
     },
     getState: () => state,
+    getOutcome: () => outcome,
   };
 }

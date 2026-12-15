@@ -1,4 +1,4 @@
-import { createStreamLifecycle } from './stream-lifecycle';
+import { createStreamLifecycle, createStreamTerminalTracker } from './stream-lifecycle';
 
 import { describe, expect, it } from 'bun:test';
 
@@ -214,5 +214,47 @@ describe('createStreamLifecycle', () => {
 
     expect(recordedEventDiags).toEqual(['status=429', undefined]);
     expect(recordedFailDiags).toEqual(['status=429']);
+    expect(lifecycle.getOutcome()).toEqual({
+      status: 'failed',
+      error: expect.any(Error),
+      diagnostics: 'status=429',
+    });
+  });
+
+  it('tracks typed StreamTerminalOutcome across pending, completed, and aborted states', async () => {
+    const completed = createHarness();
+    expect(completed.lifecycle.getOutcome()).toBeNull();
+    await completed.lifecycle.onEnd({ usage: { totalTokens: 7 } });
+    expect(completed.lifecycle.getOutcome()).toEqual({ status: 'completed' });
+
+    const aborted = createHarness();
+    await aborted.lifecycle.onAbort({ reason: 'client_disconnect' });
+    expect(aborted.lifecycle.getOutcome()).toEqual({ status: 'aborted', reason: 'client_disconnect' });
+  });
+});
+
+describe('createStreamTerminalTracker', () => {
+  it('returns incomplete when stream ends without an explicit terminal transition (no silent success)', () => {
+    const tracker = createStreamTerminalTracker<string>();
+    expect(tracker.finalize()).toEqual({ status: 'incomplete' });
+  });
+
+  it('locks the first terminal outcome and rejects subsequent overrides', () => {
+    const completed = createStreamTerminalTracker<string>();
+    expect(completed.complete('thread-123')).toBe(true);
+    expect(completed.fail(new Error('late error'))).toBe(false);
+    expect(completed.abort('late abort')).toBe(false);
+    expect(completed.finalize()).toEqual({ status: 'completed', value: 'thread-123' });
+
+    const failed = createStreamTerminalTracker<string>();
+    const err = new Error('upstream failure');
+    expect(failed.fail(err)).toBe(true);
+    expect(failed.complete('fake-thread')).toBe(false);
+    expect(failed.finalize()).toEqual({ status: 'failed', error: err });
+
+    const aborted = createStreamTerminalTracker<string>();
+    expect(aborted.abort('client_closed')).toBe(true);
+    expect(aborted.complete('thread-ignored')).toBe(false);
+    expect(aborted.finalize()).toEqual({ status: 'aborted', reason: 'client_closed' });
   });
 });

@@ -90,3 +90,21 @@ export {
   type TokenUsage,
   type WebSource,
 } from './llm.class';
+export {
+  createFallbackStreamModel,
+  isCommitStreamPart,
+  type CreateFallbackStreamModelOptions,
+  type StreamFallbackCandidate,
+  type StreamFallbackHooks,
+} from './stream-fallback';
+export {
+  createStreamLifecycle,
+  createStreamTerminalTracker,
+  type StreamLifecycle,
+  type StreamLifecycleCallbacks,
+  type StreamLifecycleEffects,
+  type StreamTerminalOutcome,
+  type StreamTerminalResult,
+  type StreamTerminalState,
+  type StreamTerminalTracker,
+} from './stream-lifecycle';

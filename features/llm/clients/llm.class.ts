@@ -69,6 +69,7 @@ import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
 import { resolveOpenRouterOptions } from './openrouter.client';
 import { disableThinkingOptions, reasoningEffortOptions } from './options.helpers';
+import { createFallbackStreamModel } from './stream-fallback';
 import { createStreamLifecycle } from './stream-lifecycle';
 import { DEFAULT_LLM_TELEMETRY as DEFAULT_TELEMETRY } from './telemetry-policy';
 
@@ -105,6 +106,7 @@ import type {
   VertexTier,
 } from '../types/model.types';
 import type { SanitizedApiErrorDiagnostics } from './error-diagnostics';
+import type { StreamFallbackCandidate } from './stream-fallback';
 /**
  * 仅对已知会包裹 markdown 代码块的模型启用 extractJsonMiddleware。
  *
@@ -114,7 +116,7 @@ import type { SanitizedApiErrorDiagnostics } from './error-diagnostics';
  *
  * @see https://ai-sdk.dev/docs/reference/ai-sdk-core/extract-json-middleware
  */
-import type { JSONObject } from '@ai-sdk/provider';
+import type { JSONObject, LanguageModelV4, SharedV4Headers } from '@ai-sdk/provider';
 import type { Context } from '@ai-sdk/provider-utils';
 import type { OopsError } from '@app/nest/exceptions/oops-error';
 import type { CompiledInstructions } from '@app/utils/prompt.xml';
@@ -1054,7 +1056,9 @@ export function isRetryableError(error: unknown): boolean {
   }
   if (APICallError.isInstance(error)) {
     const status = error.statusCode;
-    if (status === 429 || (status !== undefined && status >= 500)) return true;
+    if (status === 408 || status === 429 || (status !== undefined && status >= 500)) return true;
+    // Aggregator-proxied upstream 403 (e.g. OpenRouter shared node region/moderation block) -> switch to fallback channel
+    if (status === 403 && extractSanitizedApiErrorDiagnostics(error)?.providerName !== undefined) return true;
     // Param fallback already applied at resolveSpec; remaining reasoning 400s → next provider in chain
     if (status === 400 && isReasoningPolicyError(error)) return true;
     return false;
@@ -1123,6 +1127,103 @@ async function withFallback<T>(
     }
   }
   throw lastError;
+}
+
+interface StreamingFallbackSetup {
+  readonly model: LanguageModel;
+  readonly maxRetries: number;
+  readonly getActiveModelKey: () => LLMModelKey;
+  readonly getAttempt: () => FallbackAttempt | undefined;
+}
+
+function createStreamingFallbackSetup(params: {
+  readonly id: string;
+  readonly method: string;
+  readonly spec: ResolvedSpec;
+  readonly openrouterOptions: OpenRouterModelOptions | undefined;
+  readonly callerHeaders: Parameters<typeof mergeHeaders>[0];
+  readonly extractJson?: boolean;
+  readonly validateCandidate?: (modelKey: LLMModelKey) => void;
+}): StreamingFallbackSetup {
+  const { id, method, spec, openrouterOptions, callerHeaders, extractJson, validateCandidate } = params;
+  validateCandidate?.(spec.key);
+
+  if (spec.fallbackModels.length === 0) {
+    return {
+      model: createLanguageModelForCall(spec.key, undefined, extractJson ? { extractJson: true } : undefined),
+      maxRetries: spec.maxRetries,
+      getActiveModelKey: () => spec.key,
+      getAttempt: () => undefined,
+    };
+  }
+
+  const allModels = [spec.key, ...spec.fallbackModels];
+  for (const candidateKey of spec.fallbackModels) {
+    validateCandidate?.(candidateKey);
+  }
+
+  let activeModelKey: LLMModelKey = spec.key;
+  let currentAttempt = 1;
+  const total = allModels.length;
+
+  const candidates: StreamFallbackCandidate[] = allModels.map((candidateKey, candidateIndex) => {
+    const effectiveThinking = resolveThinkingForModel(candidateKey, spec.requestedThinking).thinking;
+    const candidateProvider = getProvider(candidateKey);
+    const providerOptions = buildProviderOptions(
+      candidateProvider,
+      effectiveThinking,
+      candidateKey,
+      openrouterOptions,
+      spec.bedrock,
+    );
+    const tierHeaders = buildTierHeaders(candidateKey, spec.vertex?.tier, spec.vertex?.requestType);
+    const headers = mergeHeaders(callerHeaders, tierHeaders) as SharedV4Headers | undefined;
+    const modelOptions = extractJson ? { extractJson: true } : undefined;
+    const buildCandidateModel = () =>
+      createLanguageModelForCall(candidateKey, undefined, modelOptions) as unknown as LanguageModelV4;
+    return {
+      modelKey: candidateKey,
+      // Primary still constructs eagerly so missing primary credentials fail fast; fallbacks defer until attempted.
+      model: candidateIndex === 0 ? buildCandidateModel() : buildCandidateModel,
+      providerOptions,
+      headers,
+    };
+  });
+
+  const wrappedModel = createFallbackStreamModel({
+    candidates,
+    maxRetriesPerCandidate: spec.maxRetries,
+    isRetryable: isRetryableError,
+    hooks: {
+      onAttemptStart: (candidate, attempt) => {
+        activeModelKey = candidate.modelKey;
+        currentAttempt = attempt;
+      },
+      onCommit: (candidate, attempt) => {
+        activeModelKey = candidate.modelKey;
+        currentAttempt = attempt;
+      },
+      onFallback: (from, to, error) => {
+        const errorDesc = describeError(error);
+        const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
+        fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from.modelKey}${diagPart} error=${errorDesc}. Trying ${to.modelKey}`;
+      },
+      onFallbackSucceeded: (candidate, attempt, totalCount, tried) => {
+        fallbackLogger.info`[LLM:fallback-ok] id=${id}, method=${method}, succeeded=${candidate.modelKey}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
+      },
+      onFallbackExhausted: (_error, attempt, totalCount, tried) => {
+        fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
+      },
+    },
+  });
+
+  return {
+    model: wrappedModel,
+    // Retries per candidate run inside `createFallbackStreamModel` so outer AI SDK retries stay disabled.
+    maxRetries: 0,
+    getActiveModelKey: () => activeModelKey,
+    getAttempt: () => ({ attempt: currentAttempt, total }),
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1865,14 +1966,27 @@ export class LLM {
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
     const { key: modelKey } = spec;
-    if (spec.fallbackModels.length > 0) {
-      fallbackLogger.warning`[LLM:fallback-ignored] id=${id}, method=streamObject — stream methods do not support fallback, only primary model=${modelKey} will be used. fallback=[${spec.fallbackModels.join(',')}]`;
-    }
-    LLM.logStart(id, 'streamObject', modelKey, spec.thinking, undefined, spec.vertex?.tier, spec.vertex?.requestType);
+    const streamSetup = createStreamingFallbackSetup({
+      id,
+      method: 'streamObject',
+      spec,
+      openrouterOptions,
+      callerHeaders: aiOptions?.headers,
+      extractJson: true,
+    });
+    LLM.logStart(
+      id,
+      'streamObject',
+      modelKey,
+      spec.thinking,
+      streamSetup.getAttempt(),
+      spec.vertex?.tier,
+      spec.vertex?.requestType,
+    );
     LLM.logInputSummary(id, schema, messages, resolvedInstructions);
     LLM.captureRequest(id, 'streamObject', modelKey, schema, messages, resolvedInstructions);
 
-    const model = createLanguageModelForCall(modelKey, undefined, { extractJson: true });
+    const model = streamSetup.model;
 
     const provider = getProvider(modelKey);
     const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
@@ -1914,16 +2028,24 @@ export class LLM {
         cleanup,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
-          LLM.logErrorEvent(id, 'streamObject', modelKey, event.error, result, aiOptions?.streamRetries, diagnostics);
+          LLM.logErrorEvent(
+            id,
+            'streamObject',
+            streamSetup.getActiveModelKey(),
+            event.error,
+            result,
+            aiOptions?.streamRetries,
+            diagnostics,
+          );
         },
         logSuccess: (event) => {
           LLM.logEnd(
             id,
             'streamObject',
-            modelKey,
+            streamSetup.getActiveModelKey(),
             startTime,
             withProviderUsage(event.usage, event.steps),
-            undefined,
+            streamSetup.getAttempt(),
             spec.vertex?.tier,
             spec.vertex?.requestType,
             spec.bedrock?.serviceTier,
@@ -1931,10 +2053,10 @@ export class LLM {
         },
         logAbort: () => {
           LLM.logger
-            .info`[LLM:abort] id=${id}, method=streamObject, model=${modelKey}, duration=${Date.now() - startTime}ms`;
+            .info`[LLM:abort] id=${id}, method=streamObject, model=${streamSetup.getActiveModelKey()}, duration=${Date.now() - startTime}ms`;
         },
         logFailure: (error, lastErrorDiagnostics) => {
-          LLM.logError(id, 'streamObject', modelKey, error, lastErrorDiagnostics);
+          LLM.logError(id, 'streamObject', streamSetup.getActiveModelKey(), error, lastErrorDiagnostics);
         },
       },
     );
@@ -1951,7 +2073,7 @@ export class LLM {
       headers,
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-      maxRetries: spec.maxRetries,
+      maxRetries: streamSetup.maxRetries,
       abortSignal: signal,
       telemetry: withProvenanceTelemetry(telemetry),
       runtimeContext: mergeProvenanceRuntimeContext<RUNTIME_CONTEXT>(aiOptions?.runtimeContext),
@@ -2039,12 +2161,24 @@ export class LLM {
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
     const { key: modelKey } = spec;
-    if (spec.fallbackModels.length > 0) {
-      fallbackLogger.warning`[LLM:fallback-ignored] id=${id}, method=streamText — stream methods do not support fallback, only primary model=${modelKey} will be used. fallback=[${spec.fallbackModels.join(',')}]`;
-    }
-    LLM.logStart(id, 'streamText', modelKey, spec.thinking, undefined, spec.vertex?.tier, spec.vertex?.requestType);
+    const streamSetup = createStreamingFallbackSetup({
+      id,
+      method: 'streamText',
+      spec,
+      openrouterOptions,
+      callerHeaders: aiOptions?.headers,
+    });
+    LLM.logStart(
+      id,
+      'streamText',
+      modelKey,
+      spec.thinking,
+      streamSetup.getAttempt(),
+      spec.vertex?.tier,
+      spec.vertex?.requestType,
+    );
 
-    const languageModel = createLanguageModelForCall(modelKey, undefined);
+    const languageModel = streamSetup.model;
     const provider = getProvider(modelKey);
     const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
@@ -2089,16 +2223,24 @@ export class LLM {
         cleanup,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
-          LLM.logErrorEvent(id, 'streamText', modelKey, event.error, result, aiOptions?.streamRetries, diagnostics);
+          LLM.logErrorEvent(
+            id,
+            'streamText',
+            streamSetup.getActiveModelKey(),
+            event.error,
+            result,
+            aiOptions?.streamRetries,
+            diagnostics,
+          );
         },
         logSuccess: (event) => {
           LLM.logEnd(
             id,
             'streamText',
-            modelKey,
+            streamSetup.getActiveModelKey(),
             startTime,
             withProviderUsage(event.usage, event.steps),
-            undefined,
+            streamSetup.getAttempt(),
             spec.vertex?.tier,
             spec.vertex?.requestType,
             spec.bedrock?.serviceTier,
@@ -2106,10 +2248,10 @@ export class LLM {
         },
         logAbort: () => {
           LLM.logger
-            .info`[LLM:abort] id=${id}, method=streamText, model=${modelKey}, duration=${Date.now() - startTime}ms`;
+            .info`[LLM:abort] id=${id}, method=streamText, model=${streamSetup.getActiveModelKey()}, duration=${Date.now() - startTime}ms`;
         },
         logFailure: (error, lastErrorDiagnostics) => {
-          LLM.logError(id, 'streamText', modelKey, error, lastErrorDiagnostics);
+          LLM.logError(id, 'streamText', streamSetup.getActiveModelKey(), error, lastErrorDiagnostics);
         },
       },
     );
@@ -2125,7 +2267,7 @@ export class LLM {
       ...(output !== undefined ? { output } : {}),
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-      maxRetries: spec.maxRetries,
+      maxRetries: streamSetup.maxRetries,
       abortSignal: signal,
       telemetry: withProvenanceTelemetry(telemetry),
       runtimeContext: mergeProvenanceRuntimeContext<RUNTIME_CONTEXT>(aiOptions?.runtimeContext),
@@ -2428,20 +2570,29 @@ export class LLM {
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const { key: modelKey } = spec;
-    if (spec.fallbackModels.length > 0) {
-      fallbackLogger.warning`[LLM:fallback-ignored] id=${id}, method=streamObjectViaTool — stream methods do not support fallback, only primary model=${modelKey} will be used. fallback=[${spec.fallbackModels.join(',')}]`;
-    }
+    const streamSetup = createStreamingFallbackSetup({
+      id,
+      method: 'streamObjectViaTool',
+      spec,
+      openrouterOptions,
+      callerHeaders: undefined,
+      validateCandidate: (candidateKey) => {
+        // 强制使用指定的 Tool。流式没有「事后确认 tool 被调用」的整体点，所以不支持强制 tool 的模型在发请求前直接拒绝
+        // （否则只会得到 provider 400）；不改成 'auto'，避免文本回复被静默当成「没有对象」。
+        if (!supportsForcedToolChoice(candidateKey)) throw Oops.Panic.AIToolChoiceUnsupported(candidateKey, 'tool');
+      },
+    });
     LLM.logStart(
       id,
       'streamObjectViaTool',
       modelKey,
       spec.thinking,
-      undefined,
+      streamSetup.getAttempt(),
       spec.vertex?.tier,
       spec.vertex?.requestType,
     );
 
-    const languageModel = createLanguageModel(modelKey);
+    const languageModel = streamSetup.model;
     const provider = getProvider(modelKey);
     const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
@@ -2454,13 +2605,53 @@ export class LLM {
       }),
     };
 
-    // 强制使用指定的 Tool。流式没有「事后确认 tool 被调用」的整体点，所以不支持强制 tool 的模型在发请求前直接拒绝
-    // （否则只会得到 provider 400）；不改成 'auto'，避免文本回复被静默当成「没有对象」。
-    if (!supportsForcedToolChoice(modelKey)) throw Oops.Panic.AIToolChoiceUnsupported(modelKey, 'tool');
     const toolChoice = { type: 'tool' as const, toolName };
 
     const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal);
-    let lastErrorDiagnostics: SanitizedApiErrorDiagnostics | undefined;
+    const lifecycle = createStreamLifecycle<
+      { error: unknown },
+      { usage: TokenUsage },
+      Record<string, never>,
+      undefined,
+      SanitizedApiErrorDiagnostics
+    >(
+      {},
+      {
+        cleanup,
+        extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
+        logErrorEvent: (event, result, diagnostics) => {
+          LLM.logErrorEvent(
+            id,
+            'streamObjectViaTool',
+            streamSetup.getActiveModelKey(),
+            event.error,
+            result,
+            undefined,
+            diagnostics,
+          );
+        },
+        logSuccess: (event) => {
+          LLM.logEnd(
+            id,
+            'streamObjectViaTool',
+            streamSetup.getActiveModelKey(),
+            startTime,
+            event.usage,
+            streamSetup.getAttempt(),
+            spec.vertex?.tier,
+            spec.vertex?.requestType,
+            spec.bedrock?.serviceTier,
+          );
+        },
+        logAbort: () => {
+          LLM.logger
+            .info`[LLM:abort] id=${id}, method=streamObjectViaTool, model=${streamSetup.getActiveModelKey()}, duration=${Date.now() - startTime}ms`;
+        },
+        logFailure: (error, lastErrorDiagnostics) => {
+          LLM.logError(id, 'streamObjectViaTool', streamSetup.getActiveModelKey(), error, lastErrorDiagnostics);
+        },
+      },
+    );
 
     const result = streamText({
       model: languageModel,
@@ -2472,18 +2663,12 @@ export class LLM {
       headers: tierHeaders,
       temperature,
       maxOutputTokens,
-      maxRetries: spec.maxRetries,
+      maxRetries: streamSetup.maxRetries,
       abortSignal: signal,
       telemetry: withProvenanceTelemetry(telemetry),
       runtimeContext: mergeProvenanceRuntimeContext(),
       allowSystemInMessages: allowsSystemInMessages(modelKey),
-      onError: ({ error }) => {
-        const diagnostics = extractSanitizedApiErrorDiagnostics(error);
-        if (diagnostics !== undefined) {
-          lastErrorDiagnostics = diagnostics;
-        }
-        LLM.logErrorEvent(id, 'streamObjectViaTool', modelKey, error, undefined, undefined, diagnostics);
-      },
+      onError: lifecycle.onError,
     });
 
     let ttftLogged = false;
@@ -2522,23 +2707,17 @@ export class LLM {
       }
 
       const usage = withProviderUsage(await result.usage, await result.steps);
-      LLM.logEnd(
-        id,
-        'streamObjectViaTool',
-        modelKey,
-        startTime,
-        usage,
-        undefined,
-        spec.vertex?.tier,
-        spec.vertex?.requestType,
-        spec.bedrock?.serviceTier,
-      );
+      await lifecycle.onEnd({ usage });
       yield { type: 'usage', usage };
     } catch (error) {
-      LLM.logError(id, 'streamObjectViaTool', modelKey, error, lastErrorDiagnostics);
+      lifecycle.fail(error);
       throw error;
     } finally {
-      cleanup();
+      if (lifecycle.getState() === 'pending') {
+        await lifecycle.onAbort({});
+      } else {
+        cleanup();
+      }
     }
   }
 
