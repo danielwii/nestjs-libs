@@ -116,7 +116,7 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     expect(extractSanitizedApiErrorDiagnostics(retryFromLast)).toEqual({
       statusCode: 502,
       providerName: 'Vertex',
-      provider: 'google-vertex',
+      provider: 'Google Vertex',
       errorCode: 'upstream_502',
       isRetryable: true,
     });
@@ -251,8 +251,10 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
       isRetryable: true,
     });
 
-    // Individual sensitive/PII/URL/secret negative controls — tested one by one.
-    const rejectedInputs = [
+    // Individual sensitive/PII/URL/secret/colon negative controls for errorCode & errorType — tested one by one.
+    const rejectedErrorCodes = [
+      'X-Api-Key:dummy123456',
+      'Authorization:Bearer',
       'Bearer my-secret-token',
       'sk-1234567890abcdef',
       'org_sk-123456789',
@@ -263,18 +265,14 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
       'x'.repeat(120),
     ];
 
-    for (const bad of rejectedInputs) {
+    for (const badCode of rejectedErrorCodes) {
       const err = makeApiCallError({
         statusCode: 429,
         isRetryable: true,
         responseBody: JSON.stringify({
           error: {
-            code: bad,
-            type: bad,
-            metadata: {
-              provider_name: bad,
-              provider: bad,
-            },
+            code: badCode,
+            type: badCode,
           },
         }),
       });
@@ -283,6 +281,58 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
         isRetryable: true,
       });
     }
+
+    // Closed provider allowlist: unrecognized or adversarial provider strings degrade cleanly to 'other' with zero echoed bytes.
+    const unknownProviders = [
+      'Google Bearer my-secret-token',
+      'Router Bearer my-secret-token',
+      'SomeNewProvider',
+      'org_sk-123456789',
+      'user@example.com',
+      'https://x.test/?access_token=abc123456',
+    ];
+
+    for (const badProvider of unknownProviders) {
+      const err = makeApiCallError({
+        statusCode: 429,
+        isRetryable: true,
+        responseBody: JSON.stringify({
+          error: {
+            metadata: {
+              provider_name: badProvider,
+              provider: badProvider,
+            },
+          },
+        }),
+      });
+      expect(extractSanitizedApiErrorDiagnostics(err)).toEqual({
+        statusCode: 429,
+        providerName: 'other',
+        isRetryable: true,
+      });
+    }
+
+    // Known providerName + unknown provider suppresses redundant 'provider=other'.
+    expect(
+      extractSanitizedApiErrorDiagnostics(
+        makeApiCallError({
+          statusCode: 429,
+          isRetryable: true,
+          responseBody: JSON.stringify({
+            error: {
+              metadata: {
+                provider_name: 'Google',
+                provider: 'Router Bearer my-secret-token',
+              },
+            },
+          }),
+        }),
+      ),
+    ).toEqual({
+      statusCode: 429,
+      providerName: 'Google',
+      isRetryable: true,
+    });
   });
 });
 
@@ -624,5 +674,58 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
     expect(allText).not.toContain(secretModelOutput);
     expect(allText).not.toContain('PRIVATE_PROMPT_NO_OBJ');
+  });
+
+  it('degrades unrecognized providers to other and drops colon credential strings across real logs and Sentry transport', async () => {
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 'X-Api-Key:dummy123456',
+            type: 'X-Api-Key:dummy123456',
+            message: 'Forbidden',
+            metadata: {
+              provider_name: 'Google Bearer my-secret-token',
+              provider: 'Router Bearer my-secret-token',
+            },
+          },
+        }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    await expect(
+      LLM.generateText({
+        id: 'mis-2406-403-adversarial',
+        model: 'openrouter:gemini-2.5-flash',
+        instructions: statelessInstructions({ id: 'mis-2406-403-adversarial', text: 'System prompt' }),
+        messages: [{ role: 'user', content: 'PRIVATE_PROMPT_ADVERSARIAL' }],
+        maxRetries: 0,
+      }),
+    ).rejects.toThrow();
+
+    await Sentry.flush(1000);
+
+    const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
+    expect(errorLine).toBeDefined();
+    const errorMessage = (JSON.parse(errorLine!) as { message: string }).message;
+    expect(errorMessage).toContain('statusCode=403');
+    expect(errorMessage).toContain('providerName=other');
+
+    const event = sentEvents().at(-1)!;
+    expect(event.tags?.['llm.status_code']).toBe('403');
+    expect(event.tags?.['llm.upstream_provider']).toBe('other');
+    expect(event.tags?.['llm.error_code']).toBeUndefined();
+    expect(event.tags?.['llm.error_type']).toBeUndefined();
+    expect(event.contexts?.llm).toMatchObject({
+      statusCode: 403,
+      providerName: 'other',
+    });
+
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+    expect(allText).not.toContain('Bearer');
+    expect(allText).not.toContain('my-secret-token');
+    expect(allText).not.toContain('X-Api-Key');
+    expect(allText).not.toContain('dummy123456');
+    expect(allText).not.toContain('PRIVATE_PROMPT_ADVERSARIAL');
   });
 });

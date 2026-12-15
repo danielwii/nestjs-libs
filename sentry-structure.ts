@@ -33,7 +33,7 @@ const NOISY_PATTERNS = [
 ];
 
 /** Identifiers and short labels are released by shape alone (the same idea as the error code check in describe-error). */
-const OPAQUE_VALUE = /^[A-Za-z0-9_.:-]{1,64}$/;
+export const OPAQUE_VALUE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const CLASS_NAME = /^[A-Za-z_$][A-Za-z0-9_$.]{0,63}$/;
 
 const EVENT_KEYS = [

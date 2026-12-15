@@ -1,22 +1,87 @@
+import { OPAQUE_VALUE } from '../../../sentry-structure';
+
 import { APICallError, NoObjectGeneratedError, RetryError } from 'ai';
 
 const MAX_RESPONSE_BODY_BYTES = 65_536;
-const MAX_DIAGNOSTIC_TOKEN_LENGTH = 64;
+const MAX_ERROR_CODE_LENGTH = 48;
 
-/** Matches `OPAQUE_VALUE` in `sentry-structure.ts` so emitted tokens survive Sentry `beforeSend`. */
-const OPAQUE_TOKEN_SHAPE = /^[A-Za-z0-9_.:-]{1,64}$/;
+/** Colon-free protocol code / type shape aligned with `describe-error.ts` (`ERROR_CODE_SHAPE`). */
+const ERROR_CODE_SHAPE = /^[A-Za-z0-9_.-]{1,48}$/;
 
-/** Bounded multi-word ASCII provider labels (e.g. `Google`, `Google AI Studio`, `Amazon Bedrock`). */
-const PROVIDER_LABEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?: [A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,5}$/;
-
-/** Structural token syntax checks for API keys, JWT headers, and Bearer credentials (not natural-language keywords). */
+/** Structural single-token credential prefix guard (never natural-language keyword matching). */
 const CREDENTIAL_TOKEN_PATTERNS: readonly RegExp[] = [
-  /^bearer\s+/i,
-  /authorization\s*[:=]/i,
-  /(?:^|[\s_.:-])(?:sk|pk|rk|or|ak)[-_][A-Za-z0-9_.-]{6,}/i,
+  /(?:^|[_.-])(?:sk|pk|rk|or|ak|ghp|gho|ghs|pat)[-_][A-Za-z0-9_.-]{6,}/i,
   /AIza[0-9A-Za-z_-]{12,}/,
   /eyJ[0-9A-Za-z_-]{8,}\./,
+  /^AKIA[0-9A-Z]{16}$/,
 ];
+
+const UNKNOWN_UPSTREAM_PROVIDER = 'other';
+
+/** Closed canonical map of recognized upstream LLM / router providers (lowercased lookup key -> canonical name). */
+const KNOWN_UPSTREAM_PROVIDERS: ReadonlyMap<string, string> = new Map<string, string>([
+  ['ai21', 'AI21'],
+  ['alibaba', 'Alibaba'],
+  ['amazon bedrock', 'Amazon Bedrock'],
+  ['amazon-bedrock', 'Amazon Bedrock'],
+  ['anthropic', 'Anthropic'],
+  ['azure', 'Azure'],
+  ['azure openai', 'Azure OpenAI'],
+  ['azure-openai', 'Azure OpenAI'],
+  ['baseten', 'Baseten'],
+  ['bedrock', 'Amazon Bedrock'],
+  ['byteplus', 'BytePlus'],
+  ['cerebras', 'Cerebras'],
+  ['chutes', 'Chutes'],
+  ['cloudflare', 'Cloudflare'],
+  ['cohere', 'Cohere'],
+  ['crusoe', 'Crusoe'],
+  ['deepinfra', 'DeepInfra'],
+  ['deepseek', 'DeepSeek'],
+  ['featherless', 'Featherless'],
+  ['fireworks', 'Fireworks'],
+  ['friendli', 'Friendli'],
+  ['google', 'Google'],
+  ['google ai studio', 'Google AI Studio'],
+  ['google-ai-studio', 'Google AI Studio'],
+  ['google vertex', 'Google Vertex'],
+  ['google-vertex', 'Google Vertex'],
+  ['groq', 'Groq'],
+  ['hyperbolic', 'Hyperbolic'],
+  ['inception', 'Inception'],
+  ['lambda', 'Lambda'],
+  ['liquid', 'Liquid'],
+  ['mancer', 'Mancer'],
+  ['minimax', 'MiniMax'],
+  ['mistral', 'Mistral'],
+  ['modal', 'Modal'],
+  ['moonshot', 'MoonshotAI'],
+  ['moonshot-ai', 'MoonshotAI'],
+  ['moonshotai', 'MoonshotAI'],
+  ['nebius', 'Nebius'],
+  ['novita', 'Novita'],
+  ['nvidia', 'Nvidia'],
+  ['openai', 'OpenAI'],
+  ['openrouter', 'OpenRouter'],
+  ['parasail', 'Parasail'],
+  ['perplexity', 'Perplexity'],
+  ['phala', 'Phala'],
+  ['replicate', 'Replicate'],
+  ['sambanova', 'SambaNova'],
+  ['siliconflow', 'SiliconFlow'],
+  ['stealth', 'Stealth'],
+  ['stepfun', 'StepFun'],
+  ['targon', 'Targon'],
+  ['together', 'Together'],
+  ['together ai', 'Together AI'],
+  ['together-ai', 'Together AI'],
+  ['typesafe', 'TypeSafe'],
+  ['venice', 'Venice'],
+  ['vertex', 'Vertex'],
+  ['x-ai', 'xAI'],
+  ['xai', 'xAI'],
+  ['z.ai', 'Z.AI'],
+]);
 
 /** Allowlisted, PII/secret-free upstream failure metadata for logs and Sentry. */
 export interface SanitizedApiErrorDiagnostics {
@@ -65,19 +130,28 @@ function parseStatusCode(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : undefined;
 }
 
-function parseProviderLabel(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = stripControlChars(raw);
-  if (normalized.length === 0 || normalized.length > MAX_DIAGNOSTIC_TOKEN_LENGTH) return undefined;
-  if (!PROVIDER_LABEL_SHAPE.test(normalized) || looksLikeCredentialToken(normalized)) return undefined;
-  return normalized;
+/**
+ * Resolve untrusted provider labels exclusively via a closed canonical lookup table.
+ * Unrecognized non-empty strings degrade cleanly to `'other'` so arbitrary external strings never reach logs or Sentry.
+ */
+function resolveProviderLabel(candidates: readonly unknown[]): string | undefined {
+  let hasNonEmptyString = false;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = stripControlChars(candidate);
+    if (normalized.length === 0) continue;
+    hasNonEmptyString = true;
+    const canonical = KNOWN_UPSTREAM_PROVIDERS.get(normalized.toLowerCase());
+    if (canonical !== undefined) return canonical;
+  }
+  return hasNonEmptyString ? UNKNOWN_UPSTREAM_PROVIDER : undefined;
 }
 
 function parseOpaqueIdentifier(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const normalized = stripControlChars(raw);
-  if (normalized.length === 0 || normalized.length > MAX_DIAGNOSTIC_TOKEN_LENGTH) return undefined;
-  if (!OPAQUE_TOKEN_SHAPE.test(normalized) || looksLikeCredentialToken(normalized)) return undefined;
+  if (normalized.length === 0 || normalized.length > MAX_ERROR_CODE_LENGTH) return undefined;
+  if (!ERROR_CODE_SHAPE.test(normalized) || looksLikeCredentialToken(normalized)) return undefined;
   return normalized;
 }
 
@@ -110,7 +184,7 @@ function pickFirst<T>(candidates: readonly unknown[], parse: (raw: unknown) => T
 
 function toSentryOpaqueToken(value: string): string | undefined {
   const normalized = value.replaceAll(' ', '_');
-  return OPAQUE_TOKEN_SHAPE.test(normalized) && !looksLikeCredentialToken(normalized) ? normalized : undefined;
+  return OPAQUE_VALUE.test(normalized) && !looksLikeCredentialToken(normalized) ? normalized : undefined;
 }
 
 function findInErrorChain<T>(
@@ -170,8 +244,8 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
   const parsedBody = parseJsonRecordSafely(apiError.responseBody);
   if (parsedBody) payloads.push(parsedBody);
 
-  let providerName: string | undefined;
-  let provider: string | undefined;
+  const providerNameCandidates: unknown[] = [];
+  const providerCandidates: unknown[] = [];
   let errorCode: string | number | undefined;
   let errorType: string | undefined;
 
@@ -183,16 +257,20 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
         ? root.metadata
         : undefined;
 
-    providerName ??= pickFirst(
-      [metadata?.provider_name, metadata?.providerName, root.provider_name],
-      parseProviderLabel,
-    );
-    provider ??= pickFirst([metadata?.provider, errorObj?.provider, root.provider], parseProviderLabel);
+    providerNameCandidates.push(metadata?.provider_name, metadata?.providerName, root.provider_name);
+    providerCandidates.push(metadata?.provider, errorObj?.provider, root.provider);
     errorCode ??= pickFirst([errorObj?.code, root.code, metadata?.code], parseOpaqueCode);
     errorType ??= pickFirst([errorObj?.type, root.type, errorObj?.status, root.status], parseOpaqueIdentifier);
   }
 
-  const normalizedProvider = provider && provider !== providerName ? provider : undefined;
+  const providerName = resolveProviderLabel(providerNameCandidates);
+  const provider = resolveProviderLabel(providerCandidates);
+  const normalizedProvider =
+    provider !== undefined &&
+    provider !== providerName &&
+    !(providerName !== undefined && provider === UNKNOWN_UPSTREAM_PROVIDER)
+      ? provider
+      : undefined;
   const statusCode = parseStatusCode(apiError.statusCode);
   const isRetryable = typeof apiError.isRetryable === 'boolean' ? apiError.isRetryable : undefined;
 
