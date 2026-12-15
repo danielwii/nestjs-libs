@@ -244,7 +244,14 @@ function bootstrapSentry() {
       // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
       // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
       ...sentryStructureOptions(),
-      integrations: [Sentry.bunRuntimeMetricsIntegration()],
+      // Remove @sentry/core's default Dedupe integration: its process-wide closure retains `previousEvent`
+      // indefinitely with no TTL and drops distinct consecutive incidents sharing class/message/stack
+      // (e.g. Oops.Panic.Database('query') or consecutive LLM fallbacks). Same-instance re-capture is still
+      // prevented by Sentry's core `checkOrSetAlreadyCaught`, while Sentry server-side grouping aggregates issues.
+      integrations: (defaults: Array<{ name: string }>) => [
+        ...defaults.filter((integration) => integration.name !== 'Dedupe'),
+        Sentry.bunRuntimeMetricsIntegration(),
+      ],
     });
 
     sentryLogger.info`${`enabled (errors only, structure only, native bun) server=${serverName ?? 'unknown'} env=${environment}`}`;
