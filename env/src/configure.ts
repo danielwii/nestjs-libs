@@ -675,6 +675,13 @@ export const baseEnvSchema = z.object({
 
 export type BaseEnv = z.infer<typeof baseEnvSchema>;
 
+/** Base-library `@DatabaseField` keys derived from the single schema authority (`baseEnvSchema`). */
+const BASE_DATABASE_FIELD_KEYS: ReadonlySet<string> = new Set(
+  Object.entries(baseEnvSchema.shape)
+    .filter(([, fieldSchema]) => getDatabaseFieldSpec(fieldSchema) !== undefined)
+    .map(([key]) => key),
+);
+
 // 🛡️ 静态编译期类型防卫：确保 baseEnvSchema 的每一个键名都与 AbstractEnvironmentVariables 中的属性对齐，杜绝命名漂移
 export type _AssertBaseEnvKeys<T extends keyof AbstractEnvironmentVariables = keyof BaseEnv> = T;
 export type _AssertBaseEnvCoverage<T extends keyof BaseEnv = SysEnvConfigKey> = T;
@@ -925,6 +932,7 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
       return;
     }
     await AppConfigure.syncFromDB(prisma, this.originalVars, this.vars, { scope: this.options.scope });
+    syncBaseDatabaseFieldsToSysEnv(this.vars as unknown as Record<string, unknown>);
   }
 
   static async syncFromDB<T extends object>(
@@ -1106,6 +1114,19 @@ export function createNoDBConfigure<T extends AbstractEnvironmentVariables>(Envs
 
 export const SysEnv = new AppConfigure(AbstractEnvironmentVariables).vars;
 
+/**
+ * Propagates synced base `@DatabaseField` values from consumer `AppEnvs` / `createEnvConfig().vars`
+ * into the `SysEnv` singleton so `@app/libs` runtime readers observe DB updates without duplicating state.
+ */
+function syncBaseDatabaseFieldsToSysEnv(source: Record<string, unknown>, candidateKeys?: Iterable<string>): void {
+  if (source === (SysEnv as unknown)) return;
+  const target = SysEnv as unknown as Record<string, unknown>;
+  for (const key of candidateKeys ?? BASE_DATABASE_FIELD_KEYS) {
+    if (!BASE_DATABASE_FIELD_KEYS.has(key)) continue;
+    target[key] = Object.hasOwn(source, key) ? source[key] : undefined;
+  }
+}
+
 export interface CreateEnvConfigOptions {
   scope?: string;
   loadDotEnv?: boolean;
@@ -1208,6 +1229,12 @@ export function createEnvConfig<T extends z.ZodRawShape>(
       databaseFields,
       envSourceMap,
       scope: options.scope,
+      onApplied: () => {
+        syncBaseDatabaseFieldsToSysEnv(
+          parsed.data,
+          databaseFields.map((field) => field.key),
+        );
+      },
     }),
   };
 }

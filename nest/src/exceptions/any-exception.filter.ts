@@ -464,20 +464,20 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * - 异常翻译是辅助功能，失败时降级到原始消息
    */
   private getI18nService(): II18nService | null {
-    if (this.i18nServiceRetrieved) {
-      return this.i18nService;
-    }
-
-    this.i18nServiceRetrieved = true;
-
-    // 检查环境变量开关
+    // Check live hot-synced switch before caching/returning so DB flips take effect in both directions.
     if (!SysEnv.I18N_EXCEPTION_ENABLED) {
       return null;
+    }
+
+    if (this.i18nServiceRetrieved) {
+      return this.i18nService;
     }
 
     if (!this.app) {
       return null;
     }
+
+    this.i18nServiceRetrieved = true;
 
     try {
       // 使用字符串 token 获取服务，因为我们不想直接导入具体类

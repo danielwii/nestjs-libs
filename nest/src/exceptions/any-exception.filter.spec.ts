@@ -9,17 +9,18 @@ import {
 } from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
 
-import { SysEnv } from '@app/env';
+import { AbstractEnvironmentVariables, AppConfigure, SysEnv } from '@app/env';
 
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
 import { Oops } from './oops';
 
-import { afterEach, describe, expect, it, mock } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { status as GrpcStatus } from '@grpc/grpc-js';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
 import { ZodError } from 'zod';
 
@@ -435,7 +436,10 @@ describe('AnyExceptionFilter', () => {
       await filter.catch(new TypeError("Cannot read properties of undefined (reading 'trim')"), host);
 
       expect(response.status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
-      expect(response._body).toEqual({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal server error' });
+      expect(response._body).toEqual({
+        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+        message: 'Internal server error',
+      });
     });
 
     it('unknown Error 即使伪造 status 也仍为 500 + Sentry', async () => {
@@ -448,7 +452,10 @@ describe('AnyExceptionFilter', () => {
       await scopedFilter.catch(exception, host);
 
       expect(response.status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
-      expect(response._body).toEqual({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal server error' });
+      expect(response._body).toEqual({
+        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+        message: 'Internal server error',
+      });
       expect(captureExceptionBySentry).toHaveBeenCalledTimes(1);
       expect(captureExceptionBySentry).toHaveBeenCalledWith(exception, host);
     });
@@ -984,5 +991,117 @@ describe('AnyExceptionFilter: rpc host', () => {
     // 对着真 grpc-js 的 enum 断言：过滤器本体为了不引入 runtime 依赖而硬编码了 13，
     // 这条测试保证它不会与上游漂移（spec 可以自由用 devDependency）。
     expect(emitted).toMatchObject({ code: GrpcStatus.INTERNAL });
+  });
+});
+
+// ==================== I18n DB 热同步双向切换回归 ====================
+
+describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
+  it('re-checks SysEnv.I18N_EXCEPTION_ENABLED after initial false and responds to AppConfigure.sync true/false flips', async () => {
+    const savedEnabled = SysEnv.I18N_EXCEPTION_ENABLED;
+    const savedProc = process.env.I18N_EXCEPTION_ENABLED;
+    delete process.env.I18N_EXCEPTION_ENABLED;
+    const originalPwd = process.env.PWD;
+    const isolatedPwd = mkdtempSync(join(tmpdir(), 'any-exception-i18n-'));
+    process.env.PWD = isolatedPwd;
+
+    try {
+      SysEnv.I18N_EXCEPTION_ENABLED = false;
+      class ConsumerEnvs extends AbstractEnvironmentVariables {}
+      const appConfig = new AppConfigure(ConsumerEnvs, { scope: 'calo-server' });
+
+      const translateErrorMessage = mock(({ sourceMessage }: { sourceMessage: string }) =>
+        Promise.resolve(`[translated] ${sourceMessage}`),
+      );
+      const app = {
+        get: mock(() => ({ translateErrorMessage })),
+      };
+      const filter = new AnyExceptionFilter(app as never);
+      const makeException = () =>
+        new Oops({
+          errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+          oopsCode: 'GN01',
+          userMessage: 'raw message',
+        });
+
+      // 1. Pre-sync default (false): returns raw message and does not latch i18nServiceRetrieved=true
+      const host1 = createHttpHost();
+      await filter.catch(makeException(), host1.host);
+      expect(getResponseBody(host1.response).message).toBe('raw message');
+      expect(app.get).not.toHaveBeenCalled();
+
+      // 2. DB sync sets I18N_EXCEPTION_ENABLED='true': filter resolves I18nService and translates
+      const dbRows = [
+        {
+          key: 'I18N_EXCEPTION_ENABLED',
+          scope: 'shared',
+          value: 'true',
+          defaultValue: 'false',
+          format: 'boolean',
+          description: 'i18n switch',
+          deprecatedAt: null,
+          createdBy: 'calo-server',
+        },
+      ];
+      const mockPrisma = {
+        sysAppSetting: {
+          findMany: mock(() => Promise.resolve(dbRows)),
+          createMany: mock(() => Promise.resolve({ count: 0 })),
+          updateMany: mock(() => Promise.resolve({ count: 0 })),
+          findUnique: mock(() => Promise.resolve(dbRows[0] ?? null)),
+          create: mock(() => Promise.resolve({})),
+          update: mock(() => Promise.resolve({})),
+        },
+      };
+      await appConfig.sync(mockPrisma as never);
+      expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
+
+      const host2 = createHttpHost();
+      await filter.catch(makeException(), host2.host);
+      expect(app.get).toHaveBeenCalledTimes(1);
+      expect(getResponseBody(host2.response).message).toBe('[translated] raw message');
+
+      // 3. DB sync flips I18N_EXCEPTION_ENABLED back to 'false': immediately returns raw message without throwing or extra app.get
+      dbRows[0]!.value = 'false';
+      await appConfig.sync(mockPrisma as never);
+      expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(false);
+
+      const host3 = createHttpHost();
+      await filter.catch(makeException(), host3.host);
+      expect(app.get).toHaveBeenCalledTimes(1);
+      expect(getResponseBody(host3.response).message).toBe('raw message');
+    } finally {
+      SysEnv.I18N_EXCEPTION_ENABLED = savedEnabled;
+      if (savedProc === undefined) delete process.env.I18N_EXCEPTION_ENABLED;
+      else process.env.I18N_EXCEPTION_ENABLED = savedProc;
+      if (originalPwd === undefined) delete process.env.PWD;
+      else process.env.PWD = originalPwd;
+      rmSync(isolatedPwd, { recursive: true, force: true });
+    }
+  });
+
+  it('degrades to raw message and caches lookup failure once when app.get throws', async () => {
+    SysEnv.I18N_EXCEPTION_ENABLED = true;
+    const app = {
+      get: mock(() => {
+        throw new Error('UnknownElementException: I18nService');
+      }),
+    };
+    const filter = new AnyExceptionFilter(app as never);
+    const exception = new Oops({
+      errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+      oopsCode: 'GN01',
+      userMessage: 'fallback raw',
+    });
+
+    const host1 = createHttpHost();
+    await filter.catch(exception, host1.host);
+    expect(getResponseBody(host1.response).message).toBe('fallback raw');
+    expect(app.get).toHaveBeenCalledTimes(1);
+
+    const host2 = createHttpHost();
+    await filter.catch(exception, host2.host);
+    expect(getResponseBody(host2.response).message).toBe('fallback raw');
+    expect(app.get).toHaveBeenCalledTimes(1);
   });
 });
