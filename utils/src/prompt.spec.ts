@@ -263,6 +263,33 @@ describe('PromptBuilder', () => {
     expect(rendered).not.toContain('Standing language request');
   });
 
+  it('explicit languagePolicy: dialogue without language/standing still renders <language>; omitting all renders none', () => {
+    const fromExplicit = PromptBuilder.from({
+      id: 'explicit-dialogue',
+      role: 'Assistant',
+      objective: 'Reply',
+      languagePolicy: 'dialogue',
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    expect(fromExplicit).toContain('<language priority="critical">');
+    expect(fromExplicit).toContain("Reply in the dominant language of the user's current message:");
+    expect(fromExplicit).not.toContain('Preferred response language');
+
+    const fluentExplicit = new PromptBuilder('explicit-dialogue', '1.0')
+      .role('Assistant')
+      .objective('Reply')
+      .language(undefined, 'dialogue')
+      .build()
+      .compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    expect(fluentExplicit).toBe(fromExplicit);
+
+    const omittedAll = PromptBuilder.from({
+      id: 'omitted-language',
+      role: 'Classifier',
+      objective: 'Classify',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(omittedAll).not.toContain('<language');
+  });
+
   it('renderStandingLanguagePreference 产出 canonical passage', () => {
     expect(renderStandingLanguagePreference('English')).toBe(
       'The user explicitly asked you to speak English with them — treat this as a standing request.',
