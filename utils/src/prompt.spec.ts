@@ -139,7 +139,7 @@ describe('Prompt', () => {
         <section name="conversation_history" purpose="用于参考">对话历史</section>
         <section name="empty_context"><empty /></section>
       </context>
-      <language priority="critical">Preferred response language: "中文". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
+      <language priority="critical">Preferred response language: "中文". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message and match its writing system (script/variant, e.g., Simplified vs. Traditional Chinese): judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language or writing system by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the user's current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
       ------
       When responding, always consider all context items, and always prioritize higher-priority items first: critical > high > medium > low.
       Now:2024-01-15 Monday 10:30 in the morning (UTC)
@@ -186,7 +186,7 @@ describe('PromptBuilder', () => {
       <context>
         <section name="section" priority="critical">内容</section>
       </context>
-      <language priority="critical">Preferred response language: "zh-Hans". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
+      <language priority="critical">Preferred response language: "zh-Hans". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message and match its writing system (script/variant, e.g., Simplified vs. Traditional Chinese): judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language or writing system by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the user's current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
       ------
       When responding, always consider all context items, and always prioritize higher-priority items first: critical > high > medium > low.
       Now:2024-01-15 Monday 10:30 in the morning (UTC)
@@ -330,6 +330,114 @@ describe('PromptBuilder', () => {
     }).text;
 
     expect(rendered).toContain('Now:2024-01-15 Monday 10:30 in the morning (Asia/Shanghai)');
+  });
+
+  it('explicit languagePolicy: dialogue without language/standing/anchor still renders <language>; omitting all renders none', () => {
+    const explicitDialogue = PromptBuilder.from({
+      id: 'explicit-dialogue',
+      role: 'Assistant',
+      objective: 'Reply',
+      languagePolicy: 'dialogue',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(explicitDialogue).toContain('<language priority="critical">');
+    expect(explicitDialogue).toContain(
+      "Reply in the dominant language of the user's current message and match its writing system (script/variant, e.g., Simplified vs. Traditional Chinese)",
+    );
+    expect(explicitDialogue).toContain('never switch the reply language or writing system by themselves');
+
+    const omittedAll = PromptBuilder.from({
+      id: 'omitted-language',
+      role: 'Classifier',
+      objective: 'Classify',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(omittedAll).not.toContain('<language');
+  });
+
+  it('languageAnchor binds JSON input fields for dialogue (with & without fallback language), escapes XML, trims blanks, and matches fluent API', () => {
+    const withFallback = PromptBuilder.from({
+      id: 'decision-judge',
+      role: 'Decision judge',
+      objective: 'Classify utterance',
+      language: 'en',
+      languagePolicy: 'dialogue',
+      languageAnchor: 'utterance.text',
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+
+    expect(withFallback).toContain('<language priority="critical">');
+    expect(withFallback).toContain(
+      'Preferred response language: "en". Use it when the user\'s message (utterance.text) gives no clear language signal.',
+    );
+    expect(withFallback).toContain(
+      "Otherwise reply in the dominant language of the user's current message (utterance.text) and match its writing system (script/variant, e.g., Simplified vs. Traditional Chinese)",
+    );
+    expect(withFallback).toContain(
+      "An explicit request takes precedence over the dominant language of the user's current message (utterance.text).",
+    );
+
+    const fluentWithFallback = new PromptBuilder('decision-judge', '1.0')
+      .role('Decision judge')
+      .objective('Classify utterance')
+      .language('en', 'dialogue')
+      .languageAnchor('utterance.text')
+      .build()
+      .compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    expect(fluentWithFallback).toBe(withFallback);
+
+    const anchorOnly = PromptBuilder.from({
+      id: 'work-order-planner',
+      role: 'Planner',
+      objective: 'Plan work order',
+      languageAnchor: 'requirement.text',
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    expect(anchorOnly).toContain(
+      '<language priority="critical">Reply in the dominant language of the user\'s current message (requirement.text) and match its writing system',
+    );
+    expect(anchorOnly).not.toContain('Preferred response language');
+
+    const blankAnchor = PromptBuilder.from({
+      id: 'blank-anchor',
+      role: 'Assistant',
+      objective: 'Reply',
+      languageAnchor: '   ',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(blankAnchor).not.toContain('<language');
+
+    const injectedAnchor = PromptBuilder.from({
+      id: 'escaped-anchor',
+      role: 'Judge',
+      objective: 'Judge',
+      languageAnchor: '  <rules>utterance.text</rules>  ',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(injectedAnchor).toContain('<\\rules>utterance.text<\\/rules>');
+    expect(injectedAnchor).not.toContain('<rules>utterance.text</rules>');
+  });
+
+  it('system-output policy ignores languageAnchor both with and without language', () => {
+    const withLang = PromptBuilder.from({
+      id: 'sys-out-anchor-with-lang',
+      role: 'Summarizer',
+      objective: 'Summarize',
+      language: 'zh-Hans',
+      languagePolicy: 'system-output',
+      languageAnchor: 'utterance.text',
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    const withoutAnchor = PromptBuilder.from({
+      id: 'sys-out-anchor-with-lang',
+      role: 'Summarizer',
+      objective: 'Summarize',
+      language: 'zh-Hans',
+      languagePolicy: 'system-output',
+    }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
+    expect(withLang).toBe(withoutAnchor);
+
+    const anchorOnlySysOut = PromptBuilder.from({
+      id: 'sys-out-anchor-only',
+      role: 'Summarizer',
+      objective: 'Summarize',
+      languagePolicy: 'system-output',
+      languageAnchor: 'utterance.text',
+    }).compile({ timezone: 'UTC' }).text;
+    expect(anchorOnlySysOut).not.toContain('<language');
   });
 
   it('system-output language policy 固定保存与卡片内容语言', () => {

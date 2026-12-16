@@ -106,6 +106,12 @@ export interface PromptData {
    * libs never parses or rewrites it. Absent → byte-identical render.
    */
   languageStanding?: string;
+  /**
+   * Optional field/location anchor for structured or JSON inputs under `dialogue`
+   * policy (e.g. `'utterance.text'`, `'requirement.text'`), telling the model which
+   * field carries the user's current message. Ignored under `'system-output'`.
+   */
+  languageAnchor?: string;
   /** 最终约束文本，插在 </context> 之后、footer 之前（U-shaped attention 尾部高权重区） */
   epilogue?: string;
 }
@@ -407,28 +413,31 @@ class XmlPrompt implements Prompt {
     const tonePart = this.data.tone ? `<tone>${this.data.tone}</tone>` : '';
     const audiencePart = this.data.audience ? `<audience>${this.data.audience}</audience>` : '';
     const outputPart = this.data.output ? `<output priority="high">${this.data.output}</output>` : '';
-    const languageInstruction =
-      this.data.languagePolicy === 'system-output'
-        ? `System output language: "${this.data.language}". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.`
-        : this.data.language
-          ? `Preferred response language: "${this.data.language}". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`
-          : `Reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`;
+    const isSystemOutput = this.data.languagePolicy === 'system-output';
+    const normalizedAnchor = this.data.languageAnchor?.trim() ?? '';
+    const languageInstruction = isSystemOutput
+      ? `System output language: "${this.data.language}". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.`
+      : buildDialogueLanguageInstruction(
+          this.data.language,
+          normalizedAnchor.length > 0 ? normalizedAnchor : undefined,
+        );
     // standing 与 language 是独立两层: 任一层存在即渲染 <language> 块, 只组合存在的部分
     const standingPart =
-      this.data.languageStanding && this.data.languagePolicy !== 'system-output'
+      this.data.languageStanding && !isSystemOutput
         ? `Standing language request (it takes precedence over the dominant language of the current message${this.data.language ? ' and over the configured fallback above' : ''}, and stays in effect until the user makes a new explicit request): ${this.data.languageStanding}`
         : '';
-    const isDialogue = this.data.languagePolicy !== 'system-output';
-    const includeInstruction = Boolean(this.data.language) || (isDialogue && Boolean(standingPart));
+    const includeInstruction =
+      Boolean(this.data.language) ||
+      (!isSystemOutput &&
+        (this.data.languagePolicy === 'dialogue' || Boolean(standingPart) || normalizedAnchor.length > 0));
     // 顺序: 有 configured 时指令在前(standing 引用的 "configured fallback above" 才成立);
-    // standing-only 时 standing 在前
+    // standing-only / explicit dialogue / anchor-only 时 standing 在前
     const languageParts = this.data.language
       ? [includeInstruction ? languageInstruction : '', standingPart]
       : [standingPart, includeInstruction ? languageInstruction : ''];
-    const languagePart =
-      this.data.language || (isDialogue && standingPart)
-        ? `<language priority="critical">${languageParts.filter(Boolean).join(' ')}</language>`
-        : '';
+    const languagePart = includeInstruction
+      ? `<language priority="critical">${languageParts.filter(Boolean).join(' ')}</language>`
+      : '';
 
     const instructionsPart = this.data.instructions.length
       ? `<instructions priority="high">\n${this.data.instructions
@@ -519,6 +528,18 @@ class XmlPrompt implements Prompt {
   }
 }
 
+// ==================== Dialogue Language Helper ====================
+
+function buildDialogueLanguageInstruction(fallbackLanguage: string | undefined, anchor: string | undefined): string {
+  const safeAnchor = anchor ? escapePromptStructure(anchor) : '';
+  const fallbackTarget = safeAnchor ? `the user's message (${safeAnchor})` : "the user's message";
+  const subject = safeAnchor ? `the user's current message (${safeAnchor})` : "the user's current message";
+  const ruleBody = `in the dominant language of ${subject} and match its writing system (script/variant, e.g., Simplified vs. Traditional Chinese): judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language or writing system by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of ${subject}. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`;
+  return fallbackLanguage
+    ? `Preferred response language: "${fallbackLanguage}". Use it when ${fallbackTarget} gives no clear language signal. Otherwise reply ${ruleBody}`
+    : `Reply ${ruleBody}`;
+}
+
 // ==================== PromptBuilder ====================
 
 /**
@@ -542,6 +563,8 @@ export interface PromptConfig {
   languagePolicy?: PromptLanguagePolicy;
   /** Standing language passage (see PromptData.languageStanding). Rendered verbatim into the <language> block. */
   languageStanding?: string;
+  /** Optional field/location anchor for structured/JSON inputs under dialogue policy (e.g. 'utterance.text'). */
+  languageAnchor?: string;
   /** 最终约束文本，插在 </context> 之后、footer 之前（U-shaped attention 尾部高权重区） */
   epilogue?: string;
 }
@@ -583,6 +606,7 @@ export class PromptBuilder {
   private _language?: string;
   private _languagePolicy?: PromptLanguagePolicy;
   private _languageStanding?: string;
+  private _languageAnchor?: string;
   private _epilogue?: string;
 
   constructor(id: string, version: string = '1.0') {
@@ -604,6 +628,7 @@ export class PromptBuilder {
     if (config.audience) builder.audience(config.audience);
     if (config.language || config.languagePolicy) builder.language(config.language, config.languagePolicy);
     if (config.languageStanding) builder.languageStanding(config.languageStanding);
+    if (config.languageAnchor !== undefined) builder.languageAnchor(config.languageAnchor);
 
     // instructions: string | string[]
     if (config.instructions) {
@@ -713,6 +738,11 @@ export class PromptBuilder {
     return this;
   }
 
+  languageAnchor(anchor: string): this {
+    this._languageAnchor = anchor;
+    return this;
+  }
+
   output(text: string): this {
     this._output = text;
     return this;
@@ -749,6 +779,7 @@ export class PromptBuilder {
       language: this._language,
       languagePolicy: this._languagePolicy,
       languageStanding: this._languageStanding,
+      languageAnchor: this._languageAnchor,
       epilogue: this._epilogue,
     };
 
