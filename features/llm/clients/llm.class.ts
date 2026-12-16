@@ -728,7 +728,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
         stepMessages,
         `${context.id}:prepareStep`,
       );
-      safe.instructions = resolvedStepInstructions.length === 0 ? undefined : resolvedStepInstructions;
+      safe.instructions = resolvedStepInstructions.length === 0 ? [] : resolvedStepInstructions;
       activePerTurnNow = isPerTurnNowInstructions(rawStepInstructions);
     } else if (activePerTurnNow && !messagesContainNowTag(stepMessages)) {
       throw Oops.Panic.Invariant(
