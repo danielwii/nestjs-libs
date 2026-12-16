@@ -252,5 +252,8 @@
   },
   "volta": {
     "node": "24.20.0"
+  },
+  "overrides": {
+    "@opentelemetry/api": "1.9.1"
   }
 }
