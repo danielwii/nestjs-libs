@@ -419,16 +419,16 @@ class XmlPrompt implements Prompt {
         ? `Standing language request (it takes precedence over the dominant language of the current message${this.data.language ? ' and over the configured fallback above' : ''}, and stays in effect until the user makes a new explicit request): ${this.data.languageStanding}`
         : '';
     const isDialogue = this.data.languagePolicy !== 'system-output';
-    const includeInstruction = Boolean(this.data.language) || (isDialogue && Boolean(standingPart));
+    const includeInstruction =
+      Boolean(this.data.language) || this.data.languagePolicy === 'dialogue' || (isDialogue && Boolean(standingPart));
     // 顺序: 有 configured 时指令在前(standing 引用的 "configured fallback above" 才成立);
-    // standing-only 时 standing 在前
+    // standing-only / explicit-dialogue 时 standing 在前
     const languageParts = this.data.language
       ? [includeInstruction ? languageInstruction : '', standingPart]
       : [standingPart, includeInstruction ? languageInstruction : ''];
-    const languagePart =
-      this.data.language || (isDialogue && standingPart)
-        ? `<language priority="critical">${languageParts.filter(Boolean).join(' ')}</language>`
-        : '';
+    const languagePart = includeInstruction
+      ? `<language priority="critical">${languageParts.filter(Boolean).join(' ')}</language>`
+      : '';
 
     const instructionsPart = this.data.instructions.length
       ? `<instructions priority="high">\n${this.data.instructions
