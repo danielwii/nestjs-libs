@@ -540,6 +540,7 @@ function isPerTurnNowInstructions(instructions: CompiledInstructions): boolean {
  * system a reusable cache entry across turns. Other providers get the plain string.
  */
 function cachedInstructions(modelKey: LLMModelKey, instructionsText: string) {
+  if (instructionsText.length === 0) return undefined;
   if (getProvider(modelKey) !== 'openrouter') return instructionsText;
   return {
     role: 'system' as const,
@@ -722,7 +723,12 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const stepMessages = (safe.messages as Message[] | undefined) ?? options.messages;
     if (safe.instructions !== undefined) {
       const rawStepInstructions = safe.instructions as CompiledInstructions;
-      safe.instructions = resolveInstructionsText(rawStepInstructions, stepMessages, `${context.id}:prepareStep`);
+      const resolvedStepInstructions = resolveInstructionsText(
+        rawStepInstructions,
+        stepMessages,
+        `${context.id}:prepareStep`,
+      );
+      safe.instructions = resolvedStepInstructions.length === 0 ? [] : resolvedStepInstructions;
       activePerTurnNow = isPerTurnNowInstructions(rawStepInstructions);
     } else if (activePerTurnNow && !messagesContainNowTag(stepMessages)) {
       throw Oops.Panic.Invariant(
@@ -1356,7 +1362,7 @@ export class LLM {
       const result = await generateText({
         model: languageModel,
         output: Output.object({ schema }),
-        instructions,
+        instructions: instructions?.length ? instructions : undefined,
         messages,
         allowSystemInMessages: allowsSystemInMessages(modelKey as LLMModelKey),
       });
@@ -1379,7 +1385,7 @@ export class LLM {
       const toolChoice: ToolChoice<typeof tools> = { type: 'tool', toolName: tName };
       const result = await generateText({
         model: languageModel,
-        instructions,
+        instructions: instructions?.length ? instructions : undefined,
         messages,
         tools,
         toolChoice,

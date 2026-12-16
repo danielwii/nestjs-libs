@@ -838,4 +838,119 @@ describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () 
     expect(capturedRequests).toHaveLength(1);
     expect(JSON.stringify(capturedRequests[0]!.body.messages)).toContain('System instructions.');
   });
+
+  it('omits empty system instructions from outbound OpenRouter request while keeping non-empty cache_control', async () => {
+    await LLM.generateText({
+      id: 'i18n-translate-empty',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: statelessInstructions({ id: 'i18n-translate', text: '' }),
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+    });
+    expect(capturedRequests).toHaveLength(1);
+    const emptyMsgs = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(emptyMsgs.some((m) => m.role === 'system')).toBe(false);
+    expect(emptyMsgs).toEqual([{ role: 'user', content: 'Hello' }]);
+
+    capturedRequests = [];
+    await LLM.generateText({
+      id: 'i18n-translate-nonempty',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: statelessInstructions({ id: 'i18n-translate', text: 'Translate.' }),
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+    });
+    expect(capturedRequests).toHaveLength(1);
+    const nonEmptyMsgs = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(nonEmptyMsgs.some((m) => m.role === 'system')).toBe(true);
+    expect(JSON.stringify(nonEmptyMsgs)).toContain('cache_control');
+    expect(JSON.stringify(nonEmptyMsgs)).toContain('ephemeral');
+  });
+
+  it('clears inherited outer instructions when prepareStep explicitly returns empty statelessInstructions', async () => {
+    const outer = statelessInstructions({ id: 'outer-system', text: 'Outer system.' });
+    const cleared = statelessInstructions({ id: 'clear-step', text: '' });
+
+    // Case 1: step 0 overrides non-empty outer instructions with empty statelessInstructions -> 0 system messages
+    await LLM.generateText({
+      id: 'prepare-step-clear-step0',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: outer,
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+      ai: {
+        prepareStep: () => ({ instructions: cleared }),
+      },
+    });
+    expect(capturedRequests).toHaveLength(1);
+    const step0ClearMsgs = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(step0ClearMsgs.some((m) => m.role === 'system')).toBe(false);
+    expect(JSON.stringify(step0ClearMsgs)).not.toContain('Outer system.');
+
+    // Case 2: multi-step tool loop — step 0 sends outer, step 1 explicitly clears, step 2 omits override -> stays cleared
+    capturedRequests = [];
+    const lookupTool = tool({
+      description: 'Lookup value',
+      inputSchema: z.object({ q: z.string() }),
+      execute: async ({ q }) => ({ q }),
+    });
+    mockResponder = (idx) => {
+      if (idx < 2) {
+        return new Response(
+          JSON.stringify({
+            id: `chatcmpl-clear-${idx}`,
+            object: 'chat.completion',
+            created: 0,
+            model: 'fixture-model',
+            choices: [
+              {
+                index: 0,
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: `call-${idx}`,
+                      type: 'function',
+                      function: { name: 'lookup', arguments: '{"q":"ok"}' },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return openRouterJson('done');
+    };
+
+    await LLM.generateText({
+      id: 'prepare-step-clear-multistep',
+      model: 'openrouter:gemini-3-flash-preview',
+      instructions: outer,
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxRetries: 0,
+      ai: {
+        tools: { lookup: lookupTool },
+        stopWhen: stepCountIs(3),
+        prepareStep: ({ stepNumber }) => {
+          if (stepNumber === 1) return { instructions: cleared };
+          return { instructions: undefined };
+        },
+      },
+    });
+    expect(capturedRequests).toHaveLength(3);
+    const msgsStep0 = capturedRequests[0]!.body.messages as Array<{ role: string; content: unknown }>;
+    const msgsStep1 = capturedRequests[1]!.body.messages as Array<{ role: string; content: unknown }>;
+    const msgsStep2 = capturedRequests[2]!.body.messages as Array<{ role: string; content: unknown }>;
+    expect(msgsStep0.some((m) => m.role === 'system')).toBe(true);
+    expect(JSON.stringify(msgsStep0)).toContain('Outer system.');
+    expect(msgsStep1.some((m) => m.role === 'system')).toBe(false);
+    expect(JSON.stringify(msgsStep1)).not.toContain('Outer system.');
+    expect(msgsStep2.some((m) => m.role === 'system')).toBe(false);
+    expect(JSON.stringify(msgsStep2)).not.toContain('Outer system.');
+  });
 });
