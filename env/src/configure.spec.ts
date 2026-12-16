@@ -1,4 +1,13 @@
-import { AbstractEnvironmentVariables, AppConfigure, coerceBoolean, coerceNumber, DatabaseField } from './configure';
+import {
+  AbstractEnvironmentVariables,
+  AppConfigure,
+  baseEnvSchema,
+  coerceBoolean,
+  coerceNumber,
+  createEnvConfig,
+  DatabaseField,
+  SysEnv,
+} from './configure';
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import { z } from 'zod';
@@ -1653,6 +1662,263 @@ describe('AppConfigure', () => {
       expect(schema.parse('')).toBe(42);
       expect(schema.parse('  ')).toBe(42);
       expect(schema.parse(undefined)).toBe(42);
+    });
+  });
+
+  describe('SysEnv DB hot-sync unification', () => {
+    function snapshotSysEnvDbFields() {
+      return {
+        API_KEY: SysEnv.API_KEY,
+        AI_LLM_TIMEOUT_MS: SysEnv.AI_LLM_TIMEOUT_MS,
+        AI_LLM_MAX_RETRIES: SysEnv.AI_LLM_MAX_RETRIES,
+        LLM_FETCH_VERBOSE: SysEnv.LLM_FETCH_VERBOSE,
+        PRISMA_TRANSACTION_TIMEOUT: SysEnv.PRISMA_TRANSACTION_TIMEOUT,
+        I18N_EXCEPTION_ENABLED: SysEnv.I18N_EXCEPTION_ENABLED,
+      };
+    }
+
+    function restoreSysEnvDbFields(snapshot: ReturnType<typeof snapshotSysEnvDbFields>) {
+      const target = SysEnv as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(snapshot)) {
+        target[key] = value;
+      }
+    }
+
+    function buildStatefulDbMock(
+      rows: Array<
+        Partial<{
+          key: string;
+          scope: string;
+          value: unknown;
+          defaultValue: string | null;
+          format: string;
+          description: string | null;
+          deprecatedAt: Date | null;
+          createdBy: string | null;
+        }>
+      >,
+    ) {
+      return {
+        sysAppSetting: {
+          findMany: mock(() => Promise.resolve(rows)),
+          createMany: mock(() => Promise.resolve({ count: 0 })),
+          updateMany: mock(() => Promise.resolve({ count: 0 })),
+          findUnique: mock((args: { where?: { scope_key?: { scope: string; key: string } } }) => {
+            const { scope, key } = args.where?.scope_key ?? {};
+            const row = rows.find((r) => r.key === key && r.scope === scope);
+            return Promise.resolve(row ?? null);
+          }),
+          create: mock(() => Promise.resolve({})),
+          update: mock(() => Promise.resolve({})),
+        },
+      };
+    }
+
+    it('AppConfigure.sync propagates all 6 base @DatabaseField values to both vars and SysEnv and supports bidirectional toggles', async () => {
+      const savedSysEnv = snapshotSysEnvDbFields();
+      const savedKeys = [
+        'API_KEY',
+        'AI_LLM_TIMEOUT_MS',
+        'AI_LLM_MAX_RETRIES',
+        'LLM_FETCH_VERBOSE',
+        'PRISMA_TRANSACTION_TIMEOUT',
+        'I18N_EXCEPTION_ENABLED',
+      ] as const;
+      const savedProcEnv = new Map(savedKeys.map((k) => [k, process.env[k]]));
+      for (const key of savedKeys) delete process.env[key];
+
+      const originalPwd = process.env.PWD;
+      const isolatedPwd = fs.mkdtempSync(path.join(os.tmpdir(), 'sysenv-sync-app-'));
+      process.env.PWD = isolatedPwd;
+
+      try {
+        class ConsumerEnvs extends AbstractEnvironmentVariables {}
+        const appConfig = new AppConfigure(ConsumerEnvs, { scope: 'calo-server' });
+        const dbRows: Array<Record<string, unknown>> = [
+          {
+            key: 'API_KEY',
+            scope: 'shared',
+            value: 'db-api-key',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+          {
+            key: 'AI_LLM_TIMEOUT_MS',
+            scope: 'shared',
+            value: '45000',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+          {
+            key: 'AI_LLM_MAX_RETRIES',
+            scope: 'shared',
+            value: '5',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+          {
+            key: 'LLM_FETCH_VERBOSE',
+            scope: 'shared',
+            value: 'true',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+          {
+            key: 'PRISMA_TRANSACTION_TIMEOUT',
+            scope: 'shared',
+            value: '18000',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+          {
+            key: 'I18N_EXCEPTION_ENABLED',
+            scope: 'shared',
+            value: 'true',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'calo-server',
+          },
+        ];
+        const prisma = buildStatefulDbMock(dbRows);
+
+        await appConfig.sync(prisma as never);
+
+        expect(appConfig.vars.API_KEY).toBe('db-api-key');
+        expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(45_000);
+        expect(appConfig.vars.AI_LLM_MAX_RETRIES).toBe(5);
+        expect(appConfig.vars.LLM_FETCH_VERBOSE).toBe(true);
+        expect(appConfig.vars.PRISMA_TRANSACTION_TIMEOUT).toBe(18_000);
+        expect(appConfig.vars.I18N_EXCEPTION_ENABLED).toBe(true);
+
+        expect(SysEnv.API_KEY).toBe('db-api-key');
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(45_000);
+        expect(SysEnv.AI_LLM_MAX_RETRIES).toBe(5);
+        expect(SysEnv.LLM_FETCH_VERBOSE).toBe(true);
+        expect(SysEnv.PRISMA_TRANSACTION_TIMEOUT).toBe(18_000);
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
+
+        // Toggle boolean off and push an invalid timeout (min 30_000): valid toggle flips SysEnv, invalid is rejected
+        dbRows.find((r) => r.key === 'I18N_EXCEPTION_ENABLED')!.value = 'false';
+        dbRows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '500';
+        await appConfig.sync(prisma as never);
+
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(false);
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(45_000);
+      } finally {
+        restoreSysEnvDbFields(savedSysEnv);
+        for (const [k, v] of savedProcEnv) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        if (originalPwd === undefined) delete process.env.PWD;
+        else process.env.PWD = originalPwd;
+        fs.rmSync(isolatedPwd, { recursive: true, force: true });
+      }
+    });
+
+    it('createEnvConfig.sync propagates base DB fields to SysEnv on success and leaves SysEnv untouched on validation failure', async () => {
+      const savedSysEnv = snapshotSysEnvDbFields();
+      const savedKeys = [
+        'API_KEY',
+        'AI_LLM_TIMEOUT_MS',
+        'AI_LLM_MAX_RETRIES',
+        'LLM_FETCH_VERBOSE',
+        'PRISMA_TRANSACTION_TIMEOUT',
+        'I18N_EXCEPTION_ENABLED',
+      ] as const;
+      const savedProcEnv = new Map(savedKeys.map((k) => [k, process.env[k]]));
+      for (const key of savedKeys) delete process.env[key];
+
+      try {
+        const schema = baseEnvSchema.extend({});
+        const envConfig = createEnvConfig(schema, { scope: 'calo-schema-app', loadDotEnv: false });
+        const dbRows: Array<Record<string, unknown>> = [
+          {
+            key: 'API_KEY',
+            scope: 'shared',
+            value: 'schema-db-key',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+          {
+            key: 'AI_LLM_TIMEOUT_MS',
+            scope: 'shared',
+            value: '60000',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+          {
+            key: 'AI_LLM_MAX_RETRIES',
+            scope: 'shared',
+            value: '3',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+          {
+            key: 'LLM_FETCH_VERBOSE',
+            scope: 'shared',
+            value: 'true',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+          {
+            key: 'PRISMA_TRANSACTION_TIMEOUT',
+            scope: 'shared',
+            value: '22000',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+          {
+            key: 'I18N_EXCEPTION_ENABLED',
+            scope: 'shared',
+            value: 'true',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'calo-schema-app',
+          },
+        ];
+        const prisma = buildStatefulDbMock(dbRows);
+
+        const first = await envConfig.sync(prisma as never);
+        expect(first.isOk()).toBe(true);
+        expect(SysEnv.API_KEY).toBe('schema-db-key');
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(60_000);
+        expect(SysEnv.AI_LLM_MAX_RETRIES).toBe(3);
+        expect(SysEnv.LLM_FETCH_VERBOSE).toBe(true);
+        expect(SysEnv.PRISMA_TRANSACTION_TIMEOUT).toBe(22_000);
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
+
+        // Removing optional API_KEY from DB clears it on next sync back to undefined
+        const apiKeyIdx = dbRows.findIndex((r) => r.key === 'API_KEY');
+        dbRows.splice(apiKeyIdx, 1);
+        const second = await envConfig.sync(prisma as never);
+        expect(second.isOk()).toBe(true);
+        expect(SysEnv.API_KEY).toBeUndefined();
+
+        // Whole-snapshot rejection preserves previous SysEnv values
+        dbRows.find((r) => r.key === 'I18N_EXCEPTION_ENABLED')!.value = 'false';
+        dbRows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '100';
+        const invalid = await envConfig.sync(prisma as never);
+        expect(invalid.isErr()).toBe(true);
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(60_000);
+      } finally {
+        restoreSysEnvDbFields(savedSysEnv);
+        for (const [k, v] of savedProcEnv) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
     });
   });
 });

@@ -33,6 +33,7 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
     databaseFields: readonly { key: string; spec: DatabaseFieldSpec }[];
     envSourceMap: Map<string, string>;
     scope?: string;
+    onApplied?: () => void;
   },
 ): SchemaConfigSync {
   const baseline = new Map(Object.entries(structuredClone(config.vars)));
@@ -116,6 +117,7 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
         if (!Object.hasOwn(next, key)) Reflect.deleteProperty(active, key);
       }
       Object.assign(active, next);
+      config.onApplied?.();
       config.envSourceMap.clear();
       for (const [key, source] of sources) config.envSourceMap.set(key, source);
       return ok({ changedKeys });
