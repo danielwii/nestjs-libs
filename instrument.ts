@@ -194,6 +194,7 @@ function createLangfuseProcessor(): unknown | null {
     const span = otelSpan as {
       instrumentationScope?: { name?: string };
       name?: string;
+      ended?: boolean;
       attributes?: Record<string, unknown>;
       spanContext?: () => { traceId?: string };
       _spanContext?: { traceId?: string };
@@ -202,7 +203,8 @@ function createLangfuseProcessor(): unknown | null {
     const spanName = span.name ?? 'unknown';
     const traceId = span.spanContext?.()?.traceId ?? span._spanContext?.traceId ?? ''; // eslint-disable-line @typescript-eslint/no-unnecessary-condition -- runtime shape varies
     const shouldExport = isDefaultLangfuseLlmScope(scope) || (fullStack && isFullStackExtraScope(scope));
-    if (shouldExport) {
+    // @langfuse/otel v5+ also evaluates shouldExportSpan in onStart() before trace attributes are attached.
+    if (shouldExport && span.ended !== false) {
       const hasTraceInput = !!span.attributes?.['langfuse.trace.input'];
       const hasTraceName = !!span.attributes?.['langfuse.trace.name'];
       langfuseLogger.debug`${`[${traceId}] export scope=${scope} span=${spanName} hasTraceInput=${hasTraceInput} hasTraceName=${hasTraceName}`}`;

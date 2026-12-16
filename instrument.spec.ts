@@ -309,6 +309,102 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
   });
 });
 
+describe('instrument.ts preload with LANGFUSE_ENABLED=true (@langfuse/otel v6 wire contract)', () => {
+  it('sends v4 header + gzipped OTLP traces, filters non-LLM scopes, and logs shouldExportSpan once on end', async () => {
+    interface CapturedTraceRequest {
+      readonly path: string;
+      readonly headers: Record<string, string>;
+      readonly body: Uint8Array<ArrayBuffer>;
+    }
+    const captured: CapturedTraceRequest[] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = new Uint8Array(await req.arrayBuffer());
+        captured.push({
+          path: url.pathname,
+          headers: Object.fromEntries(req.headers.entries()),
+          body,
+        });
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+
+    try {
+      const probeScript = `
+        import { trace } from '@opentelemetry/api';
+
+        const llmSpan = trace.getTracer('gen_ai').startSpan('langfuse-v4-wire-test');
+        llmSpan.setAttribute('langfuse.trace.name', 'wire-contract-trace');
+        llmSpan.setAttribute('langfuse.trace.input', JSON.stringify({ ok: true }));
+        llmSpan.end();
+
+        const droppedSpan = trace.getTracer('unmatched.scope').startSpan('dropped-non-llm-span');
+        droppedSpan.end();
+
+        const flushResult = await (globalThis as { __otelFlush?: () => Promise<{ ok: boolean }> }).__otelFlush?.();
+        if (!flushResult?.ok) {
+          throw new Error(\`Expected __otelFlush to succeed, got \${JSON.stringify(flushResult)}\`);
+        }
+        process.exit(0);
+      `;
+
+      const proc = Bun.spawn(['bun', '--preload', './instrument.ts', '-e', probeScript], {
+        cwd: import.meta.dir,
+        env: {
+          ...process.env,
+          LANGFUSE_ENABLED: 'true',
+          LANGFUSE_BASE_URL: `http://127.0.0.1:${server.port}`,
+          LANGFUSE_PUBLIC_KEY: 'pk-lf-test',
+          LANGFUSE_SECRET_KEY: 'sk-lf-test',
+          LOG_LEVEL: 'debug',
+          OTEL_LOG_LEVEL: 'NONE',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        throw new Error(`Langfuse v6 wire probe failed (exit=${exitCode}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
+      }
+
+      const traceRequests = captured.filter((req) => req.path === '/api/public/otel/v1/traces');
+      expect(traceRequests.length).toBeGreaterThanOrEqual(1);
+      const wireReq = traceRequests[0];
+      if (!wireReq) {
+        throw new Error('Expected at least one trace export request to /api/public/otel/v1/traces');
+      }
+
+      const expectedAuth = `Basic ${Buffer.from('pk-lf-test:sk-lf-test').toString('base64')}`;
+      expect(wireReq.headers['x-langfuse-ingestion-version']).toBe('4');
+      expect(wireReq.headers['content-encoding']).toBe('gzip');
+      expect(wireReq.headers.authorization).toBe(expectedAuth);
+
+      const decodedPayloads = traceRequests
+        .map((req) => Buffer.from(Bun.gunzipSync(req.body)).toString('utf8'))
+        .join('\n');
+      expect(decodedPayloads).toContain('langfuse-v4-wire-test');
+      expect(decodedPayloads).toContain('langfuse.trace.name');
+      expect(decodedPayloads).not.toContain('dropped-non-llm-span');
+
+      const combinedLogs = `${stdout}\n${stderr}`;
+      const exportLogMatches = combinedLogs.match(
+        /export scope=gen_ai span=langfuse-v4-wire-test hasTraceInput=true hasTraceName=true/g,
+      );
+      expect(exportLogMatches).toHaveLength(1);
+      expect(combinedLogs).not.toContain('span=langfuse-v4-wire-test hasTraceInput=false');
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
 describe('flushOtel', () => {
   it('returns failure when shutdown throws, and success when it does not', async () => {
     const failures: string[] = [];
