@@ -400,14 +400,42 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     });
     expect(findTransportErrorCode(throwingCodeErr)).toBeUndefined();
 
-    // Cyclic cause chain guard must terminate even when maxDepth is effectively unbounded.
+    // Cyclic cause chain guard must visit each node at most once (including back-edges crossing APICallError).
+    let cycleCauseReads = 0;
     const cyclicA: { cause?: unknown } = {};
     const cyclicB: { cause?: unknown } = { cause: cyclicA };
-    cyclicA.cause = cyclicB;
-    expect(findTransportErrorCode(cyclicA, 100_000)).toBeUndefined();
-    expect(extractSanitizedApiErrorDiagnostics(cyclicA, 100_000)).toBeUndefined();
+    Object.defineProperty(cyclicA, 'cause', {
+      get() {
+        cycleCauseReads += 1;
+        return cyclicB;
+      },
+    });
+    expect(findTransportErrorCode(cyclicA)).toBeUndefined();
+    expect(cycleCauseReads).toBe(1);
 
-    // Depth guard: 8 wrapper hops succeed; 9 wrapper hops stop cleanly.
+    cycleCauseReads = 0;
+    expect(extractSanitizedApiErrorDiagnostics(cyclicA)).toBeUndefined();
+    expect(cycleCauseReads).toBe(1);
+
+    let rootBackEdgeReads = 0;
+    const apiBackEdge = new APICallError({
+      message: 'back-edge',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      requestBodyValues: {},
+      isRetryable: true,
+    });
+    const rootBackEdge: { cause?: unknown } = {};
+    Object.defineProperty(rootBackEdge, 'cause', {
+      get() {
+        rootBackEdgeReads += 1;
+        return apiBackEdge;
+      },
+    });
+    (apiBackEdge as { cause?: unknown }).cause = rootBackEdge;
+    expect(extractSanitizedApiErrorDiagnostics(rootBackEdge)).toEqual({ isRetryable: true });
+    expect(rootBackEdgeReads).toBe(1);
+
+    // Depth guard: 8 total hops succeed and 9 total hops stop, both for bare chains and crossing APICallError.
     let depth8: Error = Object.assign(new TypeError('Unable to connect'), { code: 'ECONNREFUSED' });
     for (let i = 0; i < 8; i += 1) {
       depth8 = new Error(`hop-${i}`, { cause: depth8 });
@@ -420,6 +448,29 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     const depth9 = new Error('hop-9', { cause: depth8 });
     expect(findTransportErrorCode(depth9)).toBeUndefined();
     expect(extractSanitizedApiErrorDiagnostics(depth9)).toBeUndefined();
+
+    expect(extractSanitizedApiErrorDiagnostics(apiTransportError, 0)).toEqual({ isRetryable: true });
+    let apiNestedCause: Error = Object.assign(new TypeError('Unable to connect'), { code: 'ECONNREFUSED' });
+    for (let i = 0; i < 6; i += 1) {
+      apiNestedCause = new Error(`api-hop-${i}`, { cause: apiNestedCause });
+    }
+    const apiDepth7 = new APICallError({
+      message: 'Cannot connect to API',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      requestBodyValues: {},
+      cause: apiNestedCause,
+      isRetryable: true,
+    });
+    const apiDepth8 = Oops.Panic.ExternalService('openrouter:gemini-2.5-flash', 'wrapped', {
+      cause: apiDepth7,
+    });
+    expect(extractSanitizedApiErrorDiagnostics(apiDepth8)).toEqual({
+      errorCode: 'ECONNREFUSED',
+      errorType: 'transport',
+      isRetryable: true,
+    });
+    const apiDepth9 = new Error('api-hop-9', { cause: apiDepth8 });
+    expect(extractSanitizedApiErrorDiagnostics(apiDepth9)).toEqual({ isRetryable: true });
 
     // Independent HTTP precedence checks (N1): statusCode alone and payload errorCode alone each suppress transport fallback.
     const statusOnlyWithCause = new APICallError({

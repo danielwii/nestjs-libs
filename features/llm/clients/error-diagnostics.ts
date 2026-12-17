@@ -240,35 +240,41 @@ function safeReadProp(target: object, key: string): unknown {
   }
 }
 
-function walkErrorChain<T>(error: unknown, extract: (candidate: object) => T | undefined, maxDepth = 8): T | undefined {
+type ErrorChainContinue = <U>(next: unknown, nestedExtract: (node: object) => U | undefined) => U | undefined;
+type ErrorChainExtractor<T> = (candidate: object, continueFrom: ErrorChainContinue) => T | undefined;
+
+function walkErrorChain<T>(error: unknown, extract: ErrorChainExtractor<T>, maxDepth = 8): T | undefined {
   const visited = new Set<object>();
 
-  const visit = (current: unknown, depth: number): T | undefined => {
+  const visit = <U>(current: unknown, depth: number, currentExtract: ErrorChainExtractor<U>): U | undefined => {
     if (depth > maxDepth || current === null || current === undefined) return undefined;
     if (typeof current !== 'object') return undefined;
     if (visited.has(current)) return undefined;
     visited.add(current);
 
-    const extracted = extract(current);
+    const continueFrom: ErrorChainContinue = (next, nestedExtract) =>
+      visit(next, depth + 1, (node) => nestedExtract(node));
+
+    const extracted = currentExtract(current, continueFrom);
     if (extracted !== undefined) return extracted;
 
     if (RetryError.isInstance(current)) {
-      const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1);
+      const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1, currentExtract);
       if (fromLast !== undefined) return fromLast;
       const errorsList = safeReadProp(current, 'errors');
       if (Array.isArray(errorsList)) {
         for (let i = errorsList.length - 1; i >= 0; i -= 1) {
-          const fromList = visit(errorsList.at(i), depth + 1);
+          const fromList = visit(errorsList.at(i), depth + 1, currentExtract);
           if (fromList !== undefined) return fromList;
         }
       }
     }
 
     const cause = safeReadProp(current, 'cause');
-    return cause !== undefined ? visit(cause, depth + 1) : undefined;
+    return cause !== undefined ? visit(cause, depth + 1, currentExtract) : undefined;
   };
 
-  return visit(error, 0);
+  return visit(error, 0, extract);
 }
 
 /**
@@ -301,7 +307,10 @@ export function findTransportErrorCode(error: unknown, maxDepth = 8): string | u
   return walkErrorChain(error, readKnownTransportErrorCode, maxDepth);
 }
 
-function extractFromApiCallError(apiError: APICallError): SanitizedApiErrorDiagnostics | undefined {
+function extractFromApiCallError(
+  apiError: APICallError,
+  continueFrom: ErrorChainContinue,
+): SanitizedApiErrorDiagnostics | undefined {
   const payloads: Record<string, unknown>[] = [];
   if (isPlainRecord(apiError.data)) payloads.push(apiError.data);
   const parsedBody = parseJsonRecordSafely(apiError.responseBody);
@@ -338,7 +347,10 @@ function extractFromApiCallError(apiError: APICallError): SanitizedApiErrorDiagn
   const isRetryable = typeof apiError.isRetryable === 'boolean' ? apiError.isRetryable : undefined;
 
   if (statusCode === undefined && errorCode === undefined) {
-    const transportCode = findTransportErrorCode(apiError);
+    const apiCause = safeReadProp(apiError, 'cause');
+    const transportCode =
+      readKnownTransportErrorCode(apiError) ??
+      (apiCause !== undefined ? continueFrom(apiCause, readKnownTransportErrorCode) : undefined);
     if (transportCode !== undefined) {
       errorCode = transportCode;
       errorType ??= 'transport';
@@ -368,7 +380,9 @@ function extractFromApiCallError(apiError: APICallError): SanitizedApiErrorDiagn
 
 /**
  * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
- * Uses a single attempt-first walk so mixed retry chains always attribute diagnostics to the latest failure.
+ * Uses a single attempt-first walk (shared `visited` and `maxDepth`) to prefer the latest attempt that
+ * yields sanitized diagnostics (falling back to earlier attempts in `RetryError.errors` only when the
+ * latest attempt has no extractable diagnostics).
  * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
  */
 export function extractSanitizedApiErrorDiagnostics(
@@ -377,9 +391,9 @@ export function extractSanitizedApiErrorDiagnostics(
 ): SanitizedApiErrorDiagnostics | undefined {
   return walkErrorChain(
     error,
-    (candidate) => {
+    (candidate, continueFrom) => {
       if (APICallError.isInstance(candidate)) {
-        return extractFromApiCallError(candidate);
+        return extractFromApiCallError(candidate, continueFrom);
       }
       const transportCode = readKnownTransportErrorCode(candidate);
       return transportCode !== undefined
