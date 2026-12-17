@@ -9,7 +9,7 @@ import { getModel } from '../types/model.types';
 import { statelessInstructions } from './index';
 import { isRetryableError, LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
-import { createFallbackStreamModel, isCommitStreamPart } from './stream-fallback';
+import { createFallbackStreamModel, isCommitStreamPart, normalizeAbortReason } from './stream-fallback';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { APICallError, NoOutputGeneratedError } from 'ai';
@@ -772,5 +772,33 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     }
     await stream.usage;
     expect(text).toBe('primary-ok-without-google-key');
+  });
+});
+
+describe('normalizeAbortReason', () => {
+  it('passes through existing Error and DOMException instances unchanged', () => {
+    const err = new Error('custom abort');
+    const domErr = new DOMException('user_barge_in', 'AbortError');
+    expect(normalizeAbortReason(err)).toBe(err);
+    expect(normalizeAbortReason(domErr)).toBe(domErr);
+  });
+
+  it('wraps non-empty strings into DOMException(AbortError) with the original message', () => {
+    const normalized = normalizeAbortReason('user_barge_in');
+    expect(normalized).toBeInstanceOf(DOMException);
+    expect(normalized.name).toBe('AbortError');
+    expect(normalized.message).toBe('user_barge_in');
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['number', 42],
+    ['plain object', { reason: 'cancel' }],
+    ['undefined', undefined],
+  ])('falls back to default AbortError message for %s', (_label, reason) => {
+    const normalized = normalizeAbortReason(reason);
+    expect(normalized).toBeInstanceOf(DOMException);
+    expect(normalized.name).toBe('AbortError');
+    expect(normalized.message).toBe('The operation was aborted.');
   });
 });

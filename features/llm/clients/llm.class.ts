@@ -69,7 +69,7 @@ import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
 import { resolveOpenRouterOptions } from './openrouter.client';
 import { disableThinkingOptions, reasoningEffortOptions } from './options.helpers';
-import { createFallbackStreamModel } from './stream-fallback';
+import { createFallbackStreamModel, normalizeAbortReason } from './stream-fallback';
 import { createStreamLifecycle } from './stream-lifecycle';
 import { DEFAULT_LLM_TELEMETRY as DEFAULT_TELEMETRY } from './telemetry-policy';
 
@@ -1004,11 +1004,11 @@ function createManagedSignal(
   if (callerSignal) {
     if (callerSignal.aborted) {
       clearTimeout(timer);
-      controller.abort(callerSignal.reason);
+      controller.abort(normalizeAbortReason(callerSignal.reason));
     } else {
       callerHandler = () => {
         clearTimeout(timer);
-        controller.abort(callerSignal.reason);
+        controller.abort(normalizeAbortReason(callerSignal.reason));
       };
       callerSignal.addEventListener('abort', callerHandler, { once: true });
     }

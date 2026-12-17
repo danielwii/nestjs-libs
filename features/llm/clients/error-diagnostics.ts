@@ -18,6 +18,51 @@ const CREDENTIAL_TOKEN_PATTERNS: readonly RegExp[] = [
 
 const UNKNOWN_UPSTREAM_PROVIDER = 'other';
 
+/** Closed allowlist of low-level socket, DNS, Undici, Bun fetch, and TLS transport error codes. */
+const KNOWN_TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  // POSIX / Node / Bun socket & DNS
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_FAIL',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'EPROTO',
+  'ESOCKETTIMEDOUT',
+  'ERR_SOCKET_CLOSED',
+  'ERR_SOCKET_CONNECTION_TIMEOUT',
+  'ERR_HTTP2_STREAM_CANCEL',
+  'ERR_HTTP2_GOAWAY_SESSION',
+  // Bun native fetch & TLS
+  'ConnectionRefused',
+  'ConnectionClosed',
+  'FailedToOpenSocket',
+  'UnableToVerifyLeafSignature',
+  'SelfSignedCertificateInChain',
+  'DepthZeroSelfSignedCert',
+  'CertHasExpired',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  // Undici / Node fetch
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+  'UND_ERR_CLOSED',
+  'UND_ERR_DESTROYED',
+]);
+
 /** Closed canonical map of recognized upstream LLM / router providers (lowercased lookup key -> canonical name). */
 const KNOWN_UPSTREAM_PROVIDERS: ReadonlyMap<string, string> = new Map<string, string>([
   ['ai21', 'AI21'],
@@ -242,13 +287,42 @@ export function findNoObjectGeneratedError(error: unknown, maxDepth = 8): NoObje
   return findInErrorChain(error, NoObjectGeneratedError.isInstance, maxDepth);
 }
 
+function readKnownTransportErrorCode(candidate: unknown): string | undefined {
+  if (typeof candidate !== 'object' || candidate === null) return undefined;
+  const raw = safeReadProp(candidate, 'code');
+  return typeof raw === 'string' && KNOWN_TRANSPORT_ERROR_CODES.has(raw) ? raw : undefined;
+}
+
+/**
+ * Unwrap nested error chains (with cycle and depth guards) to extract a closed-set network/TLS transport `code`.
+ */
+export function findTransportErrorCode(error: unknown, maxDepth = 8): string | undefined {
+  let matched: string | undefined;
+  findInErrorChain(
+    error,
+    (candidate): candidate is unknown => {
+      const code = readKnownTransportErrorCode(candidate);
+      if (code === undefined) return false;
+      matched = code;
+      return true;
+    },
+    maxDepth,
+  );
+  return matched;
+}
+
 /**
  * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
  * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
  */
 export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedApiErrorDiagnostics | undefined {
   const apiError = findApiCallError(error);
-  if (!apiError) return undefined;
+  if (!apiError) {
+    const transportCode = findTransportErrorCode(error);
+    return transportCode !== undefined
+      ? Object.freeze({ errorCode: transportCode, errorType: 'transport' })
+      : undefined;
+  }
 
   const payloads: Record<string, unknown>[] = [];
   if (isPlainRecord(apiError.data)) payloads.push(apiError.data);
@@ -284,6 +358,14 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
       : undefined;
   const statusCode = parseStatusCode(apiError.statusCode);
   const isRetryable = typeof apiError.isRetryable === 'boolean' ? apiError.isRetryable : undefined;
+
+  if (statusCode === undefined && errorCode === undefined) {
+    const transportCode = findTransportErrorCode(apiError);
+    if (transportCode !== undefined) {
+      errorCode = transportCode;
+      errorType ??= 'transport';
+    }
+  }
 
   if (
     statusCode === undefined &&

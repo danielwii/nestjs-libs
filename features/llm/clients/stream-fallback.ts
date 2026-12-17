@@ -131,10 +131,14 @@ function normalizeStreamPartError(rawError: unknown, candidate: StreamFallbackCa
   return new Error(typeof rawError === 'string' ? rawError : 'Unknown stream error event');
 }
 
-function buildAbortError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
+export function normalizeAbortReason(reason: unknown): Error {
   if (reason instanceof Error) return reason;
-  return new DOMException(typeof reason === 'string' ? reason : 'The operation was aborted.', 'AbortError');
+  const message = typeof reason === 'string' && reason.length > 0 ? reason : 'The operation was aborted.';
+  return new DOMException(message, 'AbortError');
+}
+
+function buildAbortError(signal: AbortSignal): Error {
+  return normalizeAbortReason(signal.reason);
 }
 
 async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {

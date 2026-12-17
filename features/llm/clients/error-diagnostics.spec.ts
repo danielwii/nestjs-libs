@@ -10,6 +10,7 @@ import { sentryStructureOptions } from '../../../sentry-structure';
 import {
   extractSanitizedApiErrorDiagnostics,
   findApiCallError,
+  findTransportErrorCode,
   formatApiErrorDiagnostics,
   projectLlmDiagnosticsForSentry,
 } from './error-diagnostics';
@@ -331,6 +332,93 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     ).toEqual({
       statusCode: 429,
       providerName: 'Google',
+      isRetryable: true,
+    });
+  });
+
+  it('extracts closed-set transport error codes across APICallError, RetryError, and bare chains with negative controls', () => {
+    const connRefused = Object.assign(new TypeError('Unable to connect'), { code: 'ECONNREFUSED' });
+    const apiTransportError = new APICallError({
+      message: 'Cannot connect to API',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      requestBodyValues: {},
+      cause: connRefused,
+      isRetryable: true,
+    });
+    expect(findTransportErrorCode(apiTransportError)).toBe('ECONNREFUSED');
+    expect(extractSanitizedApiErrorDiagnostics(apiTransportError)).toEqual({
+      errorCode: 'ECONNREFUSED',
+      errorType: 'transport',
+      isRetryable: true,
+    });
+
+    const retryWrapped = new RetryError({
+      message: 'Failed after 2 attempts',
+      reason: 'maxRetriesExceeded',
+      errors: [apiTransportError, apiTransportError],
+    });
+    const oopsWrapped = Oops.Panic.ExternalService('openrouter:gemini-2.5-flash', 'network fail', {
+      cause: retryWrapped,
+    });
+    expect(findTransportErrorCode(oopsWrapped)).toBe('ECONNREFUSED');
+    expect(extractSanitizedApiErrorDiagnostics(oopsWrapped)).toEqual({
+      errorCode: 'ECONNREFUSED',
+      errorType: 'transport',
+      isRetryable: true,
+    });
+
+    // Bare transport errors without APICallError still extract closed-set code + errorType='transport'.
+    const bareClosed = Oops.Panic.ExternalService('openrouter', 'closed', {
+      cause: Object.assign(new TypeError('socket closed'), { code: 'ConnectionClosed' }),
+    });
+    expect(extractSanitizedApiErrorDiagnostics(bareClosed)).toEqual({
+      errorCode: 'ConnectionClosed',
+      errorType: 'transport',
+    });
+
+    const nestedUndici = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+    });
+    expect(extractSanitizedApiErrorDiagnostics(nestedUndici)).toEqual({
+      errorCode: 'UND_ERR_CONNECT_TIMEOUT',
+      errorType: 'transport',
+    });
+
+    // Negative controls: non-allowlisted codes and numeric DOMException.code must be ignored.
+    for (const badCode of ['CUSTOM_SECRET', 'Bearer sk-123456', 'P2002', 20] as const) {
+      const badErr = Object.assign(new Error('ignored'), { code: badCode });
+      expect(findTransportErrorCode(badErr)).toBeUndefined();
+      expect(extractSanitizedApiErrorDiagnostics(badErr)).toBeUndefined();
+    }
+
+    // Hostile getter and cyclic cause chain must fail closed.
+    const throwingCodeErr = new Error('hostile');
+    Object.defineProperty(throwingCodeErr, 'code', {
+      get() {
+        throw new Error('getter-boom');
+      },
+    });
+    expect(findTransportErrorCode(throwingCodeErr)).toBeUndefined();
+
+    const cyclicA: { cause?: unknown } = {};
+    const cyclicB: { cause?: unknown } = { cause: cyclicA };
+    cyclicA.cause = cyclicB;
+    expect(findTransportErrorCode(cyclicA)).toBeUndefined();
+
+    // HTTP 502 with payload error.code keeps payload errorCode and does not force errorType='transport'.
+    const http502WithCause = new APICallError({
+      message: 'Bad Gateway',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      requestBodyValues: {},
+      statusCode: 502,
+      isRetryable: true,
+      responseBody: JSON.stringify({ error: { code: 'upstream_502', type: 'server_error' } }),
+      cause: connRefused,
+    });
+    expect(extractSanitizedApiErrorDiagnostics(http502WithCause)).toEqual({
+      statusCode: 502,
+      errorCode: 'upstream_502',
+      errorType: 'server_error',
       isRetryable: true,
     });
   });
@@ -927,5 +1015,109 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     await Sentry.flush(1000);
     expect(formattedLogs().some((line) => line.includes('[LLM:error]'))).toBe(true);
     expect(sentEvents().length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('normalizes pre-aborted and async non-Error caller abort reasons to DOMException(AbortError) without cause=string', async () => {
+    const abortPrompt = 'PRIVATE_ABORT_USER_PROMPT';
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      })) as unknown as typeof fetch;
+
+    const scenarios: Array<{ label: string; reason: unknown; triggerAsync: boolean }> = [
+      { label: 'pre-string', reason: 'user_barge_in', triggerAsync: false },
+      { label: 'async-string', reason: 'user_barge_in', triggerAsync: true },
+      { label: 'pre-empty', reason: '', triggerAsync: false },
+      { label: 'async-number', reason: 42, triggerAsync: true },
+    ];
+
+    for (const scenario of scenarios) {
+      capturedLogs.length = 0;
+      envelopes.length = 0;
+      const controller = new AbortController();
+      if (scenario.triggerAsync) {
+        setTimeout(() => controller.abort(scenario.reason), 10);
+      } else {
+        controller.abort(scenario.reason);
+      }
+
+      let caught: unknown;
+      try {
+        await LLM.generateText({
+          id: `abort-norm-${scenario.label}`,
+          model: 'openrouter:gemini-2.5-flash',
+          instructions: statelessInstructions({ id: `abort-norm-${scenario.label}`, text: 'System prompt' }),
+          messages: [{ role: 'user', content: abortPrompt }],
+          maxRetries: 0,
+          abortSignal: controller.signal,
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Oops.Panic);
+      const panic = caught as Oops.Panic;
+      expect(panic.oopsCode).toBe('AI01');
+      expect(panic.cause).toBeInstanceOf(DOMException);
+      expect((panic.cause as DOMException).name).toBe('AbortError');
+
+      await Sentry.flush(1000);
+      const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
+      expect(errorLine).toBeDefined();
+      expect(errorLine).toContain('cause=DOMException');
+      expect(errorLine).not.toContain('cause=string');
+
+      const event = sentEvents().at(-1)!;
+      expect(event.contexts?.error?.causes).toEqual(['DOMException']);
+
+      const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+      expect(allText).not.toContain(abortPrompt);
+    }
+  });
+
+  it('logs and reports ECONNREFUSED transport diagnostics across maxRetries=0 and maxRetries=1 without prompt leak', async () => {
+    const netPrompt = 'PRIVATE_TRANSPORT_USER_PROMPT';
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () => {
+      throw Object.assign(new TypeError('Unable to connect'), { code: 'ECONNREFUSED' });
+    }) as unknown as typeof fetch;
+
+    for (const maxRetries of [0, 1]) {
+      capturedLogs.length = 0;
+      envelopes.length = 0;
+
+      await expect(
+        LLM.generateText({
+          id: `transport-diag-${maxRetries}`,
+          model: 'openrouter:gemini-2.5-flash',
+          instructions: statelessInstructions({ id: `transport-diag-${maxRetries}`, text: 'System prompt' }),
+          messages: [{ role: 'user', content: netPrompt }],
+          maxRetries,
+        }),
+      ).rejects.toThrow();
+
+      await Sentry.flush(1000);
+      const errorLine = formattedLogs().find((line) => line.includes('[LLM:error]'));
+      expect(errorLine).toBeDefined();
+      expect(errorLine).toContain('errorCode=ECONNREFUSED');
+      expect(errorLine).toContain('errorType=transport');
+
+      const event = sentEvents().at(-1)!;
+      expect(event.tags?.['llm.error_code']).toBe('ECONNREFUSED');
+      expect(event.tags?.['llm.error_type']).toBe('transport');
+      expect(event.contexts?.llm).toMatchObject({
+        id: `transport-diag-${maxRetries}`,
+        method: 'generateText',
+        errorCode: 'ECONNREFUSED',
+        errorType: 'transport',
+      });
+
+      const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+      expect(allText).not.toContain(netPrompt);
+    }
   });
 });
