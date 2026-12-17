@@ -9,7 +9,7 @@ import { getModel } from '../types/model.types';
 import { statelessInstructions } from './index';
 import { isRetryableError, LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
-import { createFallbackStreamModel, isCommitStreamPart } from './stream-fallback';
+import { createFallbackStreamModel, isCommitStreamPart, normalizeAbortReason } from './stream-fallback';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { APICallError, NoOutputGeneratedError } from 'ai';
@@ -467,6 +467,46 @@ describe('isCommitStreamPart & createFallbackStreamModel', () => {
     await expect(model.doStream({ prompt: [], abortSignal: controller.signal })).rejects.toThrow();
     expect(fallbackCalls).toBe(0);
   });
+
+  it('normalizes string caller abort reason inside openCommittedCandidateStream pre-commit loop (N2)', async () => {
+    const controller = new AbortController();
+    let pullCount = 0;
+
+    const primary: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash', async () => ({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          pull(streamController) {
+            pullCount += 1;
+            if (pullCount === 1) {
+              streamController.enqueue({ type: 'stream-start', warnings: [] });
+              controller.abort('user_barge_in');
+              return;
+            }
+            streamController.close();
+          },
+        }),
+      })),
+    };
+
+    const model = createFallbackStreamModel({
+      candidates: [primary],
+      maxRetriesPerCandidate: 0,
+      isRetryable: isRetryableError,
+      retryDelayMs: () => 0,
+    });
+
+    let caught: unknown;
+    try {
+      await model.doStream({ prompt: [], abortSignal: controller.signal });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(DOMException);
+    expect((caught as DOMException).name).toBe('AbortError');
+    expect((caught as DOMException).message).toBe('user_barge_in');
+  });
 });
 
 describe('isRetryableError 403 & 408 policy', () => {
@@ -772,5 +812,33 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     }
     await stream.usage;
     expect(text).toBe('primary-ok-without-google-key');
+  });
+});
+
+describe('normalizeAbortReason', () => {
+  it('passes through existing Error and DOMException instances unchanged', () => {
+    const err = new Error('custom abort');
+    const domErr = new DOMException('user_barge_in', 'AbortError');
+    expect(normalizeAbortReason(err)).toBe(err);
+    expect(normalizeAbortReason(domErr)).toBe(domErr);
+  });
+
+  it('wraps non-empty strings into DOMException(AbortError) with the original message', () => {
+    const normalized = normalizeAbortReason('user_barge_in');
+    expect(normalized).toBeInstanceOf(DOMException);
+    expect(normalized.name).toBe('AbortError');
+    expect(normalized.message).toBe('user_barge_in');
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['number', 42],
+    ['plain object', { reason: 'cancel' }],
+    ['undefined', undefined],
+  ])('falls back to default AbortError message for %s', (_label, reason) => {
+    const normalized = normalizeAbortReason(reason);
+    expect(normalized).toBeInstanceOf(DOMException);
+    expect(normalized.name).toBe('AbortError');
+    expect(normalized.message).toBe('The operation was aborted.');
   });
 });

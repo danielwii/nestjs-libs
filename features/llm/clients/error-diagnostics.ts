@@ -18,6 +18,51 @@ const CREDENTIAL_TOKEN_PATTERNS: readonly RegExp[] = [
 
 const UNKNOWN_UPSTREAM_PROVIDER = 'other';
 
+/** Closed allowlist of low-level socket, DNS, Undici, Bun fetch, and TLS transport error codes. */
+const KNOWN_TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  // POSIX / Node / Bun socket & DNS
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_FAIL',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'EPROTO',
+  'ESOCKETTIMEDOUT',
+  'ERR_SOCKET_CLOSED',
+  'ERR_SOCKET_CONNECTION_TIMEOUT',
+  'ERR_HTTP2_STREAM_CANCEL',
+  'ERR_HTTP2_GOAWAY_SESSION',
+  // Bun native fetch & TLS
+  'ConnectionRefused',
+  'ConnectionClosed',
+  'FailedToOpenSocket',
+  'UnableToVerifyLeafSignature',
+  'SelfSignedCertificateInChain',
+  'DepthZeroSelfSignedCert',
+  'CertHasExpired',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  // Undici / Node fetch
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+  'UND_ERR_CLOSED',
+  'UND_ERR_DESTROYED',
+]);
+
 /** Closed canonical map of recognized upstream LLM / router providers (lowercased lookup key -> canonical name). */
 const KNOWN_UPSTREAM_PROVIDERS: ReadonlyMap<string, string> = new Map<string, string>([
   ['ai21', 'AI21'],
@@ -195,61 +240,77 @@ function safeReadProp(target: object, key: string): unknown {
   }
 }
 
-function findInErrorChain<T>(
-  error: unknown,
-  match: (candidate: unknown) => candidate is T,
-  maxDepth = 8,
-): T | undefined {
+type ErrorChainContinue = <U>(next: unknown, nestedExtract: (node: object) => U | undefined) => U | undefined;
+type ErrorChainExtractor<T> = (candidate: object, continueFrom: ErrorChainContinue) => T | undefined;
+
+function walkErrorChain<T>(error: unknown, extract: ErrorChainExtractor<T>, maxDepth = 8): T | undefined {
   const visited = new Set<object>();
 
-  const visit = (current: unknown, depth: number): T | undefined => {
+  const visit = <U>(current: unknown, depth: number, currentExtract: ErrorChainExtractor<U>): U | undefined => {
     if (depth > maxDepth || current === null || current === undefined) return undefined;
-    if (match(current)) return current;
     if (typeof current !== 'object') return undefined;
     if (visited.has(current)) return undefined;
     visited.add(current);
 
+    const continueFrom: ErrorChainContinue = (next, nestedExtract) =>
+      visit(next, depth + 1, (node) => nestedExtract(node));
+
+    const extracted = currentExtract(current, continueFrom);
+    if (extracted !== undefined) return extracted;
+
     if (RetryError.isInstance(current)) {
-      const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1);
-      if (fromLast) return fromLast;
+      const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1, currentExtract);
+      if (fromLast !== undefined) return fromLast;
       const errorsList = safeReadProp(current, 'errors');
       if (Array.isArray(errorsList)) {
         for (let i = errorsList.length - 1; i >= 0; i -= 1) {
-          const fromList = visit(errorsList.at(i), depth + 1);
-          if (fromList) return fromList;
+          const fromList = visit(errorsList.at(i), depth + 1, currentExtract);
+          if (fromList !== undefined) return fromList;
         }
       }
     }
 
     const cause = safeReadProp(current, 'cause');
-    return cause !== undefined ? visit(cause, depth + 1) : undefined;
+    return cause !== undefined ? visit(cause, depth + 1, currentExtract) : undefined;
   };
 
-  return visit(error, 0);
+  return visit(error, 0, extract);
 }
 
 /**
  * Unwrap nested AI SDK / Oops error chains (with cycle and depth guards) to locate the underlying `APICallError`.
  */
 export function findApiCallError(error: unknown, maxDepth = 8): APICallError | undefined {
-  return findInErrorChain(error, APICallError.isInstance, maxDepth);
+  return walkErrorChain(error, (candidate) => (APICallError.isInstance(candidate) ? candidate : undefined), maxDepth);
 }
 
 /**
  * Unwrap nested error chains (with cycle and depth guards) to locate the underlying `NoObjectGeneratedError`.
  */
 export function findNoObjectGeneratedError(error: unknown, maxDepth = 8): NoObjectGeneratedError | undefined {
-  return findInErrorChain(error, NoObjectGeneratedError.isInstance, maxDepth);
+  return walkErrorChain(
+    error,
+    (candidate) => (NoObjectGeneratedError.isInstance(candidate) ? candidate : undefined),
+    maxDepth,
+  );
+}
+
+function readKnownTransportErrorCode(candidate: object): string | undefined {
+  const raw = safeReadProp(candidate, 'code');
+  return typeof raw === 'string' && KNOWN_TRANSPORT_ERROR_CODES.has(raw) ? raw : undefined;
 }
 
 /**
- * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
- * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
+ * Unwrap nested error chains (with cycle and depth guards) to extract a closed-set network/TLS transport `code`.
  */
-export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedApiErrorDiagnostics | undefined {
-  const apiError = findApiCallError(error);
-  if (!apiError) return undefined;
+export function findTransportErrorCode(error: unknown, maxDepth = 8): string | undefined {
+  return walkErrorChain(error, readKnownTransportErrorCode, maxDepth);
+}
 
+function extractFromApiCallError(
+  apiError: APICallError,
+  continueFrom: ErrorChainContinue,
+): SanitizedApiErrorDiagnostics | undefined {
   const payloads: Record<string, unknown>[] = [];
   if (isPlainRecord(apiError.data)) payloads.push(apiError.data);
   const parsedBody = parseJsonRecordSafely(apiError.responseBody);
@@ -285,6 +346,17 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
   const statusCode = parseStatusCode(apiError.statusCode);
   const isRetryable = typeof apiError.isRetryable === 'boolean' ? apiError.isRetryable : undefined;
 
+  if (statusCode === undefined && errorCode === undefined) {
+    const apiCause = safeReadProp(apiError, 'cause');
+    const transportCode =
+      readKnownTransportErrorCode(apiError) ??
+      (apiCause !== undefined ? continueFrom(apiCause, readKnownTransportErrorCode) : undefined);
+    if (transportCode !== undefined) {
+      errorCode = transportCode;
+      errorType ??= 'transport';
+    }
+  }
+
   if (
     statusCode === undefined &&
     providerName === undefined &&
@@ -304,6 +376,32 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
     ...(errorType !== undefined && { errorType }),
     ...(isRetryable !== undefined && { isRetryable }),
   });
+}
+
+/**
+ * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
+ * Uses a single attempt-first walk (shared `visited` and `maxDepth`) to prefer the latest attempt that
+ * yields sanitized diagnostics (falling back to earlier attempts in `RetryError.errors` only when the
+ * latest attempt has no extractable diagnostics).
+ * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
+ */
+export function extractSanitizedApiErrorDiagnostics(
+  error: unknown,
+  maxDepth = 8,
+): SanitizedApiErrorDiagnostics | undefined {
+  return walkErrorChain(
+    error,
+    (candidate, continueFrom) => {
+      if (APICallError.isInstance(candidate)) {
+        return extractFromApiCallError(candidate, continueFrom);
+      }
+      const transportCode = readKnownTransportErrorCode(candidate);
+      return transportCode !== undefined
+        ? Object.freeze({ errorCode: transportCode, errorType: 'transport' })
+        : undefined;
+    },
+    maxDepth,
+  );
 }
 
 /**
