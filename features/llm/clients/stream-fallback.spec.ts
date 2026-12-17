@@ -467,6 +467,46 @@ describe('isCommitStreamPart & createFallbackStreamModel', () => {
     await expect(model.doStream({ prompt: [], abortSignal: controller.signal })).rejects.toThrow();
     expect(fallbackCalls).toBe(0);
   });
+
+  it('normalizes string caller abort reason inside openCommittedCandidateStream pre-commit loop (N2)', async () => {
+    const controller = new AbortController();
+    let pullCount = 0;
+
+    const primary: StreamFallbackCandidate = {
+      modelKey: 'openrouter:gemini-2.5-flash',
+      model: makeStubModel('openrouter', 'google/gemini-2.5-flash', async () => ({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          pull(streamController) {
+            pullCount += 1;
+            if (pullCount === 1) {
+              streamController.enqueue({ type: 'stream-start', warnings: [] });
+              controller.abort('user_barge_in');
+              return;
+            }
+            streamController.close();
+          },
+        }),
+      })),
+    };
+
+    const model = createFallbackStreamModel({
+      candidates: [primary],
+      maxRetriesPerCandidate: 0,
+      isRetryable: isRetryableError,
+      retryDelayMs: () => 0,
+    });
+
+    let caught: unknown;
+    try {
+      await model.doStream({ prompt: [], abortSignal: controller.signal });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(DOMException);
+    expect((caught as DOMException).name).toBe('AbortError');
+    expect((caught as DOMException).message).toBe('user_barge_in');
+  });
 });
 
 describe('isRetryableError 403 & 408 policy', () => {

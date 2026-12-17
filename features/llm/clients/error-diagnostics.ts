@@ -240,28 +240,26 @@ function safeReadProp(target: object, key: string): unknown {
   }
 }
 
-function findInErrorChain<T>(
-  error: unknown,
-  match: (candidate: unknown) => candidate is T,
-  maxDepth = 8,
-): T | undefined {
+function walkErrorChain<T>(error: unknown, extract: (candidate: object) => T | undefined, maxDepth = 8): T | undefined {
   const visited = new Set<object>();
 
   const visit = (current: unknown, depth: number): T | undefined => {
     if (depth > maxDepth || current === null || current === undefined) return undefined;
-    if (match(current)) return current;
     if (typeof current !== 'object') return undefined;
     if (visited.has(current)) return undefined;
     visited.add(current);
 
+    const extracted = extract(current);
+    if (extracted !== undefined) return extracted;
+
     if (RetryError.isInstance(current)) {
       const fromLast = visit(safeReadProp(current, 'lastError'), depth + 1);
-      if (fromLast) return fromLast;
+      if (fromLast !== undefined) return fromLast;
       const errorsList = safeReadProp(current, 'errors');
       if (Array.isArray(errorsList)) {
         for (let i = errorsList.length - 1; i >= 0; i -= 1) {
           const fromList = visit(errorsList.at(i), depth + 1);
-          if (fromList) return fromList;
+          if (fromList !== undefined) return fromList;
         }
       }
     }
@@ -277,18 +275,21 @@ function findInErrorChain<T>(
  * Unwrap nested AI SDK / Oops error chains (with cycle and depth guards) to locate the underlying `APICallError`.
  */
 export function findApiCallError(error: unknown, maxDepth = 8): APICallError | undefined {
-  return findInErrorChain(error, APICallError.isInstance, maxDepth);
+  return walkErrorChain(error, (candidate) => (APICallError.isInstance(candidate) ? candidate : undefined), maxDepth);
 }
 
 /**
  * Unwrap nested error chains (with cycle and depth guards) to locate the underlying `NoObjectGeneratedError`.
  */
 export function findNoObjectGeneratedError(error: unknown, maxDepth = 8): NoObjectGeneratedError | undefined {
-  return findInErrorChain(error, NoObjectGeneratedError.isInstance, maxDepth);
+  return walkErrorChain(
+    error,
+    (candidate) => (NoObjectGeneratedError.isInstance(candidate) ? candidate : undefined),
+    maxDepth,
+  );
 }
 
-function readKnownTransportErrorCode(candidate: unknown): string | undefined {
-  if (typeof candidate !== 'object' || candidate === null) return undefined;
+function readKnownTransportErrorCode(candidate: object): string | undefined {
   const raw = safeReadProp(candidate, 'code');
   return typeof raw === 'string' && KNOWN_TRANSPORT_ERROR_CODES.has(raw) ? raw : undefined;
 }
@@ -297,33 +298,10 @@ function readKnownTransportErrorCode(candidate: unknown): string | undefined {
  * Unwrap nested error chains (with cycle and depth guards) to extract a closed-set network/TLS transport `code`.
  */
 export function findTransportErrorCode(error: unknown, maxDepth = 8): string | undefined {
-  let matched: string | undefined;
-  findInErrorChain(
-    error,
-    (candidate): candidate is unknown => {
-      const code = readKnownTransportErrorCode(candidate);
-      if (code === undefined) return false;
-      matched = code;
-      return true;
-    },
-    maxDepth,
-  );
-  return matched;
+  return walkErrorChain(error, readKnownTransportErrorCode, maxDepth);
 }
 
-/**
- * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
- * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
- */
-export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedApiErrorDiagnostics | undefined {
-  const apiError = findApiCallError(error);
-  if (!apiError) {
-    const transportCode = findTransportErrorCode(error);
-    return transportCode !== undefined
-      ? Object.freeze({ errorCode: transportCode, errorType: 'transport' })
-      : undefined;
-  }
-
+function extractFromApiCallError(apiError: APICallError): SanitizedApiErrorDiagnostics | undefined {
   const payloads: Record<string, unknown>[] = [];
   if (isPlainRecord(apiError.data)) payloads.push(apiError.data);
   const parsedBody = parseJsonRecordSafely(apiError.responseBody);
@@ -386,6 +364,30 @@ export function extractSanitizedApiErrorDiagnostics(error: unknown): SanitizedAp
     ...(errorType !== undefined && { errorType }),
     ...(isRetryable !== undefined && { isRetryable }),
   });
+}
+
+/**
+ * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
+ * Uses a single attempt-first walk so mixed retry chains always attribute diagnostics to the latest failure.
+ * Never reads or emits `metadata.raw`, `message`, `requestBodyValues`, or HTTP headers.
+ */
+export function extractSanitizedApiErrorDiagnostics(
+  error: unknown,
+  maxDepth = 8,
+): SanitizedApiErrorDiagnostics | undefined {
+  return walkErrorChain(
+    error,
+    (candidate) => {
+      if (APICallError.isInstance(candidate)) {
+        return extractFromApiCallError(candidate);
+      }
+      const transportCode = readKnownTransportErrorCode(candidate);
+      return transportCode !== undefined
+        ? Object.freeze({ errorCode: transportCode, errorType: 'transport' })
+        : undefined;
+    },
+    maxDepth,
+  );
 }
 
 /**

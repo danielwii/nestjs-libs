@@ -395,7 +395,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     if (exception.isFatal()) {
       this.captureExceptionBySentry(exception, host);
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} ${exception}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
         .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
@@ -431,7 +431,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     if (exception.isFatal()) {
       this.captureExceptionBySentry(exception, host);
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} ${exception}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
         .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;

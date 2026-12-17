@@ -10,8 +10,6 @@ import {
 import { ThrottlerException } from '@nestjs/throttler';
 
 import { AbstractEnvironmentVariables, AppConfigure, SysEnv } from '@app/env';
-import { APP_NAME } from '@app/utils/app-logger';
-import { prodFormatter } from '@app/utils/log-formatter';
 
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
@@ -22,12 +20,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { status as GrpcStatus } from '@grpc/grpc-js';
-import { configure, reset as resetLogTape } from '@logtape/logtape';
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
 import { ZodError } from 'zod';
 
-import type { LogRecord } from '@logtape/logtape';
 import type { ArgumentsHost } from '@nestjs/common';
 import type { Observable } from 'rxjs';
 
@@ -1107,112 +1103,5 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
     await filter.catch(exception, host2.host);
     expect(getResponseBody(host2.response).message).toBe('fallback raw');
     expect(app.get).toHaveBeenCalledTimes(1);
-  });
-});
-
-// ==================== Oops.Panic Stack Logging (prodFormatter) ====================
-
-describe('AnyExceptionFilter: Oops.Panic stack logging with prodFormatter', () => {
-  const capturedLogs: LogRecord[] = [];
-  const originalNodeEnv = process.env.NODE_ENV;
-
-  const formatProdLines = (): Array<{ level: string; message: string }> => {
-    process.env.NODE_ENV = 'production';
-    try {
-      return capturedLogs.map((record) => JSON.parse(prodFormatter(record)) as { level: string; message: string });
-    } finally {
-      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = originalNodeEnv;
-    }
-  };
-
-  beforeEach(async () => {
-    capturedLogs.length = 0;
-    await resetLogTape();
-    await configure({
-      sinks: {
-        capture: (record) => {
-          capturedLogs.push(record);
-        },
-      },
-      loggers: [
-        { category: ['logtape', 'meta'], lowestLevel: 'warning', sinks: [] },
-        { category: [APP_NAME], lowestLevel: 'debug', sinks: ['capture'] },
-      ],
-    });
-  });
-
-  afterEach(async () => {
-    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = originalNodeEnv;
-    await resetLogTape();
-  });
-
-  it('logs ERROR with stack trace for HTTP Oops.Panic', async () => {
-    const filter = new AnyExceptionFilter();
-    const { host } = createHttpHost();
-    const panic = new Oops.Panic({
-      errorCode: ErrorCodes.SYSTEM_DATABASE_ERROR,
-      oopsCode: 'GN09',
-      userMessage: '系統繁忙，請稍後重試',
-      internalDetails: 'http panic stack check',
-    });
-
-    await filter.catch(panic, host);
-
-    const errorLines = formatProdLines().filter((entry) => entry.level === 'ERROR');
-    expect(errorLines).toHaveLength(1);
-    expect(errorLines[0]!.message).toContain('Oops.Panic');
-    expect(errorLines[0]!.message).toContain("stack:'StackTrace: Panic:");
-    expect(errorLines[0]!.message).toContain('any-exception.filter.spec.ts');
-  });
-
-  it('logs ERROR with stack trace for GraphQL Oops.Panic', async () => {
-    const filter = new AnyExceptionFilter();
-    const { host } = createGraphqlHost();
-    const panic = new Oops.Panic({
-      errorCode: ErrorCodes.EXTERNAL_SERVICE_ERROR,
-      oopsCode: 'GN10',
-      userMessage: '服務暫時不可用，請稍後重試',
-      internalDetails: 'graphql panic stack check',
-    });
-
-    await expect(filter.catch(panic, host)).rejects.toBeInstanceOf(GraphQLError);
-
-    const errorLines = formatProdLines().filter((entry) => entry.level === 'ERROR');
-    expect(errorLines).toHaveLength(1);
-    expect(errorLines[0]!.message).toContain('GraphQL Oops.Panic');
-    expect(errorLines[0]!.message).toContain("stack:'StackTrace: Panic:");
-    expect(errorLines[0]!.message).toContain('any-exception.filter.spec.ts');
-  });
-
-  it('keeps HTTP and GraphQL Oops (422) and Oops.Block (403) at WARNING without stack trace', async () => {
-    const filter = new AnyExceptionFilter();
-
-    const httpOops = new Oops({
-      errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
-      oopsCode: 'GN01',
-      userMessage: 'invalid input',
-    });
-    const httpBlock = Oops.Block.Forbidden('admin');
-    const gqlOops = new Oops({
-      errorCode: ErrorCodes.BUSINESS_RULE_VIOLATION,
-      oopsCode: 'TS05',
-      userMessage: 'rule blocked',
-    });
-    const gqlBlock = Oops.Block.Unauthorized('expired token');
-
-    await filter.catch(httpOops, createHttpHost().host);
-    await filter.catch(httpBlock, createHttpHost().host);
-    await expect(filter.catch(gqlOops, createGraphqlHost().host)).rejects.toBeInstanceOf(GraphQLError);
-    await expect(filter.catch(gqlBlock, createGraphqlHost().host)).rejects.toBeInstanceOf(GraphQLError);
-
-    const lines = formatProdLines();
-    expect(lines).toHaveLength(4);
-    for (const line of lines) {
-      expect(line.level).toBe('WARNING');
-      expect(line.message).not.toContain('stack:');
-      expect(line.message).not.toContain('any-exception.filter.spec.ts');
-    }
   });
 });
