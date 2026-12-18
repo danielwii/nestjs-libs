@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 
+import { shouldReportExceptionToSentry } from '@app/nest/exceptions/error-descriptor';
+import { captureFatalException } from '@app/nest/sentry/sentry-runtime';
 import { getAppLogger } from '@app/utils/app-logger';
 
 import type { BeforeApplicationShutdown } from '@nestjs/common';
@@ -73,17 +75,23 @@ export class TaskRegistryService implements BeforeApplicationShutdown {
     const controller = new AbortController();
 
     const timeout = setTimeout(() => {
+      const timeoutError = new Error(`Task "${name}" timed out after ${timeoutMs}ms`);
       this.logger.error`#run timeout (${timeoutMs}ms): ${name}`;
-      controller.abort(new Error(`Task "${name}" timed out after ${timeoutMs}ms`));
+      captureFatalException(timeoutError, { tags: { task: name, reason: 'timeout' } });
+      controller.abort(timeoutError);
     }, timeoutMs);
 
     const entry: RunningTask = { name, promise: Promise.resolve(), controller };
 
-    const taskPromise = fn({ signal: controller.signal })
+    const taskPromise = Promise.resolve()
+      .then(() => fn({ signal: controller.signal }))
       .catch((err: unknown) => {
-        // 超时触发的 AbortError 已在 setTimeout 回调打过 error 日志
+        // 超时触发的 AbortError 已在 setTimeout 回调打过 error 日志并上报
         if (!controller.signal.aborted) {
           this.logger.error`#run failed: ${name} ${err}`;
+          if (shouldReportExceptionToSentry(err)) {
+            captureFatalException(err, { tags: { task: name, reason: 'unhandled' } });
+          }
         }
       })
       .finally(() => {

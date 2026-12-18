@@ -1,6 +1,15 @@
+import { BadRequestException } from '@nestjs/common';
+
+import { ErrorCodes } from '@app/nest/exceptions/error-codes';
+import { Oops } from '@app/nest/exceptions/oops';
+import { flushSentry } from '@app/nest/sentry/sentry-runtime';
+import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
+
 import { TaskRegistryService } from './task-registry.service';
 
-import { describe, expect, it } from 'bun:test';
+import * as Sentry from '@sentry/bun';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { z } from 'zod';
 
 function createRegistry(): TaskRegistryService {
   return new TaskRegistryService();
@@ -124,5 +133,90 @@ describe('TaskRegistryService', () => {
     const registry = createRegistry();
     await registry.beforeApplicationShutdown('SIGTERM');
     expect(registry.shuttingDown).toBe(true);
+  });
+});
+
+describe('TaskRegistryService Sentry capture (LIBS-SPEC-003 S2 · T9)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+    try {
+      await Sentry.close(200);
+    } catch {
+      // ignore
+    }
+    Sentry.setCurrentClient(undefined as never);
+  });
+
+  it('T9: captures unhandled/sync throws, Oops.Panic, and timeouts while excluding 4xx Oops & protocol errors', async () => {
+    const receiver = startSentryTestReceiver();
+    cleanups.push(() => receiver.stop());
+
+    Sentry.init({
+      dsn: receiver.dsn,
+      integrations: (defaults) =>
+        defaults.filter(
+          (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
+        ),
+    });
+
+    const registry = createRegistry();
+
+    // Async unhandled Error -> reported
+    await registry.run('sync-devices', async () => {
+      throw new Error('unexpected-boom');
+    });
+
+    // Sync throw BEFORE returning Promise -> captured as unhandled & clears timeout timer (N3)
+    await registry.run(
+      'sync-throw-job',
+      (() => {
+        throw new Error('sync-before-promise');
+      }) as never,
+      { timeoutMs: 25 },
+    );
+
+    // Fatal Oops.Panic -> reported
+    await registry.run('sync-billing', async () => {
+      throw Oops.Panic.Database('db-down');
+    });
+
+    // Non-fatal 4xx Oops, Oops.Block, BadRequestException(400), ZodError -> NOT reported (A1)
+    await registry.run('expected-validation', async () => {
+      throw new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'T901', userMessage: 'skip' });
+    });
+    await registry.run('expected-block', async () => {
+      throw Oops.Block.Forbidden('forbidden');
+    });
+    await registry.run('expected-bad-request', async () => {
+      throw new BadRequestException('invalid task input');
+    });
+    await registry.run('expected-zod', async () => {
+      z.string().parse(123);
+    });
+
+    // Timeout -> reported with reason=timeout
+    await registry.run(
+      'slow-job',
+      async ({ signal }) => {
+        await sleep(5000, signal).catch(() => undefined);
+      },
+      { timeoutMs: 30 },
+    );
+
+    // Wait past sync-throw-job's 25ms timeout to prove timer was cleared and emits no fake timeout
+    await Bun.sleep(45);
+    await flushSentry(1500);
+    const receivedTags = receiver.events.map((e) => e.tags);
+    expect(receivedTags).toHaveLength(4);
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'sync-devices', reason: 'unhandled' }));
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'sync-throw-job', reason: 'unhandled' }));
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'sync-billing', reason: 'unhandled' }));
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'slow-job', reason: 'timeout' }));
+    expect(receivedTags).not.toContainEqual(expect.objectContaining({ task: 'sync-throw-job', reason: 'timeout' }));
   });
 });

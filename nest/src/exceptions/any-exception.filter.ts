@@ -5,13 +5,15 @@ import { SysEnv } from '@app/env';
 import { ApiRes } from '@app/nest/common/response';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { requestRouteForLog } from '@app/nest/interceptors/log-redaction';
+import { captureFatalException, normalizeEnvValue } from '@app/nest/sentry/sentry-runtime';
+import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
-import { isServerError, toErrorDescriptor } from './error-descriptor';
+import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
+import { Oops } from './oops';
 import { OopsError } from './oops-error';
 
-import * as Sentry from '@sentry/bun';
 import { GraphQLError } from 'graphql';
 import * as _ from 'radash';
 import { throwError } from 'rxjs';
@@ -165,6 +167,11 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // microservice 没挂 GrpcExceptionFilter（应经 connectGrpcMicroserviceWithBoundary）。退化成 INTERNAL
     // 并把接线错误喊出来，不杀进程。
     if (host.getType() === 'rpc') {
+      const miswiredError = Oops.Panic.Config(
+        'gRPC boundary misconfigured: AnyExceptionFilter cannot map RPC exceptions',
+        shouldReportExceptionToSentry(exception) ? { cause: exception } : undefined,
+      );
+      this.captureExceptionBySentry(miswiredError, host);
       this.logger
         .error`#catch RPC exception reached AnyExceptionFilter — gRPC microservice is missing GrpcExceptionFilter (use connectGrpcMicroserviceWithBoundary) ${exception}`;
       return throwError(() => ({
@@ -177,24 +184,16 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   private async catchHttpOrGraphql(exception: unknown, host: ArgumentsHost) {
-    const ctx = host.switchToHttp();
+    const hostType = host.getType<'http' | 'graphql' | 'ws'>();
+    const isGraphqlType = hostType === 'graphql';
     // GraphQL 场景 getResponse() 可能返回空对象，而非完整 Express Response
-    const rawResponse = ctx.getResponse<Response | Record<string, never>>();
-    const isGraphqlRequest = !('status' in rawResponse) || typeof rawResponse.status !== 'function';
+    const rawResponse = isGraphqlType ? undefined : host.switchToHttp().getResponse<Response | Record<string, never>>();
+    const isGraphqlRequest =
+      isGraphqlType || !rawResponse || !('status' in rawResponse) || typeof rawResponse.status !== 'function';
 
-    let request: IdentityRequest | undefined = ctx.getRequest();
+    const request = this.resolveRequest(host);
 
-    if (!request?.headers && host.getType<'http' | 'graphql'>() === 'graphql') {
-      const executionContext = host as unknown as ExecutionContext;
-      const gqlCtx = GqlExecutionContext.create(executionContext).getContext<{
-        req?: IdentityRequest;
-        request?: IdentityRequest;
-        expressReq?: IdentityRequest;
-      }>();
-      request = gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
-    }
-
-    if (host.getType<'http' | 'graphql' | 'ws'>() === 'ws') {
+    if (hostType === 'ws') {
       const ws = host.switchToWs();
       const client = ws.getClient<{ connectionParams?: Record<string, unknown> }>();
 
@@ -213,9 +212,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       const descriptor = toErrorDescriptor(exception);
       if (descriptor) {
         this.logMappedException(exception, request, descriptor, true);
-        if (isServerError(descriptor.httpStatus)) {
-          this.captureExceptionBySentry(exception, host);
-        }
+        this.captureNormalExceptionIfReportable(exception, host, descriptor);
         throw new GraphQLError(descriptor.message, {
           extensions: {
             code: descriptor.code,
@@ -227,7 +224,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       }
 
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
-      this.captureExceptionBySentry(exception, host);
+      this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
       throw new GraphQLError(UNKNOWN_ERROR_PUBLIC_MESSAGE, {
@@ -246,12 +243,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // response.status().json() 抛 `Cannot set headers after they are sent`）会变成
     // floating promise 的 unhandledRejection —— libs/lifecycle.ts 在 EXIT_ON_ERROR 下
     // 因此 process.exit(2)，一次客户端提前断开就能打挂整个进程。这里兜底吞掉过滤器
-    // 自身的内部失败，只记日志 + 尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
+    // 自身的内部失败，上报 Sentry、记日志并尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
     // 它们的 throw / Observable 是 Nest 期望的正常传播通道，不能被这层吞掉）。
     try {
       await this.handleHttp(exception, request, response, host);
       return;
     } catch (internalError) {
+      this.captureExceptionBySentry(internalError, host);
       this.logger
         .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${getErrorName(exception)} ${exception}: ${internalError}`;
       // 兜底写 500 本身也可能抛（如 body 序列化失败）；这是最后一道，只记日志。
@@ -287,9 +285,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     const descriptor = toErrorDescriptor(exception);
     if (descriptor) {
       this.logMappedException(exception, request, descriptor, false);
-      if (isServerError(descriptor.httpStatus)) {
-        this.captureExceptionBySentry(exception, host);
-      }
+      this.captureNormalExceptionIfReportable(exception, host, descriptor);
       this.respond(
         response,
         descriptor.httpStatus,
@@ -304,7 +300,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     }
 
     // 只有未被识别的异常才交给 Sentry
-    this.captureExceptionBySentry(exception, host);
+    this.captureNormalExceptionIfReportable(exception, host, null);
 
     // 使用 type guard helpers 安全提取 unknown 异常的属性
     this.logger
@@ -373,11 +369,66 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   /**
+   * 按协议边界严格解析请求对象：
+   * - GraphQL：仅从 GqlExecutionContext.getContext() 提取 req/request/expressReq，
+   *   绝不调用 switchToHttp().getRequest()（后者取到的是 resolver args[0] 即 parent，而非 HTTP request）。
+   * - RPC：无 HTTP 请求上下文，返回 undefined。
+   */
+  private resolveRequest(host: ArgumentsHost): IdentityRequest | undefined {
+    const hostType = host.getType<'http' | 'graphql' | 'rpc' | 'ws'>();
+    if (hostType === 'rpc') {
+      return undefined;
+    }
+
+    if (hostType === 'graphql') {
+      try {
+        const gqlCtx = GqlExecutionContext.create(host as unknown as ExecutionContext).getContext<{
+          req?: IdentityRequest;
+          request?: IdentityRequest;
+          expressReq?: IdentityRequest;
+        }>();
+        return gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
+      } catch {
+        // Minimal GraphQL test hosts without Nest ExecutionContext fall back to RequestContext.
+        return undefined;
+      }
+    }
+
+    try {
+      return host.switchToHttp().getRequest<IdentityRequest | undefined>();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * 选择性捕获异常到 Sentry
    * 业务异常（4xx Oops / Block）不应该被 Sentry 捕获，因为这些是预期的业务逻辑
    */
-  private captureExceptionBySentry(exception: unknown, _host: ArgumentsHost): void {
-    Sentry.captureException(exception);
+  private extractUserId(host: ArgumentsHost): string | undefined {
+    const request = this.resolveRequest(host);
+    return normalizeEnvValue(request?.user?.uid) ?? normalizeEnvValue(RequestContext.get<string>('userId'));
+  }
+
+  private captureNormalExceptionIfReportable(
+    exception: unknown,
+    host: ArgumentsHost,
+    descriptor?: HttpErrorDescriptor | null,
+  ): void {
+    const reportable =
+      descriptor !== undefined ? shouldReportDescriptorToSentry(descriptor) : shouldReportExceptionToSentry(exception);
+    if (reportable) {
+      this.captureExceptionBySentry(exception, host);
+    }
+  }
+
+  private captureExceptionBySentry(exception: unknown, host: ArgumentsHost): void {
+    const userId = this.extractUserId(host);
+    const tags = host.getType() === 'rpc' ? { transport: 'rpc', miswired: 'true' } : undefined;
+    captureFatalException(exception, {
+      ...(userId !== undefined ? { userId } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+    });
   }
 
   /**
@@ -392,8 +443,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
     response: Response,
     host: ArgumentsHost,
   ) {
+    this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
-      this.captureExceptionBySentry(exception, host);
       this.logger
         .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {
@@ -428,8 +479,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
     request: IdentityRequest | undefined,
     host: ArgumentsHost,
   ): Promise<never> {
+    this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
-      this.captureExceptionBySentry(exception, host);
       this.logger
         .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {

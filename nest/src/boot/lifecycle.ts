@@ -1,12 +1,16 @@
 import { SysEnv } from '@app/env';
 import { grpcMicroserviceRef, grpcPort, shutdownState } from '@app/nest/boot/shutdown-state';
 import { ConnectionManagerService } from '@app/nest/connection/connection-manager.service';
+import {
+  captureFatalException,
+  exitWithSentryFlush,
+  registerAppProcessErrorPolicy,
+} from '@app/nest/sentry/sentry-runtime';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage } from '@app/utils/error';
 
 import os from 'node:os';
 
-import * as Sentry from '@sentry/bun';
 import * as _ from 'radash';
 
 import type { INestApplication } from '@nestjs/common';
@@ -70,62 +74,64 @@ export const runApp = <App extends INestApplication>(app: App) => {
   const logger = getAppLogger('boot', 'AppRunner');
   logger.info`(${os.hostname}) runApp in (${SysEnv.environment.env}) env`;
 
-  process.on('uncaughtException', (err) => {
-    if ((err as unknown) === 'request closed') return;
+  registerAppProcessErrorPolicy({
+    onUncaughtException: (err) => {
+      if (err === 'request closed') return;
 
-    // 忽略 graphql-upload-ts 库的已知 bug：文件清理时的 callback 错误
-    // 这个错误不影响业务逻辑，只是清理临时文件时的内部错误
-    // 注意：不检查堆栈路径，因为 webpack 打包后路径会改变（本地 src/，生产 webpack://）
-    if (err instanceof TypeError && err.message === 'callback is not a function') {
-      logger.warning`(${os.hostname}) Ignored known graphql-upload-ts cleanup error: ${err.message}`;
-      return;
-    }
+      // 忽略 graphql-upload-ts 库的已知 bug：文件清理时的 callback 错误
+      // 这个错误不影响业务逻辑，只是清理临时文件时的内部错误
+      // 注意：不检查堆栈路径，因为 webpack 打包后路径会改变（本地 src/，生产 webpack://）
+      if (err instanceof TypeError && err.message === 'callback is not a function') {
+        logger.warning`(${os.hostname}) Ignored known graphql-upload-ts cleanup error: ${err.message}`;
+        return;
+      }
 
-    logger.error`(${os.hostname}) uncaughtException: ${err}`;
-    if (SysEnv.EXIT_ON_ERROR) {
-      Sentry.captureException(err);
-      app
-        .close()
-        .catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          logger.error`(${os.hostname}) exit by uncaughtException error: ${message}`;
-        })
-        .finally(() => {
-          logger.error`(${os.hostname}) exit by uncaughtException...`;
-          process.exit(1);
-        });
-    }
-  });
-  process.on('unhandledRejection', (err: unknown) => {
-    const maybeError = err instanceof Error ? err : undefined;
-    const isAiNoOutputError =
-      maybeError?.name === 'AI_NoOutputGeneratedError' ||
-      (maybeError?.message && /no output generated/i.test(maybeError.message));
+      logger.error`(${os.hostname}) uncaughtException: ${err}`;
+      captureFatalException(err, { tags: { mechanism: 'uncaughtException' } });
+      if (SysEnv.EXIT_ON_ERROR) {
+        app
+          .close()
+          .catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error`(${os.hostname}) exit by uncaughtException error: ${message}`;
+          })
+          .finally(() => {
+            logger.error`(${os.hostname}) exit by uncaughtException...`;
+            void exitWithSentryFlush(1);
+          });
+      }
+    },
+    onUnhandledRejection: (err: unknown) => {
+      const maybeError = err instanceof Error ? err : undefined;
+      const isAiNoOutputError =
+        maybeError?.name === 'AI_NoOutputGeneratedError' ||
+        Boolean(maybeError?.message && /no output generated/i.test(maybeError.message));
 
-    if (isAiNoOutputError) {
-      // 设计意图：LLMService 已统一处理 NoOutputError 并检查 signal.aborted
-      // 如果走到这里，说明是 unhandledRejection（floating promise 未正确处理）
-      // 记录警告但不退出，因为可能是预期的 abort
+      if (isAiNoOutputError) {
+        // 设计意图：LLMService 已统一处理 NoOutputError 并检查 signal.aborted
+        // 如果走到这里，说明是 unhandledRejection（floating promise 未正确处理）
+        // 记录警告但不退出，因为可能是预期的 abort
+        const detail = formatRejectionDetail(err);
+        logger.warning`(${os.hostname}) unhandledRejection: AI_NoOutputGeneratedError (likely abort):\n${detail}`;
+        return;
+      }
+
       const detail = formatRejectionDetail(err);
-      logger.warning`(${os.hostname}) unhandledRejection: AI_NoOutputGeneratedError (likely abort):\n${detail}`;
-      return;
-    }
-
-    const detail = formatRejectionDetail(err);
-    logger.error`(${os.hostname}) unhandledRejection:\n${detail}`;
-    if (SysEnv.EXIT_ON_ERROR) {
-      Sentry.captureException(err);
-      app
-        .close()
-        .catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          logger.error`(${os.hostname}) exit by unhandledRejection error: ${message}`;
-        })
-        .finally(() => {
-          logger.error`(${os.hostname}) exit by unhandledRejection...\n${formatRejectionDetail(err)}`;
-          process.exit(2);
-        });
-    }
+      logger.error`(${os.hostname}) unhandledRejection:\n${detail}`;
+      captureFatalException(err, { tags: { mechanism: 'unhandledRejection' } });
+      if (SysEnv.EXIT_ON_ERROR) {
+        app
+          .close()
+          .catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error`(${os.hostname}) exit by unhandledRejection error: ${message}`;
+          })
+          .finally(() => {
+            logger.error`(${os.hostname}) exit by unhandledRejection...\n${formatRejectionDetail(err)}`;
+            void exitWithSentryFlush(2);
+          });
+      }
+    },
   });
   process.on('beforeExit', (reason) => {
     logger[reason ? 'error' : 'info']`(${os.hostname}) App will exit cause: ${reason}`;
@@ -263,26 +269,26 @@ export const runApp = <App extends INestApplication>(app: App) => {
 
     // --- Phase 5: 退出 ---
     logger.info`(${os.hostname}) [${signal}] Phase 5: exit at +${elapsed()} exitCode=${exitCode}`;
-    process.exit(exitCode);
+    await exitWithSentryFlush(exitCode);
   };
 
   process.on('SIGINT', () => {
     gracefulShutdown('SIGINT', 0).catch((e: unknown) => {
       logger.error`shutdown error: ${e}`;
-      process.exit(1);
+      void exitWithSentryFlush(1);
     });
   });
   // SIGUSR1: memory-watchdog sidecar 触发的优雅重启（exit code 42 区分于 SIGTERM）
   process.on('SIGUSR1', () => {
     gracefulShutdown('SIGUSR1', 42).catch((e: unknown) => {
       logger.error`shutdown error: ${e}`;
-      process.exit(1);
+      void exitWithSentryFlush(1);
     });
   });
   process.on('SIGTERM', () => {
     gracefulShutdown('SIGTERM', 0).catch((e: unknown) => {
       logger.error`shutdown error: ${e}`;
-      process.exit(1);
+      void exitWithSentryFlush(1);
     });
   });
 

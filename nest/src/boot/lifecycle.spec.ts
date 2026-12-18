@@ -1,0 +1,303 @@
+import { flushSentry } from '@app/nest/sentry/sentry-runtime';
+import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
+
+import path from 'node:path';
+
+import * as Sentry from '@sentry/bun';
+import { afterEach, describe, expect, it } from 'bun:test';
+
+const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const PRELOAD_PATH = path.join(REPO_ROOT, 'instrument.ts');
+
+describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-003 S2 · T10)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+    try {
+      await Sentry.close(200);
+    } catch {
+      // ignore
+    }
+    Sentry.setCurrentClient(undefined as never);
+  });
+
+  function startReceiver(options?: { readonly delayMs?: number; readonly hangForever?: boolean }) {
+    const receiver = startSentryTestReceiver(options);
+    cleanups.push(() => receiver.stop());
+    return receiver;
+  }
+
+  async function runPreloadedScript(script: string, dsn: string, extraEnv?: Record<string, string>) {
+    const proc = Bun.spawn([process.execPath, '--preload', PRELOAD_PATH, '-e', script], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        SENTRY_ENVIRONMENT: '',
+        APP_ENV: '',
+        SENTRY_REQUIRED: '',
+        SENTRY_TRACES_SAMPLE_RATE: '',
+        SENTRY_DSN: dsn,
+        SENTRY_RELEASE: 't10-release@1.0.0',
+        NODE_ENV: 'test',
+        ...extraEnv,
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const [exitResult, stdout, stderr] = await Promise.all([
+      proc.exited.then((exitCode) => ({ exitCode, exitedAtMs: Date.now() })),
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { ...exitResult, stdout, stderr };
+  }
+
+  it('T10(a): suppresses SDK default leak & ignored noise, captures repeated exceptions, and supports standalone scripts', async () => {
+    const receiver = startReceiver();
+    const script = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      import { flushSentry } from './nest/src/sentry/sentry-runtime';
+
+      SysEnv.EXIT_ON_ERROR = false;
+      const mockApp = {
+        get: () => { throw new Error('no-conn-manager'); },
+        getHttpServer: () => ({ close: (cb) => cb?.(), on: () => undefined }),
+        close: async () => undefined,
+      };
+      runApp(mockApp);
+
+      // Ignored cleanup, request closed, and AI_NoOutputGeneratedError noise must NOT be sent to Sentry
+      setTimeout(() => { throw new TypeError('callback is not a function'); }, 15);
+      // eslint-disable-next-line @typescript-eslint/only-throw-error -- runtime checks err === 'request closed'
+      setTimeout(() => { throw 'request closed'; }, 25);
+      setTimeout(() => {
+        const aiErr = new Error('No output generated');
+        aiErr.name = 'AI_NoOutputGeneratedError';
+        void Promise.reject(aiErr);
+      }, 35);
+      // Consecutive uncaught #1, uncaught #2, unhandledRejection #3 must ALL be captured
+      setTimeout(() => { throw new Error('first-uncaught'); }, 55);
+      setTimeout(() => { throw new RangeError('second-uncaught'); }, 90);
+      setTimeout(() => { void Promise.reject(new Error('third-rejection')); }, 125);
+      setTimeout(async () => {
+        await flushSentry(1500);
+        process.exit(0);
+      }, 220);
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    expect(receiver.events).toHaveLength(3);
+    expect(receiver.events.map((e) => e.type).filter((t) => t === 'RangeError')).toHaveLength(1);
+    expect(receiver.events.map((e) => e.type).filter((t) => t === 'Error')).toHaveLength(2);
+    expect(receiver.events.map((e) => e.tags?.mechanism).filter((m) => m === 'uncaughtException')).toHaveLength(2);
+    expect(receiver.events.map((e) => e.tags?.mechanism).filter((m) => m === 'unhandledRejection')).toHaveLength(1);
+
+    // Standalone script without runApp() still captures & exits non-zero
+    const standaloneReceiver = startReceiver();
+    const standaloneScript = `
+      setTimeout(() => { throw new Error('standalone-boom'); }, 20);
+      setTimeout(() => process.exit(0), 2500);
+    `;
+    const standaloneRes = await runPreloadedScript(standaloneScript, standaloneReceiver.dsn);
+    expect(standaloneRes.exitCode).toBe(1);
+    expect(standaloneReceiver.events).toHaveLength(1);
+    expect(standaloneReceiver.events[0]?.tags?.mechanism).toBe('uncaughtException');
+    expect(standaloneReceiver.getLastCompletionTimeMs()!).toBeLessThanOrEqual(standaloneRes.exitedAtMs);
+  }, 15_000);
+
+  it('T10(b): EXIT_ON_ERROR=true awaits HTTP completion before exiting with code 1 (uncaught) or code 2 (rejection)', async () => {
+    const r1 = startReceiver({ delayMs: 120 });
+    const s1 = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      SysEnv.EXIT_ON_ERROR = true;
+      runApp({
+        get: () => { throw new Error('skip'); },
+        getHttpServer: () => ({ close: (cb) => cb?.(), on: () => undefined }),
+        close: async () => undefined,
+      });
+      setTimeout(() => { throw new Error('fatal-uncaught'); }, 20);
+      setTimeout(() => process.exit(0), 2500);
+    `;
+    const r2 = startReceiver({ delayMs: 120 });
+    const s2 = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      SysEnv.EXIT_ON_ERROR = true;
+      runApp({
+        get: () => { throw new Error('skip'); },
+        getHttpServer: () => ({ close: (cb) => cb?.(), on: () => undefined }),
+        close: async () => undefined,
+      });
+      setTimeout(() => { void Promise.reject(new Error('fatal-rejection')); }, 20);
+      setTimeout(() => process.exit(0), 2500);
+    `;
+    const [res1, res2] = await Promise.all([runPreloadedScript(s1, r1.dsn), runPreloadedScript(s2, r2.dsn)]);
+    expect(res1.exitCode).toBe(1);
+    expect(r1.events).toHaveLength(1);
+    expect(r1.getLastCompletionTimeMs()!).toBeLessThanOrEqual(res1.exitedAtMs);
+
+    expect(res2.exitCode).toBe(2);
+    expect(r2.events).toHaveLength(1);
+    expect(r2.getLastCompletionTimeMs()!).toBeLessThanOrEqual(res2.exitedAtMs);
+  }, 15_000);
+
+  const makeShutdownScript = (mode: 'normal' | 'close_throws' | 'server_throws', signalToSend: string) => `
+    import * as Sentry from '@sentry/bun';
+    import { SysEnv } from './env/src';
+    import { runApp } from './nest/src/boot/lifecycle';
+
+    SysEnv.DRAIN_DELAY_MS = 0;
+    SysEnv.IN_FLIGHT_TIMEOUT_MS = 100;
+
+    runApp({
+      get: () => { throw new Error('skip'); },
+      getHttpServer: () => {
+        if (${mode === 'server_throws'}) {
+          throw new Error('getHttpServer failed');
+        }
+        return {
+          close: (cb) => cb?.(),
+          on: (ev, fn) => { if (ev === 'close') setTimeout(fn, 10); },
+        };
+      },
+      close: async () => {
+        console.log('__APP_CLOSE_CALLED__');
+        if (${mode === 'close_throws'}) {
+          throw new Error('app.close failed');
+        }
+      },
+    });
+
+    // Capture a pending error right before signal delivery and assert app.close() + HTTP completion before exit.
+    // Note: while SDK HTTP request is active, Sentry HTTP transport keeps the event loop alive; dedicated
+    // idle ref'd timer preservation when SDK transport has no active handles is tested explicitly in T10(d).
+    setTimeout(() => {
+      Sentry.captureException(new Error('pending-at-signal'));
+      process.kill(process.pid, '${signalToSend}');
+    }, 20);
+  `;
+
+  it('T10(c): awaits flush, runs app.close(), preserves SIGTERM(0)/SIGUSR1(42), and flushes outer errors', async () => {
+    const rTerm = startReceiver({ delayMs: 140 });
+    const rUsr1 = startReceiver({ delayMs: 140 });
+    const rTermCloseErr = startReceiver({ delayMs: 140 });
+    const rCloseErr = startReceiver({ delayMs: 140 });
+    const rTermErr = startReceiver({ delayMs: 140 });
+    const rIntErr = startReceiver({ delayMs: 140 });
+    const rUsr1Err = startReceiver({ delayMs: 140 });
+
+    const [termRes, usr1Res, termCloseErrRes, closeErrRes, termErrRes, intErrRes, usr1ErrRes] = await Promise.all([
+      runPreloadedScript(makeShutdownScript('normal', 'SIGTERM'), rTerm.dsn),
+      runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rUsr1.dsn),
+      runPreloadedScript(makeShutdownScript('close_throws', 'SIGTERM'), rTermCloseErr.dsn),
+      runPreloadedScript(makeShutdownScript('close_throws', 'SIGUSR1'), rCloseErr.dsn),
+      runPreloadedScript(makeShutdownScript('server_throws', 'SIGTERM'), rTermErr.dsn),
+      runPreloadedScript(makeShutdownScript('server_throws', 'SIGINT'), rIntErr.dsn),
+      runPreloadedScript(makeShutdownScript('server_throws', 'SIGUSR1'), rUsr1Err.dsn),
+    ]);
+
+    expect(termRes.exitCode).toBe(0);
+    expect(termRes.stdout).toContain('__APP_CLOSE_CALLED__');
+    expect(rTerm.events).toHaveLength(1);
+    expect(rTerm.getLastCompletionTimeMs()!).toBeLessThanOrEqual(termRes.exitedAtMs);
+
+    expect(usr1Res.exitCode).toBe(42);
+    expect(usr1Res.stdout).toContain('__APP_CLOSE_CALLED__');
+    expect(rUsr1.events).toHaveLength(1);
+    expect(rUsr1.getLastCompletionTimeMs()!).toBeLessThanOrEqual(usr1Res.exitedAtMs);
+
+    // app.close() throws inside try/catch -> Phase 5 still flushes and preserves SIGTERM(0) / SIGUSR1(42)
+    expect(termCloseErrRes.exitCode).toBe(0);
+    expect(termCloseErrRes.stdout).toContain('__APP_CLOSE_CALLED__');
+    expect(rTermCloseErr.events).toHaveLength(1);
+    expect(rTermCloseErr.getLastCompletionTimeMs()!).toBeLessThanOrEqual(termCloseErrRes.exitedAtMs);
+
+    expect(closeErrRes.exitCode).toBe(42);
+    expect(closeErrRes.stdout).toContain('__APP_CLOSE_CALLED__');
+    expect(rCloseErr.events).toHaveLength(1);
+    expect(rCloseErr.getLastCompletionTimeMs()!).toBeLessThanOrEqual(closeErrRes.exitedAtMs);
+
+    // Outer .catch() across SIGTERM, SIGINT, SIGUSR1 -> all flush and exit with code 1
+    for (const [res, rec] of [
+      [termErrRes, rTermErr],
+      [intErrRes, rIntErr],
+      [usr1ErrRes, rUsr1Err],
+    ] as const) {
+      expect(res.exitCode).toBe(1);
+      expect(rec.events).toHaveLength(1);
+      expect(rec.getLastCompletionTimeMs()!).toBeLessThanOrEqual(res.exitedAtMs);
+    }
+  }, 15_000);
+
+  it('T10(d): enforces full wall-clock flush deadline (refd timer keeps idle exit 42) and handles hung/rejected flush', async () => {
+    const rHang = startReceiver({ hangForever: true });
+    const startMs = Date.now();
+    const hangRes = await runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rHang.dsn);
+    const elapsedMs = Date.now() - startMs;
+    expect(hangRes.exitCode).toBe(42);
+    expect(rHang.getArrivedRequestsCount()).toBeGreaterThanOrEqual(1);
+    expect(rHang.events).toHaveLength(0);
+    // Must wait out the ~2000ms wall-clock flush bound rather than exiting immediately
+    expect(elapsedMs).toBeGreaterThanOrEqual(1500);
+    expect(elapsedMs).toBeLessThan(3500);
+
+    // Idle no-other-keepalive subprocess calling fire-and-forget void exitWithSentryFlush (matching crash callers):
+    // client.flush() never settles and spawns ZERO sockets/timers. ONLY flushSentry()'s ref'd setTimeout keeps Bun
+    // alive until 180ms and preserves exit code 42 (mutating flushSentry's timer to .unref() collapses this to exit 0).
+    const okServer = startReceiver();
+    const idleStartMs = Date.now();
+    const idleProc = Bun.spawn(
+      [
+        process.execPath,
+        '-e',
+        `import * as Sentry from '@sentry/bun';
+         import { exitWithSentryFlush } from './nest/src/sentry/sentry-runtime';
+         Sentry.init({
+           dsn: '${okServer.dsn}',
+           integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection'),
+         });
+         const client = Sentry.getClient();
+         client.flush = () => new Promise(() => undefined);
+         void exitWithSentryFlush(42, 180);`,
+      ],
+      { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
+    );
+    const idleExitCode = await idleProc.exited;
+    const idleElapsedMs = Date.now() - idleStartMs;
+    expect(idleExitCode).toBe(42);
+    expect(idleElapsedMs).toBeGreaterThanOrEqual(140);
+    expect(idleElapsedMs).toBeLessThan(1500);
+
+    // Direct SDK client flush edge cases: never-resolving Promise vs rejecting Promise
+    Sentry.init({
+      dsn: okServer.dsn,
+      integrations: (defaults) =>
+        defaults.filter(
+          (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
+        ),
+    });
+    const client = Sentry.getClient()!;
+    const origFlush = client.flush.bind(client);
+
+    client.flush = () => new Promise<boolean>(() => undefined);
+    const hungStart = Date.now();
+    const hungResult = await flushSentry(120);
+    expect(hungResult).toEqual({ flushed: false, timedOut: true });
+    expect(Date.now() - hungStart).toBeGreaterThanOrEqual(90);
+    expect(Date.now() - hungStart).toBeLessThan(800);
+
+    client.flush = () => Promise.reject(new Error('sdk-flush-rejected'));
+    const rejectedResult = await flushSentry(120);
+    expect(rejectedResult).toEqual({ flushed: false, timedOut: false });
+
+    client.flush = origFlush;
+  }, 15_000);
+});

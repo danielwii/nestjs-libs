@@ -7,21 +7,30 @@ import {
   UnauthorizedException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host';
 import { ThrottlerException } from '@nestjs/throttler';
 
 import { AbstractEnvironmentVariables, AppConfigure, SysEnv } from '@app/env';
+import { flushSentry } from '@app/nest/sentry/sentry-runtime';
+import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
+import { RequestContext } from '@app/nest/trace/request-context';
+import { devFormatter } from '@app/utils/log-formatter';
 
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
 import { Oops } from './oops';
+import { OopsError } from './oops-error';
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { status as GrpcStatus } from '@grpc/grpc-js';
+import { configure, getConsoleSink, reset as resetLogTape } from '@logtape/logtape';
+import * as Sentry from '@sentry/bun';
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
+import { lastValueFrom, throwError } from 'rxjs';
 import { ZodError } from 'zod';
 
 import type { ArgumentsHost } from '@nestjs/common';
@@ -1103,5 +1112,210 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
     await filter.catch(exception, host2.host);
     expect(getResponseBody(host2.response).message).toBe('fallback raw');
     expect(app.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+    try {
+      Sentry.getGlobalScope().setUser(null);
+      Sentry.getIsolationScope().setUser(null);
+      Sentry.getCurrentScope().setUser(null);
+      await Sentry.close(200);
+    } catch {
+      // ignore cleanup error
+    }
+    Sentry.setCurrentClient(undefined as never);
+  });
+
+  function setupSentryWithReceiver(beforeSendHook?: (event: Sentry.ErrorEvent, hint: Sentry.EventHint) => void) {
+    const receiver = startSentryTestReceiver();
+    cleanups.push(() => receiver.stop());
+
+    Sentry.getGlobalScope().setUser(null);
+    Sentry.getIsolationScope().setUser(null);
+    Sentry.getCurrentScope().setUser(null);
+    Sentry.init({
+      dsn: receiver.dsn,
+      integrations: (defaults) =>
+        defaults.filter(
+          (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
+        ),
+      beforeSend(event, hint) {
+        beforeSendHook?.(event, hint);
+        return event;
+      },
+    });
+
+    return receiver.events;
+  }
+
+  it('T7: reports miswired rpc Panic (without leaking 4xx causes) and exact handleHttp internalError with stderr log', async () => {
+    const originals: unknown[] = [];
+    const received = setupSentryWithReceiver((_event, hint) => {
+      originals.push(hint.originalException);
+    });
+
+    const filter = new AnyExceptionFilter();
+    const rpcHost = {
+      getType: () => 'rpc',
+      switchToHttp: () => ({ getRequest: () => undefined, getResponse: () => ({}) }),
+      switchToWs: () => ({ getClient: () => ({}) }),
+    } as unknown as ArgumentsHost;
+
+    // (a1) miswired RPC with 5xx Error -> reports structured Oops.Panic(GN11) wrapping rpcErr as cause
+    const rpcErr = new Error('miswired-rpc-boom');
+    const rpcObs$ = filter.catch(rpcErr, rpcHost) as ReturnType<typeof throwError>;
+    await expect(lastValueFrom(rpcObs$)).rejects.toMatchObject({ code: GrpcStatus.INTERNAL });
+    await flushSentry(1500);
+
+    expect(received).toHaveLength(1);
+    expect(originals[0]).toBeInstanceOf(Oops.Panic);
+    expect((originals[0] as OopsError).oopsCode).toBe('GN11');
+    expect((originals[0] as Error).cause).toBe(rpcErr);
+    expect(received[0]?.tags).toMatchObject({ transport: 'rpc', miswired: 'true' });
+
+    // (a2) miswired RPC with 4xx Block / BadRequestException -> still reports structured wiring Panic, NEVER raw 4xx cause
+    const rpc4xxBlock = Oops.Block.Forbidden('rpc-4xx-forbidden');
+    const rpc4xxHttp = new BadRequestException('rpc-400-bad');
+    await expect(
+      lastValueFrom(filter.catch(rpc4xxBlock, rpcHost) as ReturnType<typeof throwError>),
+    ).rejects.toMatchObject({ code: GrpcStatus.INTERNAL });
+    await expect(
+      lastValueFrom(filter.catch(rpc4xxHttp, rpcHost) as ReturnType<typeof throwError>),
+    ).rejects.toMatchObject({ code: GrpcStatus.INTERNAL });
+    await flushSentry(1500);
+
+    expect(received).toHaveLength(3);
+    expect(originals[1]).toBeInstanceOf(Oops.Panic);
+    expect((originals[1] as OopsError).oopsCode).toBe('GN11');
+    expect((originals[1] as Error).cause).toBeUndefined();
+    expect(originals[2]).toBeInstanceOf(Oops.Panic);
+    expect((originals[2] as OopsError).oopsCode).toBe('GN11');
+    expect((originals[2] as Error).cause).toBeUndefined();
+
+    // (b) HTTP 4xx input causes response.status() to throw internalError -> ONLY internalError hits Sentry & error logged
+    const stderrLines: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      stderrLines.push(args.map((a) => String(a)).join(' '));
+    };
+    cleanups.push(() => {
+      console.error = origError;
+    });
+    await configure({
+      reset: true,
+      sinks: { console: getConsoleSink({ formatter: devFormatter }) },
+      loggers: [
+        { category: ['logtape', 'meta'], sinks: ['console'], lowestLevel: 'warning' },
+        { category: [], sinks: ['console'], lowestLevel: 'debug' },
+      ],
+    });
+    cleanups.push(async () => {
+      await resetLogTape();
+    });
+
+    const internalError = new TypeError('headers-write-failed-internal');
+    const oops4xx = new Oops({
+      errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+      oopsCode: 'T7B1',
+      userMessage: 'expected validation',
+    });
+    const brokenResponse = {
+      headersSent: false,
+      status: mock(() => {
+        throw internalError;
+      }),
+      json: mock(() => brokenResponse),
+      end: mock(() => brokenResponse),
+    };
+    const brokenHost = createHttpHost({ response: brokenResponse as never });
+
+    await filter.catch(oops4xx, brokenHost.host);
+    await flushSentry(1500);
+
+    expect(received).toHaveLength(4);
+    expect(originals[3]).toBe(internalError);
+    expect(originals[3]).not.toBe(oops4xx);
+    expect(received[3]?.type).toBe('TypeError');
+    const joinedStderr = Bun.stripANSI(stderrLines.join('\n'));
+    expect(joinedStderr).toContain('HTTP filter itself failed');
+    expect(joinedStderr).toContain('headers-write-failed-internal');
+  });
+
+  it('T8: attaches caller user.id via ExecutionContextHost GraphQL (ignoring parent.user.uid) & RequestContext while excluding 4xx', async () => {
+    const received = setupSentryWithReceiver();
+    const filter = new AnyExceptionFilter();
+
+    // HTTP 500 attaches request.user.uid
+    const httpHost = createHttpHost({
+      request: createMockRequest({ uid: 'http-uid-42' }),
+    });
+    await filter.catch(new Error('http-fatal-500'), httpHost.host);
+
+    // Real Nest ExecutionContextHost GraphQL resolver host where parent has user.uid -> MUST read req caller, NOT parent!
+    const realGqlHostWithParent = new ExecutionContextHost([
+      { user: { uid: 'parent-owner-uid' } },
+      {},
+      { req: { ip: '127.0.0.1', headers: {}, user: { uid: 'gql-caller-uid-77' }, path: '/graphql' } },
+      {},
+    ]);
+    realGqlHostWithParent.setType('graphql');
+    await expect(
+      filter.catch(new Error('gql-resolver-boom'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+
+    // GraphQL Panic falls back to RequestContext userId when GraphQL context request has no user
+    const realGqlHostNoUser = new ExecutionContextHost([
+      { user: { uid: 'parent-should-never-leak' } },
+      {},
+      { req: { ip: '127.0.0.1', headers: {}, path: '/graphql' } },
+      {},
+    ]);
+    realGqlHostNoUser.setType('graphql');
+    const gqlPanic = Oops.Panic.Database('gql-db-panic');
+    await expect(
+      RequestContext.run({ userId: 'gql-uid-99' }, () => filter.catch(gqlPanic, realGqlHostNoUser) as Promise<unknown>),
+    ).rejects.toBeInstanceOf(GraphQLError);
+
+    // HTTP & GraphQL 4xx Oops, Oops.Block, HttpException(400), NotFoundException(404) must ALL be excluded
+    await filter.catch(
+      new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'T84X', userMessage: '422' }),
+      createHttpHost().host,
+    );
+    await filter.catch(Oops.Block.Forbidden('forbidden'), createHttpHost().host);
+    await filter.catch(new HttpException('bad', HttpStatus.BAD_REQUEST), createHttpHost().host);
+    await filter.catch(new NotFoundException('missing'), createHttpHost().host);
+
+    await expect(
+      filter.catch(
+        new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'GQL4', userMessage: 'gql-422' }),
+        realGqlHostWithParent,
+      ) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(Oops.Block.Forbidden('gql-forbidden'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(new BadRequestException('gql-bad-request'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(new NotFoundException('gql-missing'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+
+    await flushSentry(1500);
+    expect(received).toHaveLength(3);
+    const users = received.map((r) => r.user);
+    expect(users).toContainEqual({ id: 'http-uid-42' });
+    expect(users).toContainEqual({ id: 'gql-caller-uid-77' });
+    expect(users).toContainEqual({ id: 'gql-uid-99' });
+    expect(users).not.toContainEqual({ id: 'parent-owner-uid' });
+    expect(users).not.toContainEqual({ id: 'parent-should-never-leak' });
   });
 });

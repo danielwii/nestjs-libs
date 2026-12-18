@@ -10,13 +10,11 @@
  * - LogTape 日志初始化（必须在所有模块 import 前完成）
  * - gRPC 请求自动 tracing + traceparent 传播
  * - 可选：Langfuse span 导出（AI 相关 span）
- * - 可选：Sentry 错误追踪 + OTel 接管
+ * - 可选：Sentry 错误追踪（native `@sentry/bun`，仅错误追踪，不接管 OTel）
  *
- * OTel 策略（二选一，由 SENTRY_DSN 决定）：
- * - Sentry 模式（SENTRY_DSN 已设置）：Sentry 接管 OTel（TracerProvider/ContextManager/Propagator/Sampler），
- *   Langfuse 作为额外 SpanProcessor 挂载，HTTP tracing 由 Sentry httpIntegration 处理
- * - Dev 模式（SENTRY_DSN 未设置）：最小化 NodeSDK，仅生成 traceId，
- *   HTTP tracing 由 bootstrap.ts 中的 otelTraceMiddleware 处理
+ * OTel 策略：
+ * - 独立 NodeSDK（Minimal + GrpcInstrumentation + 可选 HTTP instrumentation）始终负责 OTel traceId/context，
+ *   Langfuse（LANGFUSE_ENABLED=true）作为额外 SpanProcessor 挂载；HTTP tracing 未开 APP_OTEL_HTTP_INSTRUMENTATION_ENABLED 时由 bootstrap.ts 的 otelTraceMiddleware 处理
  *
  * gRPC Trace 传播机制：
  * - 客户端通过 gRPC metadata 传递 traceparent header
@@ -41,7 +39,7 @@
  *     路由信息在 `http.target` / `url.path` 属性里，按属性聚合即可；需要路由模板
  *     (`GET /users/:id`) 的应用应注册框架层 instrumentation（NestJS / Express），
  *     由它在路由匹配后填 `http.route` 并 enrich span name。
- * - SENTRY_DSN: Sentry DSN（启用 Sentry 接管 OTel + 错误追踪）
+ * - SENTRY_DSN: Sentry DSN（启用 Sentry 错误上报，仅结构化异常，OTel 仍由独立 NodeSDK 负责）
  *
  * 注意事项：
  * - 必须在 NestJS 启动前加载（使用 --preload）
@@ -60,6 +58,15 @@ import {
   resolveOtlpTraceProtocol,
 } from '@app/nest/boot/otlp-trace-exporter';
 import { configureLogging } from '@app/nest/logging';
+import {
+  attachSentryTransportMonitor,
+  evaluateSentryStartupContract,
+  installSentryProcessErrorHandlers,
+  normalizeEnvValue,
+  resolveSentryConfig,
+  SentryStartupContractError,
+  wrapSentryBeforeSend,
+} from '@app/nest/sentry/sentry-runtime';
 
 import {
   bindOtelFlush,
@@ -77,7 +84,9 @@ import { diag } from '@opentelemetry/api';
 import { getStringFromEnv } from '@opentelemetry/core';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import * as Sentry from '@sentry/bun';
 
+import type { SentryStartupDiagnostic } from '@app/nest/sentry/sentry-runtime';
 import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
 
 export { flushOtel };
@@ -224,41 +233,106 @@ function createLangfuseProcessor(): unknown | null {
  * 同时影响 Langfuse——95% 的 span 在创建时就被丢弃，Langfuse 收不到 trace 元数据。
  * 现在 Sentry 和 OTel/Langfuse 彻底分离，各管各的。
  */
+function emitSentryStartupDiagnostic(diagnostic: SentryStartupDiagnostic) {
+  if (diagnostic.code === 'SENTRY_SKIPPED') {
+    sentryLogger.debug`${diagnostic.message}`;
+    return;
+  }
+  const line = `${diagnostic.code}: ${diagnostic.message}`;
+  if (diagnostic.level === 'error') {
+    sentryLogger.error`${line}`;
+  } else if (diagnostic.level === 'warning') {
+    sentryLogger.warning`${line}`;
+  } else {
+    sentryLogger.info`${line}`;
+  }
+}
+
 function bootstrapSentry() {
+  const config = resolveSentryConfig();
+  const diagnostics = evaluateSentryStartupContract(config);
+  for (const diagnostic of diagnostics) {
+    emitSentryStartupDiagnostic(diagnostic);
+  }
+
+  const fatalDiagnostic = diagnostics.find((diagnostic) => diagnostic.fatal);
+  if (fatalDiagnostic) {
+    throw new SentryStartupContractError(fatalDiagnostic.code, fatalDiagnostic.message);
+  }
+
+  if (!config.dsn || diagnostics.some((diagnostic) => diagnostic.code === 'SENTRY_DSN_INVALID')) {
+    return;
+  }
+
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports -- optional dependency, import() exposes strict type mismatch
-    const Sentry = require('@sentry/bun');
-    const dsn = process.env.SENTRY_DSN;
-    const release = process.env.SENTRY_RELEASE ?? process.env.RENDER_GIT_COMMIT ?? process.env.GITHUB_SHA;
-    const environment = process.env.SENTRY_ENVIRONMENT ?? process.env.NODE_ENV;
-    const serverName = process.env.APP_NAME ?? process.env.SENTRY_SERVER_NAME ?? process.env.SERVICE_NAME;
+    const structureOptions = sentryStructureOptions();
+    const hasTracesSampleRateEnv = Object.prototype.hasOwnProperty.call(process.env, 'SENTRY_TRACES_SAMPLE_RATE');
+    const rawTracesSampleRate = process.env.SENTRY_TRACES_SAMPLE_RATE;
+    if (normalizeEnvValue(rawTracesSampleRate) !== undefined) {
+      sentryLogger.warning`${'Ignoring SENTRY_TRACES_SAMPLE_RATE to keep Sentry error-only and prevent VercelAI tracing OOM'}`;
+    }
 
-    Sentry.init({
-      dsn,
-      release,
-      environment,
-      serverName,
-      // [DOC-01 / DEF-10 C1] 严禁传入 `tracesSampleRate: 0`！
-      // 在 @sentry/core 中 `hasSpansEnabled(options)` 判定条件为 `options.tracesSampleRate != null || !!options.tracesSampler`。
-      // 传入 `0`（非 null/undefined）会让 `hasSpansEnabled` 返回 `true`，触发 @sentry/bun 挂载全部 32 个
-      // tracing integrations（含 `VercelAI`，它会在 diagnostics_channel 上对多模态 Uint8Array 消息调用 JSON.stringify）。
-      // 省略 `tracesSampleRate` 使 `hasSpansEnabled() === false`，仅加载错误追踪 integrations。
-      // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
-      // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
-      ...sentryStructureOptions(),
-      // Remove @sentry/core's default Dedupe integration: its process-wide closure retains `previousEvent`
-      // indefinitely with no TTL and drops distinct consecutive incidents sharing class/message/stack
-      // (e.g. Oops.Panic.Database('query') or consecutive LLM fallbacks). Same-instance re-capture is still
-      // prevented by Sentry's core `checkOrSetAlreadyCaught`, while Sentry server-side grouping aggregates issues.
-      integrations: (defaults: Array<{ name: string }>) => [
-        ...defaults.filter((integration) => integration.name !== 'Dedupe'),
-        Sentry.bunRuntimeMetricsIntegration(),
-      ],
-    });
+    // Shield SENTRY_TRACES_SAMPLE_RATE during Sentry.init() so external env vars cannot re-enable tracing integrations.
+    delete process.env.SENTRY_TRACES_SAMPLE_RATE;
+    try {
+      Sentry.init({
+        dsn: config.dsn,
+        // Always pass explicit string release ('' when resolved missing) so @sentry/node never re-reads raw whitespace
+        // SENTRY_RELEASE from process.env while @sentry/core prepareEvent omits empty release strings on events.
+        release: config.release ?? '',
+        environment: config.environment,
+        ...(config.serverName !== undefined ? { serverName: config.serverName } : {}),
+        // [DOC-01 / DEF-10 C1] 严禁传入 `tracesSampleRate: 0`！
+        // 在 @sentry/core 中 `hasSpansEnabled(options)` 判定条件为 `options.tracesSampleRate != null || !!options.tracesSampler`。
+        // 传入 `0`（非 null/undefined）会让 `hasSpansEnabled` 返回 `true`，触发 @sentry/bun 挂载全部 32 个
+        // tracing integrations（含 `VercelAI`，它会在 diagnostics_channel 上对多模态 Uint8Array 消息调用 JSON.stringify）。
+        // 省略 `tracesSampleRate` 使 `hasSpansEnabled() === false`，仅加载错误追踪 integrations。
+        // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
+        // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
+        ...(structureOptions as unknown as Partial<Sentry.BunOptions>),
+        beforeSend: wrapSentryBeforeSend(structureOptions.beforeSend) as unknown as Sentry.BunOptions['beforeSend'],
+        // Remove Dedupe (drops distinct consecutive incidents) and SDK process error handlers
+        // (OnUncaughtException/OnUnhandledRejection conflict with framework ignore rules and first-error latch;
+        // unified single handler is mounted via installSentryProcessErrorHandlers).
+        integrations: (defaults) => [
+          ...defaults.filter(
+            (integration) =>
+              integration.name !== 'Dedupe' &&
+              integration.name !== 'OnUncaughtException' &&
+              integration.name !== 'OnUnhandledRejection',
+          ),
+          Sentry.bunRuntimeMetricsIntegration(),
+        ],
+      });
+    } finally {
+      if (hasTracesSampleRateEnv && rawTracesSampleRate !== undefined) {
+        process.env.SENTRY_TRACES_SAMPLE_RATE = rawTracesSampleRate;
+      } else {
+        delete process.env.SENTRY_TRACES_SAMPLE_RATE;
+      }
+    }
 
-    sentryLogger.info`${`enabled (errors only, structure only, native bun) server=${serverName ?? 'unknown'} env=${environment}`}`;
+    const client = Sentry.getClient();
+    if (!client?.getDsn()) {
+      sentryLogger.error`${'SENTRY_INIT_FAILED: Sentry client did not initialize with a valid DSN'}`;
+      if (config.required) {
+        throw new SentryStartupContractError('SENTRY_INIT_FAILED', 'Sentry client failed to initialize');
+      }
+      return;
+    }
+
+    attachSentryTransportMonitor(client);
+    installSentryProcessErrorHandlers();
+    sentryLogger.info`${`enabled (errors only, structure only, native bun) server=${config.serverName ?? 'unknown'} env=${config.environment}`}`;
   } catch (error) {
-    sentryLogger.error`${`init failed: ${error instanceof Error ? error.message : String(error)}`}`;
+    if (error instanceof SentryStartupContractError) {
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    sentryLogger.error`${`SENTRY_INIT_FAILED: init failed (${reason})`}`;
+    if (config.required) {
+      throw new SentryStartupContractError('SENTRY_INIT_FAILED', `Sentry init failed: ${reason}`);
+    }
   }
 }
 
@@ -374,12 +448,8 @@ function bootstrapOtel(langfuseProcessor: unknown | null, otlpProcessor: unknown
 function bootstrapTracing() {
   configureDiagLogLevel();
 
-  // Sentry：仅错误追踪，不接管 OTel
-  if (process.env.SENTRY_DSN) {
-    bootstrapSentry();
-  } else {
-    sentryLogger.debug`${'skipped (SENTRY_DSN not set)'}`;
-  }
+  // Sentry：仅错误追踪，不接管 OTel（无条件进入配置决议与启动守卫）
+  bootstrapSentry();
 
   // OTel：独立 pipeline，Langfuse / OTLP 可并行导出
   const langfuseProcessor = createLangfuseProcessor();

@@ -139,9 +139,6 @@
     "@opentelemetry/sdk-trace-node": {
       "optional": true
     },
-    "@sentry/bun": {
-      "optional": true
-    },
     "@typesafe-ai/sdk": {
       "optional": true
     },
@@ -210,6 +207,7 @@
     "@opentelemetry/sdk-trace-base": "2.12.1",
     "@opentelemetry/sdk-trace-node": "2.12.1",
     "@sentry/bun": "^11.27.0",
+    "@sentry/core": "^11.27.0",
     "@types/bun": "^1.4.5",
     "@types/compression": "^1.8.1",
     "@types/cookie-parser": "^1.4.10",
