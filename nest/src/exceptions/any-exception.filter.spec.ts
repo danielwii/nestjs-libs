@@ -11,10 +11,10 @@ import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-hos
 import { ThrottlerException } from '@nestjs/throttler';
 
 import { AbstractEnvironmentVariables, AppConfigure, SysEnv } from '@app/env';
-import { configureLogging } from '@app/nest/logging';
 import { flushSentry } from '@app/nest/sentry/sentry-runtime';
 import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
 import { RequestContext } from '@app/nest/trace/request-context';
+import { devFormatter } from '@app/utils/log-formatter';
 
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
@@ -25,8 +25,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { status as GrpcStatus } from '@grpc/grpc-js';
+import { configure, getConsoleSink, reset as resetLogTape } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
-import { afterEach, beforeAll, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
 import { lastValueFrom, throwError } from 'rxjs';
 import { ZodError } from 'zod';
@@ -1116,10 +1117,6 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
 describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
-  beforeAll(async () => {
-    await configureLogging('debug');
-  });
-
   afterEach(async () => {
     while (cleanups.length > 0) {
       const fn = cleanups.pop();
@@ -1207,6 +1204,17 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
     };
     cleanups.push(() => {
       console.error = origError;
+    });
+    await configure({
+      reset: true,
+      sinks: { console: getConsoleSink({ formatter: devFormatter }) },
+      loggers: [
+        { category: ['logtape', 'meta'], sinks: ['console'], lowestLevel: 'warning' },
+        { category: [], sinks: ['console'], lowestLevel: 'debug' },
+      ],
+    });
+    cleanups.push(async () => {
+      await resetLogTape();
     });
 
     const internalError = new TypeError('headers-write-failed-internal');

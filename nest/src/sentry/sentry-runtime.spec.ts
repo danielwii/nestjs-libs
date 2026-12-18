@@ -1,4 +1,4 @@
-import { configureLogging } from '@app/nest/logging';
+import { devFormatter } from '@app/utils/log-formatter';
 
 import {
   attachSentryTransportMonitor,
@@ -18,8 +18,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { configure, getConsoleSink, reset as resetLogTape } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
-import { afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { VirtualTimeScheduler } from 'rxjs';
 
 import type { SentryTransportFailure } from './sentry-runtime';
@@ -39,10 +40,6 @@ const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
   const origEnv = { ...process.env };
-
-  beforeAll(async () => {
-    await configureLogging('debug');
-  });
 
   afterEach(async () => {
     while (cleanups.length > 0) {
@@ -317,6 +314,17 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       console.error = origError;
       console.warn = origWarn;
     });
+    await configure({
+      reset: true,
+      sinks: { console: getConsoleSink({ formatter: devFormatter }) },
+      loggers: [
+        { category: ['logtape', 'meta'], sinks: ['console'], lowestLevel: 'warning' },
+        { category: [], sinks: ['console'], lowestLevel: 'debug' },
+      ],
+    });
+    cleanups.push(async () => {
+      await resetLogTape();
+    });
 
     Sentry.init({
       dsn: fakeServer.dsn,
@@ -411,7 +419,9 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
         '--preload',
         path.join(REPO_ROOT, 'instrument.ts'),
         '-e',
-        `import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
+        `import { devFormatter } from '@app/utils/log-formatter';
+
+import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
          captureFatalException(new Error('standalone-403-secret RAW_PRELOAD_PII'));
          await flushSentry(1500);`,
       ],
@@ -570,7 +580,9 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
 
     const script = `
       import * as Sentry from '@sentry/bun';
-      import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
+      import { devFormatter } from '@app/utils/log-formatter';
+
+import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
 
       const client = Sentry.getClient();
       if (!client) throw new Error('Expected initialized Sentry client');
