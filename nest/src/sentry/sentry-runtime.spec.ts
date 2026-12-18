@@ -12,6 +12,7 @@ import {
   SentryStartupContractError,
   wrapSentryBeforeSend,
 } from './sentry-runtime';
+import { startSentryTestReceiver } from './sentry-test-receiver.fixture';
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -22,76 +23,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { VirtualTimeScheduler } from 'rxjs';
 
 import type { SentryTransportFailure } from './sentry-runtime';
-
-interface CapturedEnvelopeEvent {
-  readonly event_id?: string;
-  readonly release?: string;
-  readonly environment?: string;
-  readonly server_name?: string;
-  readonly user?: { readonly id?: string; readonly email?: string };
-  readonly tags?: Readonly<Record<string, string>>;
-  readonly exception?: {
-    readonly values?: ReadonlyArray<{ readonly type?: string; readonly value?: string }>;
-  };
-  readonly rawBody: string;
-}
-
-function parseEnvelopeEvents(
-  rawBuffer: Uint8Array<ArrayBuffer>,
-  contentEncoding: string | null,
-): CapturedEnvelopeEvent[] {
-  const bytes = contentEncoding === 'gzip' ? Bun.gunzipSync(rawBuffer) : rawBuffer;
-  const text = new TextDecoder().decode(bytes);
-  const lines = text.split('\n').filter((line) => line.length > 0);
-  const events: CapturedEnvelopeEvent[] = [];
-
-  for (let i = 1; i + 1 < lines.length; i += 2) {
-    const headerLine = lines[i];
-    const payloadLine = lines[i + 1];
-    if (!headerLine || !payloadLine) continue;
-    try {
-      const itemHeader = JSON.parse(headerLine) as { type?: string };
-      if (itemHeader.type !== 'event') continue;
-      const payload = JSON.parse(payloadLine) as Record<string, unknown>;
-      events.push({
-        ...(payload as Omit<CapturedEnvelopeEvent, 'rawBody'>),
-        rawBody: payloadLine,
-      });
-    } catch {
-      // Ignore non-JSON envelope items such as attachments.
-    }
-  }
-  return events;
-}
-
-function startFakeSentryServer(
-  handler: (events: CapturedEnvelopeEvent[], req: Request) => Response | Promise<Response>,
-) {
-  const receivedEvents: CapturedEnvelopeEvent[] = [];
-  let totalEventRequests = 0;
-
-  const server = Bun.serve({
-    port: 0,
-    hostname: '127.0.0.1',
-    async fetch(req) {
-      const raw = new Uint8Array(await req.arrayBuffer());
-      const events = parseEnvelopeEvents(raw, req.headers.get('content-encoding'));
-      if (events.length > 0) {
-        totalEventRequests += 1;
-        receivedEvents.push(...events);
-      }
-      return handler(events, req);
-    },
-  });
-
-  const dsn = `http://SYNTHETIC_SECRET_TOKEN@127.0.0.1:${server.port}/1`;
-  return {
-    server,
-    dsn,
-    receivedEvents,
-    getTotalEventRequests: () => totalEventRequests,
-  };
-}
+import type { CapturedEnvelopeEvent } from './sentry-test-receiver.fixture';
 
 function baseIntegrationsFilter(defaults: Array<{ name: string }>) {
   return defaults.filter(
@@ -153,7 +85,17 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(normalizeEnvValue('   ')).toBeUndefined();
     expect(normalizeEnvValue(' v1.0.0 ')).toBe('v1.0.0');
 
-    // (a) release fallback chain when SENTRY_RELEASE is whitespace
+    // (a) release fallback chain: SENTRY_RELEASE wins over GIT_COMMIT / COMMIT_SHA, whitespace ignored
+    expect(
+      resolveSentryConfig(
+        {
+          SENTRY_RELEASE: 'explicit-rel-0',
+          GIT_COMMIT: 'git-1',
+          COMMIT_SHA: 'commit-2',
+        },
+        { name: 'svc', version: '1.2.3' },
+      ).release,
+    ).toBe('explicit-rel-0');
     expect(
       resolveSentryConfig(
         {
@@ -204,10 +146,17 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(resolveSentryConfig({ NODE_ENV: 'production' }).environment).toBe('production');
     expect(resolveSentryConfig({}).environment).toBe('development');
 
-    // (d) missing package.json degrades cleanly without throwing
+    // (d) reads real package.json when present and degrades cleanly when missing
+    const pkgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentry-real-pkg-'));
     const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentry-no-pkg-'));
     const prevCwd = process.cwd();
     try {
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'real-pkg-svc', version: '2.3.4' }));
+      process.chdir(pkgDir);
+      const fromPkg = resolveSentryConfig({});
+      expect(fromPkg.release).toBe('real-pkg-svc@2.3.4');
+      expect(fromPkg.serverName).toBe('real-pkg-svc');
+
       process.chdir(emptyDir);
       const resolved = resolveSentryConfig({});
       expect(resolved.release).toBeUndefined();
@@ -216,6 +165,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       expect(resolved.required).toBe(false);
     } finally {
       process.chdir(prevCwd);
+      fs.rmSync(pkgDir, { recursive: true, force: true });
       fs.rmSync(emptyDir, { recursive: true, force: true });
     }
 
@@ -266,7 +216,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       return { exitCode, stdout, stderr };
     };
 
-    // (b1) SENTRY_REQUIRED=true + invalid DSN -> non-zero exit and zero leaked DSN/secret in stderr
+    // (b1) SENTRY_REQUIRED=true + invalid DSN -> non-zero exit (SentryStartupContractError) and zero leaked DSN/secret
     const invalidDsn = 'ftp://TOP_SECRET_CRED_991@bad.sentry.invalid/abc';
     const resInvalid = await runPreloadSubprocess({
       SENTRY_DSN: invalidDsn,
@@ -274,9 +224,10 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       NODE_ENV: 'production',
     });
     expect(resInvalid.exitCode).not.toBe(0);
+    expect(resInvalid.stderr).toContain('SentryStartupContractError');
     expect(resInvalid.stderr).toContain('SENTRY_DSN_INVALID');
-    expect(resInvalid.stderr).not.toContain('TOP_SECRET_CRED_991');
-    expect(resInvalid.stderr).not.toContain(invalidDsn);
+    expect(resInvalid.stdout + resInvalid.stderr).not.toContain('TOP_SECRET_CRED_991');
+    expect(resInvalid.stdout + resInvalid.stderr).not.toContain(invalidDsn);
 
     // (b2) SENTRY_REQUIRED=true + production + missing DSN -> non-zero exit
     const resMissingProd = await runPreloadSubprocess({
@@ -323,29 +274,38 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
 
     // Also verify typed SentryStartupContractError construction
     const contractErr = new SentryStartupContractError('SENTRY_DSN_INVALID', 'redacted');
+    expect(contractErr).toBeInstanceOf(Error);
+    expect(contractErr).toBeInstanceOf(SentryStartupContractError);
     expect(contractErr.code).toBe('SENTRY_DSN_INVALID');
     expect(contractErr.name).toBe('SentryStartupContractError');
   });
 
-  it('T3: afterSendEvent throttles rejected/429/closed-port alerts per bucket to stderr without leaking secrets', async () => {
+  it('T3: afterSendEvent throttles rejected/429/closed-port alerts, mounts via preload, and does not hang scripts on 403', async () => {
     let statusToReturn = 403;
-    const fakeServer = startFakeSentryServer((events) => {
-      if (events.length === 0) {
-        return new Response(null, { status: 200 });
-      }
-      if (statusToReturn === 429) {
-        return new Response('rate limited', {
-          status: 429,
-          headers: { 'Retry-After': '60' },
-        });
-      }
-      return new Response('err', { status: statusToReturn });
+    const fakeServer = startSentryTestReceiver({
+      onRequest: (events) => {
+        if (events.length === 0) {
+          return new Response(null, { status: 200 });
+        }
+        if (statusToReturn === 429) {
+          return new Response('rate limited', {
+            status: 429,
+            headers: { 'Retry-After': '60' },
+          });
+        }
+        return new Response('err', { status: statusToReturn });
+      },
     });
-    cleanups.push(() => fakeServer.server.stop(true));
+    cleanups.push(() => fakeServer.stop());
 
+    const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
+    const origLog = console.log;
     const origError = console.error;
     const origWarn = console.warn;
+    console.log = (...args: unknown[]) => {
+      stdoutLines.push(args.map((a) => String(a)).join(' '));
+    };
     console.error = (...args: unknown[]) => {
       stderrLines.push(args.map((a) => String(a)).join(' '));
     };
@@ -353,6 +313,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       stderrLines.push(args.map((a) => String(a)).join(' '));
     };
     cleanups.push(() => {
+      console.log = origLog;
       console.error = origError;
       console.warn = origWarn;
     });
@@ -380,9 +341,11 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_403')).toHaveLength(1);
 
-    // Different bucket (HTTP 500) fires immediately within same window
+    // Different bucket (HTTP 500) fires immediately within same window AND is itself throttled on repeat
     statusToReturn = 500;
-    Sentry.captureException(new Error(`err-500 ${piiSecret}`));
+    Sentry.captureException(new Error(`err-500-1 ${piiSecret}`));
+    await flushSentry(1500);
+    Sentry.captureException(new Error(`err-500-2 ${piiSecret}`));
     await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_500')).toHaveLength(1);
 
@@ -408,12 +371,12 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(fakeServer.getTotalEventRequests()).toBe(requestsAfterFirst429);
     expect(observed.filter((f) => f.bucket === 'transport_or_ratelimited')).toHaveLength(1);
 
-    // (c) Closed port triggers transport_or_ratelimited cleanly (with fresh scheduler window)
+    // (c) Closed port triggers transport_or_ratelimited cleanly
     await Sentry.close(200);
     detach();
-    const deadServer = startFakeSentryServer(() => new Response(null, { status: 200 }));
+    const deadServer = startSentryTestReceiver();
     const deadDsn = deadServer.dsn;
-    await deadServer.server.stop(true);
+    await deadServer.stop();
     Sentry.init({ dsn: deadDsn, integrations: baseIntegrationsFilter });
     const deadObserved: SentryTransportFailure[] = [];
     const detachDead = attachSentryTransportMonitor(Sentry.getClient()!, {
@@ -426,18 +389,60 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(deadObserved).toHaveLength(1);
     expect(deadObserved[0]?.bucket).toBe('transport_or_ratelimited');
 
-    // (d) No secrets or PII leaked into stderr logs
+    // (d) No secrets or PII leaked into stdout or stderr logs
     const joinedStderr = Bun.stripANSI(stderrLines.join('\n'));
+    const joinedStdout = Bun.stripANSI(stdoutLines.join('\n'));
     expect(joinedStderr).toContain('[http_403]');
     expect(joinedStderr).toContain('[http_500]');
     expect(joinedStderr).toContain('[http_429]');
     expect(joinedStderr).toContain('[transport_or_ratelimited]');
-    expect(joinedStderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
-    expect(joinedStderr).not.toContain(piiSecret);
-  });
+    expect(joinedStdout + joinedStderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
+    expect(joinedStdout + joinedStderr).not.toContain(piiSecret);
 
-  it('T5: sendSentryProbe negative matrix distinguishes all 7 non-success failure modes accurately', async () => {
-    // 6. dsn_not_set
+    // (e) Real instrument.ts preload mounts monitor AND exits naturally on 403 without 60s timer hang (A4)
+    const preload403Server = startSentryTestReceiver({
+      onRequest: () => new Response('rejected', { status: 403 }),
+    });
+    cleanups.push(() => preload403Server.stop());
+    const preloadStartMs = Date.now();
+    const proc403 = Bun.spawn(
+      [
+        process.execPath,
+        '--preload',
+        path.join(REPO_ROOT, 'instrument.ts'),
+        '-e',
+        `import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
+         captureFatalException(new Error('standalone-403-secret RAW_PRELOAD_PII'));
+         await flushSentry(1500);`,
+      ],
+      {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          SENTRY_DSN: preload403Server.dsn,
+          SENTRY_RELEASE: 't3-preload@1.0.0',
+          NODE_ENV: 'test',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    );
+    const [preloadExit, preloadStdout, preloadStderr] = await Promise.all([
+      proc403.exited,
+      new Response(proc403.stdout).text(),
+      new Response(proc403.stderr).text(),
+    ]);
+    expect(preloadExit).toBe(0);
+    expect(Date.now() - preloadStartMs).toBeLessThan(3500);
+    const strippedPreloadStderr = Bun.stripANSI(preloadStderr);
+    const strippedPreloadStdout = Bun.stripANSI(preloadStdout);
+    expect(strippedPreloadStderr).toContain('[http_403]');
+    expect(strippedPreloadStdout + strippedPreloadStderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
+    expect(strippedPreloadStdout + strippedPreloadStderr).not.toContain('RAW_PRELOAD_PII');
+  }, 15_000);
+
+  it('T5: sendSentryProbe negative matrix distinguishes all 7 non-success modes and prefers initialized client options (A5)', async () => {
+    // dsn_not_set
     delete process.env.SENTRY_DSN;
     const noDsn = await sendSentryProbe();
     expect(noDsn).toMatchObject({
@@ -447,7 +452,17 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     });
     expect(noDsn.message.length).toBeGreaterThan(0);
 
-    // 7. client_not_initialized
+    // dsn_invalid
+    process.env.SENTRY_DSN = 'ftp://SYNTHETIC_KEY@invalid-dsn.local/abc';
+    const invalidDsnRes = await sendSentryProbe();
+    expect(invalidDsnRes).toMatchObject({
+      success: false,
+      reason: 'dsn_invalid',
+      flushed: false,
+    });
+    expect(invalidDsnRes.message.length).toBeGreaterThan(0);
+
+    // client_not_initialized
     process.env.SENTRY_DSN = 'http://SYNTHETIC_KEY@127.0.0.1:9/1';
     Sentry.setCurrentClient(undefined as never);
     const noClient = await sendSentryProbe();
@@ -456,17 +471,30 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       reason: 'client_not_initialized',
       flushed: false,
     });
+    expect(noClient.message.length).toBeGreaterThan(0);
 
-    // 1. HTTP 403 & 2. HTTP 429
+    // HTTP 403 & HTTP 429 + A5 metadata source-of-truth from initialized client options
     let serverStatus = 403;
-    const fakeServer = startFakeSentryServer((events) => {
-      if (events.length === 0) return new Response(null, { status: 200 });
-      return new Response('nope', { status: serverStatus });
+    const fakeServer = startSentryTestReceiver({
+      onRequest: (events) => {
+        if (events.length === 0) return new Response(null, { status: 200 });
+        return new Response('nope', { status: serverStatus });
+      },
     });
-    cleanups.push(() => fakeServer.server.stop(true));
+    cleanups.push(() => fakeServer.stop());
 
     process.env.SENTRY_DSN = fakeServer.dsn;
-    Sentry.init({ dsn: fakeServer.dsn, integrations: baseIntegrationsFilter });
+    Sentry.init({
+      dsn: fakeServer.dsn,
+      release: 'client-bound-rel@1.0.0',
+      environment: 'client-env',
+      serverName: 'client-svc',
+      integrations: baseIntegrationsFilter,
+    });
+    // Mutate env AFTER init -> probe MUST still report the initialized client's options (A5)
+    process.env.SENTRY_RELEASE = 'mutated-env-rel@9.9.9';
+    process.env.SENTRY_ENVIRONMENT = 'mutated-env';
+    process.env.APP_NAME = 'mutated-svc';
 
     const res403 = await sendSentryProbe({ timeoutMs: 1500 });
     expect(res403).toMatchObject({
@@ -474,8 +502,12 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       reason: 'http_rejected',
       httpStatus: 403,
       flushed: true,
+      release: 'client-bound-rel@1.0.0',
+      environment: 'client-env',
+      serverName: 'client-svc',
     });
     expect(res403.eventId).toBeTruthy();
+    expect(res403.message.length).toBeGreaterThan(0);
 
     serverStatus = 429;
     const res429 = await sendSentryProbe({ timeoutMs: 1500 });
@@ -485,8 +517,9 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       httpStatus: 429,
       flushed: true,
     });
+    expect(res429.message.length).toBeGreaterThan(0);
 
-    // 4. beforeSend returns null -> filtered_by_before_send
+    // beforeSend returns null -> filtered_by_before_send
     await Sentry.close(200);
     Sentry.init({
       dsn: fakeServer.dsn,
@@ -499,14 +532,12 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       reason: 'filtered_by_before_send',
       flushed: false,
     });
+    expect(resFiltered.message.length).toBeGreaterThan(0);
 
-    // 5. flush_timeout when server hangs beyond timeoutMs
+    // flush_timeout when server hangs beyond timeoutMs
     await Sentry.close(200);
-    const hangingServer = startFakeSentryServer(async () => {
-      await Bun.sleep(600);
-      return new Response(JSON.stringify({ id: 'slow' }), { status: 200 });
-    });
-    cleanups.push(() => hangingServer.server.stop(true));
+    const hangingServer = startSentryTestReceiver({ delayMs: 600 });
+    cleanups.push(() => hangingServer.stop());
     process.env.SENTRY_DSN = hangingServer.dsn;
     Sentry.init({ dsn: hangingServer.dsn, integrations: baseIntegrationsFilter });
     const resTimeout = await sendSentryProbe({ timeoutMs: 60 });
@@ -515,12 +546,13 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       reason: 'flush_timeout',
       flushed: false,
     });
+    expect(resTimeout.message.length).toBeGreaterThan(0);
 
-    // 3. closed port -> delivery_unconfirmed
+    // closed port -> delivery_unconfirmed
     await Sentry.close(200);
-    const closedServer = startFakeSentryServer(() => new Response(null, { status: 200 }));
+    const closedServer = startSentryTestReceiver();
     const closedDsn = closedServer.dsn;
-    await closedServer.server.stop(true);
+    await closedServer.stop();
     process.env.SENTRY_DSN = closedDsn;
     Sentry.init({ dsn: closedDsn, integrations: baseIntegrationsFilter });
     const resClosed = await sendSentryProbe({ timeoutMs: 1500 });
@@ -529,11 +561,12 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       reason: 'delivery_unconfirmed',
       flushed: true,
     });
+    expect(resClosed.message.length).toBeGreaterThan(0);
   });
 
   it('T6: end-to-end preload structural filtering strips raw PII & secrets while preserving metadata and integrations contract', async () => {
-    const fakeServer = startFakeSentryServer(() => new Response(JSON.stringify({ id: 'evt1' }), { status: 200 }));
-    cleanups.push(() => fakeServer.server.stop(true));
+    const fakeServer = startSentryTestReceiver();
+    cleanups.push(() => fakeServer.stop());
 
     const script = `
       import * as Sentry from '@sentry/bun';
@@ -544,12 +577,21 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       const opts = client.getOptions();
       const integrationNames = (opts.integrations ?? []).map((i) => i.name);
 
-      const rawError = new Error('Authorization: Bearer sk-live-secret-999 user said hello');
-      if (!rawError.message.includes('sk-live-secret-999')) {
-        throw new Error('Expected raw error to contain sensitive token pre-send');
+      const userText = 'user said hello';
+      const secretToken = 'sk-live-secret-999';
+      const rawEmail = 'secret-user@example.com';
+      const rawIp = '10.0.0.9';
+      const rawError = new Error(\`Authorization: Bearer \${secretToken} \${userText}\`);
+      if (!rawError.message.includes(userText) || !rawError.message.includes(secretToken)) {
+        throw new Error('Expected raw error to contain sensitive text pre-send');
       }
 
-      Sentry.setUser({ id: 'usr_987', email: 'secret-user@example.com', ip_address: '10.0.0.9' });
+      Sentry.setUser({ id: 'usr_987', email: rawEmail, ip_address: rawIp });
+      const userOnScope = Sentry.getIsolationScope().getScopeData().user;
+      if (userOnScope?.email !== rawEmail || userOnScope?.ip_address !== rawIp) {
+        throw new Error('Expected user email and ip_address to be present on scope pre-send');
+      }
+
       const eventId = captureFatalException(rawError, {
         userId: 'usr_987',
         tags: { safe_tag: 'billing_ok' },
@@ -558,6 +600,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
 
       console.log(JSON.stringify({
         eventId,
+        hadRawTextPreSend: true,
         hasTracesSampleRate: 'tracesSampleRate' in opts && opts.tracesSampleRate !== undefined,
         hasTracesSampler: 'tracesSampler' in opts && opts.tracesSampler !== undefined,
         hasDedupe: integrationNames.includes('Dedupe'),
@@ -594,6 +637,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(jsonLine).toBeDefined();
     const meta = JSON.parse(jsonLine!) as {
       eventId: string;
+      hadRawTextPreSend: boolean;
       hasTracesSampleRate: boolean;
       hasTracesSampler: boolean;
       hasDedupe: boolean;
@@ -602,14 +646,16 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     };
 
     expect(meta.eventId).toBeTruthy();
+    expect(meta.hadRawTextPreSend).toBe(true);
     expect(meta.hasTracesSampleRate).toBe(false);
     expect(meta.hasTracesSampler).toBe(false);
     expect(meta.hasDedupe).toBe(false);
     expect(meta.hasOnUncaught).toBe(false);
     expect(meta.hasOnRejection).toBe(false);
 
-    const delivered = fakeServer.receivedEvents.find((e) => e.event_id === meta.eventId);
+    const delivered: CapturedEnvelopeEvent | undefined = fakeServer.events.find((e) => e.event_id === meta.eventId);
     expect(delivered).toBeDefined();
+    expect(delivered!.rawBody).not.toContain('user said hello');
     expect(delivered!.rawBody).not.toContain('sk-live-secret-999');
     expect(delivered!.rawBody).not.toContain('secret-user@example.com');
     expect(delivered!.rawBody).not.toContain('10.0.0.9');

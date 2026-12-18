@@ -11,6 +11,7 @@ import {
 import { getErrorName, getResponseMessage } from '@app/utils/error';
 
 import { ErrorCodes, isValidErrorCode } from './error-codes';
+import { OopsError } from './oops-error';
 
 import { ZodError } from 'zod';
 
@@ -56,6 +57,23 @@ interface PrismaKnownRequestError {
 const SERVER_ERROR_MIN: number = HttpStatus.INTERNAL_SERVER_ERROR;
 export function isServerError(status: number): boolean {
   return status >= SERVER_ERROR_MIN;
+}
+
+/**
+ * 统一判定异常是否应由正常业务边界上報到 Sentry。
+ * - `OopsError`: 仅 fatal (5xx / Oops.Panic) 上報；Oops / Oops.Block (4xx) 排除。
+ * - 已知协议异常 (`toErrorDescriptor`): 仅 `isServerError(httpStatus)` 上報，4xx 排除。
+ * - 未知异常: 一律上報。
+ */
+export function shouldReportExceptionToSentry(exception: unknown): boolean {
+  if (exception instanceof OopsError) {
+    return exception.isFatal();
+  }
+  const descriptor = toErrorDescriptor(exception);
+  if (descriptor !== null) {
+    return isServerError(descriptor.httpStatus);
+  }
+  return true;
 }
 
 function isPrismaKnownRequestError(e: unknown): e is PrismaKnownRequestError {

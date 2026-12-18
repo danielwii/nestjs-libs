@@ -10,7 +10,8 @@ import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
-import { isServerError, toErrorDescriptor } from './error-descriptor';
+import { isServerError, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
+import { Oops } from './oops';
 import { OopsError } from './oops-error';
 
 import { GraphQLError } from 'graphql';
@@ -166,7 +167,11 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // microservice 没挂 GrpcExceptionFilter（应经 connectGrpcMicroserviceWithBoundary）。退化成 INTERNAL
     // 并把接线错误喊出来，不杀进程。
     if (host.getType() === 'rpc') {
-      this.captureExceptionBySentry(exception, host);
+      const miswiredError = Oops.Panic.Config(
+        'gRPC boundary misconfigured: AnyExceptionFilter cannot map RPC exceptions',
+        shouldReportExceptionToSentry(exception) ? { cause: exception } : undefined,
+      );
+      this.captureExceptionBySentry(miswiredError, host);
       this.logger
         .error`#catch RPC exception reached AnyExceptionFilter — gRPC microservice is missing GrpcExceptionFilter (use connectGrpcMicroserviceWithBoundary) ${exception}`;
       return throwError(() => ({
@@ -179,24 +184,16 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   private async catchHttpOrGraphql(exception: unknown, host: ArgumentsHost) {
-    const ctx = host.switchToHttp();
+    const hostType = host.getType<'http' | 'graphql' | 'ws'>();
+    const isGraphqlType = hostType === 'graphql';
     // GraphQL 场景 getResponse() 可能返回空对象，而非完整 Express Response
-    const rawResponse = ctx.getResponse<Response | Record<string, never>>();
-    const isGraphqlRequest = !('status' in rawResponse) || typeof rawResponse.status !== 'function';
+    const rawResponse = isGraphqlType ? undefined : host.switchToHttp().getResponse<Response | Record<string, never>>();
+    const isGraphqlRequest =
+      isGraphqlType || !rawResponse || !('status' in rawResponse) || typeof rawResponse.status !== 'function';
 
-    let request: IdentityRequest | undefined = ctx.getRequest();
+    const request = this.resolveRequest(host);
 
-    if (!request?.headers && host.getType<'http' | 'graphql'>() === 'graphql') {
-      const executionContext = host as unknown as ExecutionContext;
-      const gqlCtx = GqlExecutionContext.create(executionContext).getContext<{
-        req?: IdentityRequest;
-        request?: IdentityRequest;
-        expressReq?: IdentityRequest;
-      }>();
-      request = gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
-    }
-
-    if (host.getType<'http' | 'graphql' | 'ws'>() === 'ws') {
+    if (hostType === 'ws') {
       const ws = host.switchToWs();
       const client = ws.getClient<{ connectionParams?: Record<string, unknown> }>();
 
@@ -376,35 +373,44 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   /**
-   * 选择性捕获异常到 Sentry
-   * 业务异常（4xx Oops / Block）不应该被 Sentry 捕获，因为这些是预期的业务逻辑
+   * 按协议边界严格解析请求对象：
+   * - GraphQL：仅从 GqlExecutionContext.getContext() 提取 req/request/expressReq，
+   *   绝不调用 switchToHttp().getRequest()（后者取到的是 resolver args[0] 即 parent，而非 HTTP request）。
+   * - RPC：无 HTTP 请求上下文，返回 undefined。
    */
-  private extractUserId(host: ArgumentsHost): string | undefined {
+  private resolveRequest(host: ArgumentsHost): IdentityRequest | undefined {
     const hostType = host.getType<'http' | 'graphql' | 'rpc' | 'ws'>();
     if (hostType === 'rpc') {
-      return normalizeEnvValue(RequestContext.get<string>('userId'));
+      return undefined;
     }
 
-    let request: IdentityRequest | undefined;
-    try {
-      request = host.switchToHttp().getRequest<IdentityRequest | undefined>();
-    } catch {
-      request = undefined;
-    }
-
-    if (!request?.user?.uid && hostType === 'graphql') {
+    if (hostType === 'graphql') {
       try {
         const gqlCtx = GqlExecutionContext.create(host as unknown as ExecutionContext).getContext<{
           req?: IdentityRequest;
           request?: IdentityRequest;
           expressReq?: IdentityRequest;
         }>();
-        request = gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
+        return gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
       } catch {
         // Minimal GraphQL test hosts without Nest ExecutionContext fall back to RequestContext.
+        return undefined;
       }
     }
 
+    try {
+      return host.switchToHttp().getRequest<IdentityRequest | undefined>();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 选择性捕获异常到 Sentry
+   * 业务异常（4xx Oops / Block）不应该被 Sentry 捕获，因为这些是预期的业务逻辑
+   */
+  private extractUserId(host: ArgumentsHost): string | undefined {
+    const request = this.resolveRequest(host);
     return normalizeEnvValue(request?.user?.uid) ?? normalizeEnvValue(RequestContext.get<string>('userId'));
   }
 

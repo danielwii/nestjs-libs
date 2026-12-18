@@ -3,8 +3,10 @@ import 'reflect-metadata';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 
+import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { LocalOnlyGuard } from '@app/nest/guards';
 import { attachSentryTransportMonitor } from '@app/nest/sentry/sentry-runtime';
+import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
 
 import { SentryDebugController } from './sentry-debug.controller';
 
@@ -17,27 +19,6 @@ import type { ExecutionContext } from '@nestjs/common';
   controllers: [SentryDebugController],
 })
 class SentryDebugTestModule {}
-
-function parseEnvelopeEventIds(rawBuffer: Uint8Array): string[] {
-  const text = new TextDecoder().decode(rawBuffer);
-  const lines = text.split('\n').filter((line) => line.length > 0);
-  const ids: string[] = [];
-
-  for (let i = 1; i + 1 < lines.length; i += 2) {
-    const headerLine = lines[i];
-    const payloadLine = lines[i + 1];
-    if (!headerLine || !payloadLine) continue;
-    try {
-      const itemHeader = JSON.parse(headerLine) as { type?: string };
-      if (itemHeader.type !== 'event') continue;
-      const payload = JSON.parse(payloadLine) as { event_id?: string };
-      if (payload.event_id) ids.push(payload.event_id);
-    } catch {
-      // Ignore non-JSON envelope payloads.
-    }
-  }
-  return ids;
-}
 
 function makeMockHttpContext(ip: string): ExecutionContext {
   return {
@@ -73,7 +54,7 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     }
   });
 
-  it('T4: enforces LocalOnlyGuard IPs and isolates probeEventId from concurrent HTTP 403 errors', async () => {
+  it('T4: enforces HTTP @LocalOnly rejection and isolates probeEventId with concurrent 403 completing after probe 200', async () => {
     const guard = new LocalOnlyGuard();
     expect(() => guard.canActivate(makeMockHttpContext('192.0.2.1'))).toThrow();
     expect(guard.canActivate(makeMockHttpContext('127.0.0.1'))).toBe(true);
@@ -83,16 +64,27 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     let bgEventId = '';
     const receivedProbeEnvelopeEventIds: string[] = [];
 
-    const fakeSentryServer = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      async fetch(req) {
-        const raw = new Uint8Array(await req.arrayBuffer());
-        const eventIds = parseEnvelopeEventIds(raw);
+    let markBgArrived!: () => void;
+    const bgArrived = new Promise<void>((resolve) => {
+      markBgArrived = resolve;
+    });
+    let markProbeHandled!: () => void;
+    const probeHandled = new Promise<void>((resolve) => {
+      markProbeHandled = resolve;
+    });
+
+    const fakeSentryServer = startSentryTestReceiver({
+      onRequest: async (events) => {
+        const eventIds = events.map((e) => e.event_id).filter((id): id is string => Boolean(id));
         if (eventIds.length === 0) {
           return new Response(null, { status: 200 });
         }
         if (bgEventId && eventIds.every((id) => id === bgEventId)) {
+          // Hold background 403 in-flight until probe 200 has already completed so 403 arrives LAST
+          // inside sendSentryProbe's flush(), catching naive "last receipt wins" regressions.
+          markBgArrived();
+          await probeHandled;
+          await Bun.sleep(15);
           return new Response('background rejected', { status: 403 });
         }
         for (const id of eventIds) {
@@ -100,19 +92,19 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
             receivedProbeEnvelopeEventIds.push(id);
           }
         }
+        markProbeHandled();
         return new Response(JSON.stringify({ id: eventIds[0] }), { status: 200 });
       },
     });
-    cleanups.push(() => fakeSentryServer.stop(true));
+    cleanups.push(() => fakeSentryServer.stop());
 
-    const dsn = `http://testkey@127.0.0.1:${fakeSentryServer.port}/1`;
-    process.env.SENTRY_DSN = dsn;
+    process.env.SENTRY_DSN = fakeSentryServer.dsn;
     process.env.SENTRY_RELEASE = 't4-release@1.0.0';
     process.env.SENTRY_ENVIRONMENT = 'staging';
     process.env.APP_NAME = 't4-app';
 
     Sentry.init({
-      dsn,
+      dsn: fakeSentryServer.dsn,
       release: 't4-release@1.0.0',
       environment: 'staging',
       serverName: 't4-app',
@@ -125,6 +117,9 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     cleanups.push(detachMonitor);
 
     const app = await NestFactory.create(SentryDebugTestModule, { logger: false });
+    // Enable trust proxy in test app so X-Forwarded-For exercises real HTTP non-localhost rejection through Nest guards/filters
+    (app.getHttpAdapter().getInstance() as { set: (k: string, v: unknown) => void }).set('trust proxy', 1);
+    app.useGlobalFilters(new AnyExceptionFilter(app));
     await app.init();
     const httpServer = await app.listen(0, '127.0.0.1');
     cleanups.push(async () => {
@@ -132,8 +127,14 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     });
 
     const address = httpServer.address() as { port: number };
-    // Concurrent background error rejected with HTTP 403 should not taint probe result
+    const remoteRes = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`, {
+      headers: { 'x-forwarded-for': '203.0.113.42' },
+    });
+    expect(remoteRes.status).toBe(403);
+
+    // Concurrent background error rejected with HTTP 403 must be in-flight before GET /sentry-debug
     bgEventId = Sentry.captureException(new Error('concurrent-bg-403-noise'));
+    await bgArrived;
 
     const res = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`);
     expect(res.status).toBe(200);

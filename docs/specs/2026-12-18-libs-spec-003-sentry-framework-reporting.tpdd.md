@@ -58,6 +58,22 @@ decisions:
     kind: cited
     source: "card #0485499a / inbound 88ae9e62 (dispatch ein/team-leader cloud config + drop investigation in parallel)"
     decided_by: Daniel
+  - id: "#37ec9f55"
+    kind: cited
+    source: "card #37ec9f55 + inbound 95ce37c0 (PR #147 R3 Q1: unified 4xx exclusion for normal entries; rpc miswiring always reports Oops.Panic.Config without leaking raw 4xx)"
+    decided_by: Daniel
+  - id: "#c6cc61ad"
+    kind: cited
+    source: "card #c6cc61ad / inbound 22c7a86a (PR #147 R3 Q2: add @sentry/core to devDependencies for parseEnvelope test helper; eliminate global drop cache via per-probe observer)"
+    decided_by: Daniel
+  - id: "#f2cd7279"
+    kind: cited
+    source: "card #f2cd7279 / inbound 807e8b5f (PR #147 R3 Q3: fix A5 probe reading initialized client.getOptions(); keep A6 global LOG_LEVEL deferred)"
+    decided_by: Daniel
+  - id: "#92d497f0"
+    kind: cited
+    source: "card #92d497f0 / inbound e1fa71e6 (PR #147 R3 Q4: re-run 1 round of m1 review after green CI before merge)"
+    decided_by: Daniel
 problem:
   goal: "任何導入 nestjs-libs（preload instrument.ts ＋ bootstrap() ＋ BootModule）的現有或未來服務，只需設定 SENTRY_DSN 即可依約定自動具備完整元數據、非 2xx 傳輸顯性告警（stderr）、全入口強制捕獲、全崩潰與關閉出口有界 flush，以及真實送達 2xx 才回 success: true 的 /sentry-debug 驗收探針。"
   xyp:
@@ -70,11 +86,12 @@ problem:
   scope: |
     In-Scope:
     - nest/src/sentry/sentry-runtime.ts（新共享單一真理源模組，透過 @app/nest/sentry/sentry-runtime 供 preload 與所有消費倉引用，零 @nestjs/* 頂層依賴）
-    - instrument.ts（移除外層 if (process.env.SENTRY_DSN) 繞過閘門，無條件進入統一設定決策與守衛；濾除 Dedupe、OnUncaughtException 與 OnUnhandledRejection；包裹 sentryStructureOptions().beforeSend 紀錄已知 drop eventId；掛載 RxJS 分桶冷卻之 attachSentryTransportMonitor 與單一進程錯誤接管 installSentryProcessErrorHandlers）
-    - nest/src/sentry-debug/sentry-debug.controller.ts（@LocalOnly() GET /sentry-debug 改用 async sendSentryProbe 回傳 Discriminated Union 真回執並保留向下相容 message 欄位）與 nest/src/sentry-debug/sentry-debug.module.ts（normalizeEnvValue）
-    - nest/src/exceptions/any-exception.filter.ts（補誤接線 rpc 與 handleHttp 內部 catch 上報，HTTP/GraphQL fatal 附帶 user.id scope）
-    - nest/src/task/task-registry.service.ts（任務超時與非預期失敗走 captureFatalException，尊重 Oops 4xx 不進 Sentry）
+    - instrument.ts（移除外層 if (process.env.SENTRY_DSN) 繞過閘門，無條件進入統一設定決策與守衛；濾除 Dedupe、OnUncaughtException 與 OnUnhandledRejection；包裹 sentryStructureOptions().beforeSend 通知單次探針 drop observer；掛載 unref'd RxJS 分桶冷卻之 attachSentryTransportMonitor 與單一進程錯誤接管 installSentryProcessErrorHandlers）
+    - nest/src/sentry-debug/sentry-debug.controller.ts（@LocalOnly() GET /sentry-debug 改用 async sendSentryProbe 回傳 Discriminated Union 真回執、優先讀已初始化 client.getOptions() 元數據並保留向下相容 message 欄位）與 nest/src/sentry-debug/sentry-debug.module.ts（normalizeEnvValue）
+    - nest/src/exceptions/error-descriptor.ts 與 nest/src/exceptions/any-exception.filter.ts（抽出統一 4xx 排除函式 shouldReportExceptionToSentry；誤接線 rpc 分支固定上報 Oops.Panic.Config 接線故障且僅對 fatal 錯誤附帶 cause；修正 GraphQL 僅透過 GqlExecutionContext 解析 caller request；補齊 handleHttp 內部 catch 上報）
+    - nest/src/task/task-registry.service.ts（Promise.resolve().then 統一捕獲同步與非同步異常、任務超時與非預期失敗走 captureFatalException，共用 shouldReportExceptionToSentry 排除 4xx）
     - nest/src/boot/lifecycle.ts（透過 registerAppProcessErrorPolicy 接管單一進程錯誤入口、全 6 處崩潰與優雅關閉出口共用 exitWithSentryFlush、移除阻塞退出的 .unref()；SIGHUP/disconnect/exit handler 維持強制退出）
+    - package.json（僅 devDependencies 補宣告 @sentry/core: ^11.27.0 供共用測試 helper nest/src/sentry/sentry-test-receiver.fixture.ts 呼叫官方 parseEnvelope）
     - 對應之 $0 單元測試、Bun.serve 真實 HTTP 傳輸整合測試與 Bun.spawn 子程序測試
 
     Out-of-Scope:
@@ -105,9 +122,8 @@ evidence:
     - nest/src/task/task-registry.service.ts:75-88：逾時與失敗僅寫 logger.error 未上報 Sentry。
     - nest/src/boot/lifecycle.ts:85-97, 116-128, 256-301：全檔共 9 處 process.exit()（L95, L126, L266, L272, L279, L285, L291, L295, L300）；其中 L95/L126 僅於 EXIT_ON_ERROR 為真時上報且直接退出未 flush；L266/L272/L279/L285 四條 graceful shutdown 成功／catch 失敗出口皆直接退出未 flush。
     - ein/team-leader（62b58d58-98ac-53f6-a268-0fa25ef65cbb）現場查證：mai-mcp/prod SENTRY_RELEASE=EMPTY、calo-voice/staging SENTRY_RELEASE=MISSING、unee-ai-persona/prod 24h dropped=2840、issues/024 unee-server gRPC 邊界漏報、issues/021 logger.error 吞錯。
-    - 作者型別實跑紀錄（N1 · 2026-12-18，TypeScript Version 6.0.3）：從本規格設計段抽取全部 15 個公開宣告搭配消費呼叫端（.scratch/libs-spec-003-decl-check.ts，用畢已刪）與反例測試（.scratch/libs-spec-003-decl-neg.ts），執行：
-      1) `bunx tsc --ignoreConfig --noEmit --strict --lib ESNext --target ESNext --module preserve --moduleResolution bundler --types bun --skipLibCheck .scratch/libs-spec-003-decl-check.ts` → exit 0（0 errors）。
-      2) 同命令驗證 `{ success: true, eventId: 'e1', httpStatus: 403, flushed: false, message: 'contradiction' }` → exit 2，報 `error TS2322: Type 'false' is not assignable to type 'true'`。
+    - 作者型別實跑與導出盤點（N5 · 2026-12-18，TypeScript Version 6.0.3）：`nest/src/sentry/sentry-runtime.ts` 共計 **30 個公開宣告**（`rg -c '^export (type|interface|class|(async )?function)' nest/src/sentry/sentry-runtime.ts` = 30，與本規格 Interfaces 區塊 `rg -c '^  export (type|interface|declare)'` 逐一對齊，並經全倉 `bun run typecheck` 驗證零錯誤）。
+      先前 R1 實測正例（exit 0）與反例 `{ success: true, eventId: 'e1', httpStatus: 403, flushed: false, message: 'contradiction' }`（`bunx tsc --ignoreConfig --noEmit --strict ...` exit 2、`TS2322`）已於該輪證實。
 alternatives: |
   選用：以 nest/src/sentry/sentry-runtime.ts 作為單一真理源，復用 @sentry/bun@11.27.0 / @sentry/core 原生 API（afterSendEvent、flush、withScope）與已裝套件 rxjs（throttleTime）＋標準庫 new URL()。
   - 為何放 nest/src/sentry/ 而非倉根目錄：tsconfig.json 的 @/* 映射在消費倉會與消費倉自身 src/* 碰撞；@app/nest/sentry/sentry-runtime 可安全被 instrument.ts、NestJS 模組及所有下游服務引用，且不頂層 import @nestjs/* 避免污染 --preload 啟動階段。
@@ -286,6 +302,9 @@ design: |
     options?: SentryTransportMonitorOptions,
   ): () => void;
   export declare function recordBeforeSendDrop(eventId: string | undefined): void;
+  export declare function wrapSentryBeforeSend<TEvent extends SentryEventLike, THint>(
+    beforeSend?: (event: TEvent, hint?: THint) => TEvent | null,
+  ): (event: TEvent, hint?: THint) => TEvent | null;
   export declare function captureFatalException(error: unknown, context?: SentryFatalContext): string | undefined;
   export declare function flushSentry(timeoutMs?: number): Promise<SentryFlushResult>;
   export declare function exitWithSentryFlush(exitCode: number, timeoutMs?: number): Promise<never>;
@@ -312,17 +331,18 @@ design: |
   4. 傳輸失敗顯性告警（`attachSentryTransportMonitor`）：
      - 訂閱 `client.on('afterSendEvent', (event, sendResponse) => ...)`。
      - 僅當 `typeof sendResponse?.statusCode === 'number' && sendResponse.statusCode >= 200 && sendResponse.statusCode < 300` 視為成功（包含 3xx/4xx/5xx 在內的所有非 2xx HTTP 回應均歸為 `'http_rejected'`、bucket `'http_<statusCode>'`；`statusCode === undefined` 即網路失敗或 SDK 收到首次 429 後 60 秒本地封鎖丟棄歸為 `'transport_or_ratelimited'`、bucket `'transport_or_ratelimited'`）。
-     - 使用 `rxjs` `Subject` + `groupBy((f) => f.bucket)` + `mergeMap((g) => g.pipe(throttleTime(cooldownMs, scheduler, { leading: true, trailing: false })))` 按 bucket 節流（預設 `cooldownMs = 60_000`），透過 LogTape 輸出至 **`stderr`**（`warning`/`error`，只記錄狀態碼、bucket 與脫敏 eventId，絕無 DSN 或請求原文）；回傳之 teardown 函式呼叫 `subscription.unsubscribe()` 與 SDK off hook。
+     - 使用 `rxjs` `Subject` + `groupBy((f) => f.bucket)` + `mergeMap((g) => g.pipe(throttleTime(cooldownMs, scheduler, { leading: true, trailing: false })))` 按 bucket 節流（預設 `cooldownMs = 60_000`、`scheduler = unrefTimeoutScheduler` 即帶 `.unref?.()` 之 `setTimeout` 避免遇 403 拖住短生命週期腳本 60 秒才退出），透過 LogTape 輸出至 **`stderr`**（`warning`/`error`，只記錄狀態碼、bucket 與脫敏 eventId，絕無 DSN 或請求原文）；回傳之 teardown 函式呼叫 `off()`、`subscription.unsubscribe()` 與 `failures$.complete()`。
   5. 入口捕獲與全退出有界 Flush：
-     - `AnyExceptionFilter`：誤接線 `rpc`（L167）與 `handleHttp` 內部 `catch`（L254）接入 `captureExceptionBySentry`（維持雙參數簽名）；HTTP / GraphQL fatal 由 `request?.user?.uid` 或 `RequestContext.get<string>('userId')` 透過 `captureFatalException(exception, { userId })` 注入 `user.id`。
-     - `TaskRegistryService.run`：逾時與非預期失敗走 `captureFatalException(err, { tags: { task: name, reason: 'timeout' | 'unhandled' } })`；`err instanceof OopsError && !err.isFatal()` 不上報。
+     - 正常業務邊界共約定（#37ec9f55 + 95ce37c0）：`error-descriptor.ts` 導出 `shouldReportExceptionToSentry(exception)`（`OopsError` 僅 `isFatal()` 為真上報、`toErrorDescriptor` 僅 `isServerError(httpStatus)` 上報、未知異常上報），由 HTTP / GraphQL 與 `TaskRegistryService` 共用，確保一切 4xx（含 `Oops` 422、`Oops.Block` 4xx、`HttpException` 4xx、`ZodError`）不進 Sentry。
+     - `AnyExceptionFilter`：誤接線 `rpc` 分支（`GRPC_STATUS_INTERNAL`）固定上報一筆結構化 `Oops.Panic.Config('gRPC boundary misconfigured: AnyExceptionFilter cannot map RPC exceptions')`（僅當 `shouldReportExceptionToSentry(exception)` 為真時附 `{ cause: exception }`，絕不透傳原始 4xx）；`handleHttp` 內部 `catch` 上報確切 `internalError`；請求使用者歸因透過 `resolveRequest(host)` 嚴格依協議拆開，**`graphql` 僅從 `GqlExecutionContext.getContext()` 讀取 `req/request/expressReq`、嚴禁呼叫 `switchToHttp().getRequest()`**（避免把 resolver `args[0]` 的 `parent.user.uid` 誤當呼叫者）。
+     - `TaskRegistryService.run`：以 `Promise.resolve().then(() => fn({ signal: controller.signal }))` 確保同步 `throw` 與非同步 rejection 皆走 `.catch/.finally` 並清理超時計時器；逾時與通過 `shouldReportExceptionToSentry(err)` 之失敗走 `captureFatalException(err, { tags: { task: name, reason: 'timeout' | 'unhandled' } })`。
      - `lifecycle.ts` & `instrument.ts`（#ca7a64d4 選 A）：`instrument.ts` 濾除 SDK 預設 `OnUncaughtException` 與 `OnUnhandledRejection`，改由 `sentry-runtime.ts#installSentryProcessErrorHandlers()` 掛載單一進程錯誤監聽器；未執行 `runApp()` 的獨立腳本自動上報並在唯一監聽者時 flush 後退出，`runApp()` 呼叫 `registerAppProcessErrorPolicy` 後完整接管忽略規則（`'request closed'`、`callback is not a function`、`AI_NoOutputGeneratedError`）與每次未忽略異常上報（含第 2 次起與 `EXIT_ON_ERROR=false`）。
-     - 共用 `exitWithSentryFlush(exitCode, timeoutMs = 2000)`：統一取代 `lifecycle.ts` 的 L95（exit 1）、L126（exit 2）、L266（exit exitCode）、L272（SIGINT catch, exit 1）、L279（SIGUSR1 catch, exit 1）、L285（SIGTERM catch, exit 1）。內部呼叫 `flushSentry(timeoutMs)`，以 `Promise.race`＋**保留 ref（禁止 `.unref?.()`，#24cfb3fb 選 A）**且於 `finally` `clearTimeout` 的 `setTimeout` 保證嚴格牆鐘上限（絕不拋出、不覆蓋 `42` 等原 `exitCode`）。`L291 SIGHUP`、`L295 disconnect` 與 `L300 exit` handler fallback 明確維持立即退出不等待 async flush。
+     - 共用 `exitWithSentryFlush(exitCode, timeoutMs = 2000)`：統一取代 `lifecycle.ts` 的 L100（exit 1）、L131（exit 2）、L272（exit exitCode）、L278（SIGINT catch, exit 1）、L285（SIGUSR1 catch, exit 1）、L291（SIGTERM catch, exit 1）。內部呼叫 `flushSentry(timeoutMs)`，以 `Promise.race`＋**保留 ref（禁止 `.unref?.()`，#24cfb3fb 選 A）**且於 `finally` `clearTimeout` 的 `setTimeout` 保證嚴格牆鐘上限（絕不拋出、不覆蓋 `42` 等原 `exitCode`）。`L297 SIGHUP`、`L301 disconnect` 與 `L306 exit` handler fallback 明確維持立即退出不等待 async flush。
   6. 真回執探針（`sendSentryProbe` & `GET /sentry-debug`，保留 `@LocalOnly()`）：
-     - 先檢查 `@sentry/bun` 是否安裝、設定是否有效 DSN 與 `Sentry.getClient()?.getDsn()` 是否已初始化；任一不符回傳對應 `success: false, flushed: false` 結果。
-     - `instrument.ts` 包裹 `sentryStructureOptions().beforeSend`，若 `structureOfEvent(event, hint)` 回 `null` 且 `event?.event_id` 存在則呼叫 `recordBeforeSendDrop(event.event_id)`（無須修改 `sentry-structure.ts`；有界環狀紀錄僅保留近期 drop IDs，並在探針讀取後刪除）。
-     - `sendSentryProbe` 先註冊針對該次探針 `afterSendEvent` 暫時監聽（以觸發後取得之 `probeEventId` 精確過濾，忽略其他併發請求的事件），接著呼叫 `Sentry.captureException(probeError)` 取得 `probeEventId`，然後 `const flushResult = await flushSentry(timeoutMs)`，最後於 `finally` 解除監聽並清理暫存 drop/receipt 紀錄。
-     - 判別樹：`if (wasDroppedByBeforeSend(probeEventId)) -> reason: 'filtered_by_before_send'`；`else if (flushResult.timedOut || !flushResult.flushed) -> reason: 'flush_timeout'`；`else if (receipt && receipt.statusCode >= 200 && receipt.statusCode < 300) -> success: true, flushed: true, eventId, httpStatus`；`else if (receipt && receipt.statusCode !== undefined) -> reason: 'http_rejected'`；`else -> reason: 'delivery_unconfirmed'`。所有分支皆填充可讀 `message`。
+     - 先檢查 `@sentry/bun` 是否安裝、設定是否有效 DSN 與 `Sentry.getClient()?.getDsn()` 是否已初始化；任一不符回傳對應 `success: false, flushed: false` 結果。已初始化後，`activeMetadata` 優先讀取 `client.getOptions()`（`release`、`environment`、`serverName`），未設時退回 env/package 設定（#f2cd7279 選 A）。
+     - `instrument.ts` 包裹 `sentryStructureOptions().beforeSend`，若 `structureOfEvent(event, hint)` 回 `null` 且 `event?.event_id` 存在則呼叫 `recordBeforeSendDrop(event.event_id)`（通知當次進行中的探針 observer，**無全域有界快取與淘汰演算法**，探針結束後於 `finally` 移除 observer，#c6cc61ad）。
+     - `sendSentryProbe` 先註冊針對該次探針之 `activeProbeDropObservers` 暫時監聽與 `afterSendEvent` 暫時監聽（以觸發後取得之 `probeEventId` 精確過濾，忽略其他併發請求的事件），接著呼叫 `Sentry.captureException(probeError)` 取得 `probeEventId`，然後 `const flushResult = await flushSentry(timeoutMs)`，最後於 `finally` 解除監聽並清理暫存紀錄。
+     - 判別樹：`if (droppedInProbe.has(probeEventId)) -> reason: 'filtered_by_before_send'`；`else if (flushResult.timedOut || !flushResult.flushed) -> reason: 'flush_timeout'`；`else if (receipt && receipt.statusCode >= 200 && receipt.statusCode < 300) -> success: true, flushed: true, eventId, httpStatus`；`else if (receipt && receipt.statusCode !== undefined) -> reason: 'http_rejected'`；`else -> reason: 'delivery_unconfirmed'`。所有分支皆填充可讀 `message`。
 
   ### 協議語義與失敗契約
   - `afterSendEvent` 不發起額外 HTTP 請求；HTTP 狀態碼直接取自當次 `@sentry/core` `Transport.send(envelope)` 解析結果。
@@ -341,13 +361,13 @@ architecture_review:
     - target: "nest/src/sentry-debug/sentry-debug.module.ts (:12)"
       role: writer
       impact: "改以 normalizeEnvValue(process.env.SENTRY_DSN) 判斷是否列印 debug endpoint 就緒訊息"
-    - target: "nest/src/exceptions/any-exception.filter.ts (:167-174, :254-269, :379-381)"
+    - target: "nest/src/exceptions/error-descriptor.ts & any-exception.filter.ts"
       role: writer
-      impact: "補齊 rpc 誤接線與 handleHttp 內部 catch 上報，HTTP/GraphQL fatal 透過 captureFatalException 帶入 request.user.uid / RequestContext userId"
-    - target: "nest/src/task/task-registry.service.ts (:75-88)"
+      impact: "抽出 shouldReportExceptionToSentry；rpc 誤接線固定上報結構化 Oops.Panic.Config（僅 fatal 帶 cause），GraphQL 嚴禁讀 switchToHttp()、僅由 GqlExecutionContext 取 caller user.id，補齊 handleHttp 內部 catch 上報"
+    - target: "nest/src/task/task-registry.service.ts (:68-100)"
       role: writer
-      impact: "任務逾時與非預期失敗走 captureFatalException，維持 non-fatal OopsError 不進 Sentry"
-    - target: "nest/src/boot/lifecycle.ts (:73-130, :256-288)"
+      impact: "Promise.resolve().then 統一捕獲同步與非同步異常、任務逾時與非預期失敗走 captureFatalException，共用 shouldReportExceptionToSentry 排除 4xx"
+    - target: "nest/src/boot/lifecycle.ts (:80-135, :260-310)"
       role: writer
       impact: "改用 registerAppProcessErrorPolicy 接入單一進程錯誤入口（不分 EXIT_ON_ERROR 一律上報）；全 6 處崩潰與關閉出口共用 exitWithSentryFlush（保留 ref 避免吞掉 exit 42）"
     - target: "nest/src/boot/bootstrap.ts (:667)"
@@ -366,8 +386,8 @@ architecture_review:
       role: reader-contract
       impact: "LogTape getConsoleSink() 將 warning/error 寫至 stderr，R2 日誌斷言據此對齊"
   notes: |
-    - 完整 Reader/Writer Census 命令：`rg -n "captureException|@sentry|SENTRY_DSN" nest/ features/ utils/ instrument.ts sentry-structure.ts --glob '!*.spec.*' --glob '!*.fixture.*'` 與 `rg -n "process\.exit\(" nest/src/boot/lifecycle.ts`。
-    - Clean Architecture：`nest/src/sentry/sentry-runtime.ts` 只依賴 `rxjs`（已宣告於 `package.json` `peerDependencies:76` 與 `devDependencies:249`）、`@logtape/logtape`、可選載入 `@sentry/bun` 與 Node/Bun 內建模組（`node:fs`/`node:path`/`URL`），零依賴 `@nestjs/*`，可安全於 `--preload` 階段載入。
+    - 完整 12 檔 Reader/Writer Census 命令：`rg -l "captureException|@sentry|SENTRY_DSN|captureFatalException|sendSentryProbe|exitWithSentryFlush" nest/ features/ utils/ instrument.ts sentry-structure.ts --glob '!*.spec.*' --glob '!*.fixture.*' | sort` 與 `rg -n "process\.exit\(|exitWithSentryFlush\(" nest/src/boot/lifecycle.ts`。
+    - Clean Architecture：`nest/src/sentry/sentry-runtime.ts` 只依賴 `rxjs`（已宣告於 `package.json` `peerDependencies:76` 與 `devDependencies`）、`@logtape/logtape`、可選載入 `@sentry/bun` 與 Node/Bun 內建模組（`node:fs`/`node:path`/`URL`），零依賴 `@nestjs/*`，可安全於 `--preload` 階段載入；測試共用接收器 `nest/src/sentry/sentry-test-receiver.fixture.ts` 僅使用宣告於 `devDependencies` 的 `@sentry/core@^11.27.0` 官方 `parseEnvelope`。
     - 嚴守 [DOC-01 / DEF-10 C1]：絕不設 `tracesSampleRate: 0`、不更動 `sentry-structure.ts` 脫敏邏輯，絕不印出 DSN 或請求原文。
 phases:
   - id: P1
@@ -535,6 +555,7 @@ slices:
     merge_mode: auto
     depends_on: [S1]
     impl_paths:
+      - "nest/src/exceptions/error-descriptor.ts"
       - "nest/src/exceptions/any-exception.filter.ts"
       - "nest/src/task/task-registry.service.ts"
       - "nest/src/boot/lifecycle.ts"
@@ -579,6 +600,15 @@ verdicts:
     date: 2026-12-18
     src: "gh-review:7824884701"
     summary: "PR #147 R2 FAIL: 4 Arch BLOCKERs (A1-A4), 2 Non-Arch BLOCKERs (N1-N2), 3 CORRECTIONs (A5, N3-N4); resolved via owner grilling #7124317b-#0485499a."
+  - scope: all
+    step: review
+    status: FAIL
+    condition: "依 Daniel Q1–Q4 裁決（#37ec9f55＋95ce37c0／#c6cc61ad／#f2cd7279／#92d497f0）完成 A1–A5、N1–N3 與 N5 修正並通過 CI 後重跑 1 輪 m1 複審。"
+    sha: 6af800e1e6721a091e59c84eae2b64762fa17da3
+    reviewer: temporary-codex-review
+    date: 2026-12-18
+    src: "gh-review:7839440543"
+    summary: "PR #147 R3 FAIL: 4 Arch BLOCKERs (A1-A4), 3 Non-Arch BLOCKERs (N1-N3), 1 CORRECTION (N5), 3 DEFERRED (A5, A6, N4); Daniel ruled fixing A1-A5 + N1-N3 + N5 (A6/N4 remain deferred) and re-running m1 review."
 ---
 
 # LIBS-SPEC-003 · Sentry 錯誤上報框架契約：全入口約定捕獲、零配置元數據、退出必刷出與真回執連通探針

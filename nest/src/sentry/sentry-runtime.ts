@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { getLogger } from '@logtape/logtape';
-import { asyncScheduler, groupBy, mergeMap, Subject, throttleTime } from 'rxjs';
+import { groupBy, mergeMap, Subject, Subscription, throttleTime } from 'rxjs';
 
-import type { SchedulerLike } from 'rxjs';
+import type { SchedulerAction, SchedulerLike } from 'rxjs';
 
 export type EnvMap = Record<string, string | undefined>;
 
@@ -147,12 +147,36 @@ interface SentryBunModuleLike {
 
 const DEFAULT_TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2_000;
-const MAX_DROPPED_PROBE_IDS = 256;
 const DEPLOYED_ENV_RE = /^(production|prod|staging|stg)$/i;
 const SAFE_EVENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-const droppedEventIds = new Set<string>();
+const activeProbeDropObservers = new Set<(eventId: string) => void>();
 const sentryRuntimeLogger = getLogger(['instrument', 'Sentry']);
+
+/**
+ * Unref'd one-shot timeout scheduler for transport rejection cooldown windows.
+ * Unlike RxJS `asyncScheduler` (which holds a ref'd `setInterval`), cooldown windows
+ * never keep short-lived scripts alive after sending fails (e.g. HTTP 403).
+ */
+const unrefTimeoutScheduler: SchedulerLike = {
+  now: () => Date.now(),
+  schedule<T>(work: (this: SchedulerAction<T>, state?: T) => void, delay = 0, state?: T): Subscription {
+    const subscription = new Subscription();
+    const action: SchedulerAction<T> = Object.assign(subscription, {
+      schedule: (nextState?: T, nextDelay?: number) => unrefTimeoutScheduler.schedule(work, nextDelay ?? 0, nextState),
+    });
+    const timer = setTimeout(() => {
+      if (!subscription.closed) {
+        work.call(action, state);
+      }
+    }, delay);
+    timer.unref();
+    subscription.add(() => {
+      clearTimeout(timer);
+    });
+    return subscription;
+  },
+};
 
 let activeProcessErrorPolicy: SentryProcessErrorPolicy | null = null;
 let installedUncaughtListener: ((err: unknown) => void) | null = null;
@@ -295,7 +319,7 @@ export function attachSentryTransportMonitor(
   options?: SentryTransportMonitorOptions,
 ): () => void {
   const cooldownMs = options?.cooldownMs ?? DEFAULT_TRANSPORT_COOLDOWN_MS;
-  const scheduler = options?.scheduler ?? asyncScheduler;
+  const scheduler = options?.scheduler ?? unrefTimeoutScheduler;
   const failures$ = new Subject<SentryTransportFailure>();
 
   const subscription = failures$
@@ -346,19 +370,9 @@ export function attachSentryTransportMonitor(
 
 export function recordBeforeSendDrop(eventId: string | undefined): void {
   if (typeof eventId !== 'string' || eventId.length === 0) return;
-  if (droppedEventIds.size >= MAX_DROPPED_PROBE_IDS) {
-    const oldest = droppedEventIds.values().next().value;
-    if (oldest !== undefined) {
-      droppedEventIds.delete(oldest);
-    }
+  for (const observer of activeProbeDropObservers) {
+    observer(eventId);
   }
-  droppedEventIds.add(eventId);
-}
-
-function consumeBeforeSendDrop(eventId: string): boolean {
-  if (!droppedEventIds.has(eventId)) return false;
-  droppedEventIds.delete(eventId);
-  return true;
 }
 
 export function wrapSentryBeforeSend<TEvent extends SentryEventLike, THint>(
@@ -497,18 +511,34 @@ export function registerAppProcessErrorPolicy(policy: SentryProcessErrorPolicy):
   };
 }
 
+function resolveProbeMetadata(config: SentryResolvedConfig, client?: SentryClientLike): SentryProbeMetadata {
+  const clientOptions = client?.getOptions?.();
+  const clientRelease =
+    typeof clientOptions?.release === 'string' ? normalizeEnvValue(clientOptions.release) : undefined;
+  const clientEnvironment =
+    typeof clientOptions?.environment === 'string' ? normalizeEnvValue(clientOptions.environment) : undefined;
+  const clientServerName =
+    typeof clientOptions?.serverName === 'string' ? normalizeEnvValue(clientOptions.serverName) : undefined;
+
+  const release = clientRelease ?? config.release;
+  const environment = clientEnvironment ?? config.environment;
+  const serverName = clientServerName ?? config.serverName;
+
+  return {
+    ...(release !== undefined ? { release } : {}),
+    environment,
+    ...(serverName !== undefined ? { serverName } : {}),
+  };
+}
+
 export async function sendSentryProbe(options?: { readonly timeoutMs?: number }): Promise<SentryProbeResult> {
   const config = resolveSentryConfig();
-  const metadata: SentryProbeMetadata = {
-    ...(config.release !== undefined ? { release: config.release } : {}),
-    environment: config.environment,
-    ...(config.serverName !== undefined ? { serverName: config.serverName } : {}),
-  };
+  const fallbackMetadata = resolveProbeMetadata(config);
 
   const Sentry = getSentryModule();
   if (!Sentry) {
     return {
-      ...metadata,
+      ...fallbackMetadata,
       success: false,
       reason: 'sentry_not_installed',
       flushed: false,
@@ -518,7 +548,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
 
   if (config.dsn === undefined) {
     return {
-      ...metadata,
+      ...fallbackMetadata,
       success: false,
       reason: 'dsn_not_set',
       flushed: false,
@@ -528,7 +558,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
 
   if (!isValidSentryDsn(config.dsn)) {
     return {
-      ...metadata,
+      ...fallbackMetadata,
       success: false,
       reason: 'dsn_invalid',
       flushed: false,
@@ -539,7 +569,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
   const client = Sentry.getClient?.();
   if (!client?.getDsn() || typeof Sentry.captureException !== 'function') {
     return {
-      ...metadata,
+      ...fallbackMetadata,
       success: false,
       reason: 'client_not_initialized',
       flushed: false,
@@ -547,7 +577,13 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     };
   }
 
+  const activeMetadata = resolveProbeMetadata(config, client);
   const receipts = new Map<string, SentryTransportResponse>();
+  const droppedInProbe = new Set<string>();
+  const onDrop = (eventId: string) => {
+    droppedInProbe.add(eventId);
+  };
+  activeProbeDropObservers.add(onDrop);
   const off = client.on('afterSendEvent', (event, sendResponse) => {
     if (typeof event.event_id === 'string' && event.event_id.length > 0) {
       receipts.set(event.event_id, sendResponse);
@@ -562,7 +598,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     probeEventId = Sentry.captureException(probeError);
     if (!probeEventId) {
       return {
-        ...metadata,
+        ...activeMetadata,
         success: false,
         reason: 'delivery_unconfirmed',
         flushed: false,
@@ -571,9 +607,9 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     }
 
     const flushResult = await flushSentry(options?.timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
-    if (consumeBeforeSendDrop(probeEventId)) {
+    if (droppedInProbe.has(probeEventId)) {
       return {
-        ...metadata,
+        ...activeMetadata,
         success: false,
         reason: 'filtered_by_before_send',
         flushed: false,
@@ -584,7 +620,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
 
     if (flushResult.timedOut || !flushResult.flushed) {
       return {
-        ...metadata,
+        ...activeMetadata,
         success: false,
         reason: 'flush_timeout',
         flushed: false,
@@ -597,7 +633,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     const statusCode = receipt?.statusCode;
     if (typeof statusCode === 'number' && statusCode >= 200 && statusCode < 300) {
       return {
-        ...metadata,
+        ...activeMetadata,
         success: true,
         eventId: probeEventId,
         httpStatus: statusCode,
@@ -608,7 +644,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
 
     if (typeof statusCode === 'number') {
       return {
-        ...metadata,
+        ...activeMetadata,
         success: false,
         reason: 'http_rejected',
         flushed: true,
@@ -619,7 +655,7 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     }
 
     return {
-      ...metadata,
+      ...activeMetadata,
       success: false,
       reason: 'delivery_unconfirmed',
       flushed: true,
@@ -628,9 +664,8 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     };
   } finally {
     off();
+    activeProbeDropObservers.delete(onDrop);
+    droppedInProbe.clear();
     receipts.clear();
-    if (probeEventId) {
-      droppedEventIds.delete(probeEventId);
-    }
   }
 }
