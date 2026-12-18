@@ -1,6 +1,11 @@
+import { ErrorCodes } from '@app/nest/exceptions/error-codes';
+import { Oops } from '@app/nest/exceptions/oops';
+import { flushSentry } from '@app/nest/sentry/sentry-runtime';
+
 import { TaskRegistryService } from './task-registry.service';
 
-import { describe, expect, it } from 'bun:test';
+import * as Sentry from '@sentry/bun';
+import { afterEach, describe, expect, it } from 'bun:test';
 
 function createRegistry(): TaskRegistryService {
   return new TaskRegistryService();
@@ -124,5 +129,85 @@ describe('TaskRegistryService', () => {
     const registry = createRegistry();
     await registry.beforeApplicationShutdown('SIGTERM');
     expect(registry.shuttingDown).toBe(true);
+  });
+});
+
+describe('TaskRegistryService Sentry capture (LIBS-SPEC-003 S2 · T9)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+    try {
+      await Sentry.close(200);
+    } catch {
+      // ignore
+    }
+    Sentry.setCurrentClient(undefined as never);
+  });
+
+  it('T9: captures unhandled errors, Oops.Panic, and timeouts while ignoring non-fatal Oops 4xx', async () => {
+    const receivedTags: Array<Record<string, string> | undefined> = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        const text = await req.text();
+        const lines = text.split('\n').filter(Boolean);
+        for (let i = 1; i + 1 < lines.length; i += 2) {
+          const h = JSON.parse(lines[i]!) as { type?: string };
+          if (h.type !== 'event') continue;
+          const payload = JSON.parse(lines[i + 1]!) as { tags?: Record<string, string> };
+          receivedTags.push(payload.tags);
+        }
+        return new Response(JSON.stringify({ id: 'ok' }), { status: 200 });
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    Sentry.init({
+      dsn: `http://testkey@127.0.0.1:${server.port}/1`,
+      integrations: (defaults) =>
+        defaults.filter(
+          (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
+        ),
+    });
+
+    const registry = createRegistry();
+
+    // Unhandled Error -> reported
+    await registry.run('sync-devices', async () => {
+      throw new Error('unexpected-boom');
+    });
+
+    // Fatal Oops.Panic -> reported
+    await registry.run('sync-billing', async () => {
+      throw Oops.Panic.Database('db-down');
+    });
+
+    // Non-fatal 4xx Oops & Oops.Block -> NOT reported
+    await registry.run('expected-validation', async () => {
+      throw new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'T901', userMessage: 'skip' });
+    });
+    await registry.run('expected-block', async () => {
+      throw Oops.Block.Forbidden('forbidden');
+    });
+
+    // Timeout -> reported with reason=timeout
+    await registry.run(
+      'slow-job',
+      async ({ signal }) => {
+        await sleep(5000, signal).catch(() => undefined);
+      },
+      { timeoutMs: 30 },
+    );
+
+    await flushSentry(1500);
+    expect(receivedTags).toHaveLength(3);
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'sync-devices', reason: 'unhandled' }));
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'sync-billing', reason: 'unhandled' }));
+    expect(receivedTags).toContainEqual(expect.objectContaining({ task: 'slow-job', reason: 'timeout' }));
   });
 });

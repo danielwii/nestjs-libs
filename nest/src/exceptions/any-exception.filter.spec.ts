@@ -10,6 +10,8 @@ import {
 import { ThrottlerException } from '@nestjs/throttler';
 
 import { AbstractEnvironmentVariables, AppConfigure, SysEnv } from '@app/env';
+import { flushSentry } from '@app/nest/sentry/sentry-runtime';
+import { RequestContext } from '@app/nest/trace/request-context';
 
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
@@ -20,8 +22,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { status as GrpcStatus } from '@grpc/grpc-js';
+import * as Sentry from '@sentry/bun';
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
+import { lastValueFrom, throwError } from 'rxjs';
 import { ZodError } from 'zod';
 
 import type { ArgumentsHost } from '@nestjs/common';
@@ -1103,5 +1107,159 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
     await filter.catch(exception, host2.host);
     expect(getResponseBody(host2.response).message).toBe('fallback raw');
     expect(app.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+    try {
+      Sentry.getGlobalScope().setUser(null);
+      Sentry.getIsolationScope().setUser(null);
+      Sentry.getCurrentScope().setUser(null);
+      await Sentry.close(200);
+    } catch {
+      // ignore cleanup error
+    }
+    Sentry.setCurrentClient(undefined as never);
+  });
+
+  function startSentryTestReceiver(beforeSendHook?: (event: Sentry.ErrorEvent, hint: Sentry.EventHint) => void) {
+    const received: Array<{
+      type?: string;
+      user?: { id?: string };
+      tags?: Record<string, string>;
+    }> = [];
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        const text = await req.text();
+        const lines = text.split('\n').filter(Boolean);
+        for (let i = 1; i + 1 < lines.length; i += 2) {
+          const h = JSON.parse(lines[i]!) as { type?: string };
+          if (h.type !== 'event') continue;
+          const payload = JSON.parse(lines[i + 1]!) as {
+            exception?: { values?: Array<{ type?: string }> };
+            user?: { id?: string };
+            tags?: Record<string, string>;
+          };
+          received.push({
+            type: payload.exception?.values?.[0]?.type,
+            user: payload.user,
+            tags: payload.tags,
+          });
+        }
+        return new Response(JSON.stringify({ id: 'ok' }), { status: 200 });
+      },
+    });
+    cleanups.push(() => server.stop(true));
+
+    Sentry.getGlobalScope().setUser(null);
+    Sentry.getIsolationScope().setUser(null);
+    Sentry.getCurrentScope().setUser(null);
+    Sentry.init({
+      dsn: `http://testkey@127.0.0.1:${server.port}/1`,
+      integrations: (defaults) =>
+        defaults.filter(
+          (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
+        ),
+      beforeSend(event, hint) {
+        beforeSendHook?.(event, hint);
+        return event;
+      },
+    });
+
+    return received;
+  }
+
+  it('T7: reports miswired rpc exceptions and exact handleHttp internalError instance (never the original 4xx)', async () => {
+    const originals: unknown[] = [];
+    const received = startSentryTestReceiver((_event, hint) => {
+      originals.push(hint.originalException);
+    });
+
+    const filter = new AnyExceptionFilter();
+
+    // (a) miswired RPC branch reports to Sentry with transport=rpc, miswired=true
+    const rpcErr = new Error('miswired-rpc-boom');
+    const rpcHost = {
+      getType: () => 'rpc',
+      switchToHttp: () => ({ getRequest: () => undefined, getResponse: () => ({}) }),
+      switchToWs: () => ({ getClient: () => ({}) }),
+    } as unknown as ArgumentsHost;
+
+    const rpcObs$ = filter.catch(rpcErr, rpcHost) as ReturnType<typeof throwError>;
+    await expect(lastValueFrom(rpcObs$)).rejects.toMatchObject({ code: GrpcStatus.INTERNAL });
+    await flushSentry(1500);
+
+    expect(received).toHaveLength(1);
+    expect(originals[0]).toBe(rpcErr);
+    expect(received[0]?.tags).toMatchObject({ transport: 'rpc', miswired: 'true' });
+
+    // (b) HTTP 4xx input causes response.status() to throw internalError -> ONLY internalError hits Sentry
+    const internalError = new TypeError('headers-write-failed-internal');
+    const oops4xx = new Oops({
+      errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+      oopsCode: 'T7B1',
+      userMessage: 'expected validation',
+    });
+    const brokenResponse = {
+      headersSent: false,
+      status: mock(() => {
+        throw internalError;
+      }),
+      json: mock(() => brokenResponse),
+      end: mock(() => brokenResponse),
+    };
+    const brokenHost = createHttpHost({ response: brokenResponse as never });
+
+    await filter.catch(oops4xx, brokenHost.host);
+    await flushSentry(1500);
+
+    expect(received).toHaveLength(2);
+    expect(originals[1]).toBe(internalError);
+    expect(originals[1]).not.toBe(oops4xx);
+    expect(received[1]?.type).toBe('TypeError');
+  });
+
+  it('T8: attaches user.id on HTTP 500 and GraphQL Panic via RequestContext while excluding 4xx errors', async () => {
+    const received = startSentryTestReceiver();
+    const filter = new AnyExceptionFilter();
+
+    // HTTP 500 attaches request.user.uid
+    const httpHost = createHttpHost({
+      request: createMockRequest({ uid: 'http-uid-42' }),
+    });
+    await filter.catch(new Error('http-fatal-500'), httpHost.host);
+
+    // GraphQL Panic attaches RequestContext userId when request has no user
+    const gqlHost = createGraphqlHost({
+      request: { ip: '127.0.0.1', headers: {}, path: '/graphql' } as never,
+    }).host;
+    const gqlPanic = Oops.Panic.Database('gql-db-panic');
+    await expect(
+      RequestContext.run({ userId: 'gql-uid-99' }, () => filter.catch(gqlPanic, gqlHost) as Promise<unknown>),
+    ).rejects.toBeInstanceOf(GraphQLError);
+
+    // 4xx Oops, Oops.Block, HttpException(400), NotFoundException(404) must NOT hit Sentry
+    await filter.catch(
+      new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'T84X', userMessage: '422' }),
+      createHttpHost().host,
+    );
+    await filter.catch(Oops.Block.Forbidden('forbidden'), createHttpHost().host);
+    await filter.catch(new HttpException('bad', HttpStatus.BAD_REQUEST), createHttpHost().host);
+    await filter.catch(new NotFoundException('missing'), createHttpHost().host);
+
+    await flushSentry(1500);
+    expect(received).toHaveLength(2);
+    expect(received[0]?.user).toEqual({ id: 'http-uid-42' });
+    expect(received[1]?.user).toEqual({ id: 'gql-uid-99' });
   });
 });

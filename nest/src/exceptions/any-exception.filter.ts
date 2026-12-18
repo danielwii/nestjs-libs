@@ -5,13 +5,14 @@ import { SysEnv } from '@app/env';
 import { ApiRes } from '@app/nest/common/response';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { requestRouteForLog } from '@app/nest/interceptors/log-redaction';
+import { captureFatalException, normalizeEnvValue } from '@app/nest/sentry/sentry-runtime';
+import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
 import { isServerError, toErrorDescriptor } from './error-descriptor';
 import { OopsError } from './oops-error';
 
-import * as Sentry from '@sentry/bun';
 import { GraphQLError } from 'graphql';
 import * as _ from 'radash';
 import { throwError } from 'rxjs';
@@ -165,6 +166,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // microservice 没挂 GrpcExceptionFilter（应经 connectGrpcMicroserviceWithBoundary）。退化成 INTERNAL
     // 并把接线错误喊出来，不杀进程。
     if (host.getType() === 'rpc') {
+      this.captureExceptionBySentry(exception, host);
       this.logger
         .error`#catch RPC exception reached AnyExceptionFilter — gRPC microservice is missing GrpcExceptionFilter (use connectGrpcMicroserviceWithBoundary) ${exception}`;
       return throwError(() => ({
@@ -252,6 +254,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       await this.handleHttp(exception, request, response, host);
       return;
     } catch (internalError) {
+      this.captureExceptionBySentry(internalError, host);
       this.logger
         .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${getErrorName(exception)} ${exception}: ${internalError}`;
       // 兜底写 500 本身也可能抛（如 body 序列化失败）；这是最后一道，只记日志。
@@ -376,8 +379,42 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * 选择性捕获异常到 Sentry
    * 业务异常（4xx Oops / Block）不应该被 Sentry 捕获，因为这些是预期的业务逻辑
    */
-  private captureExceptionBySentry(exception: unknown, _host: ArgumentsHost): void {
-    Sentry.captureException(exception);
+  private extractUserId(host: ArgumentsHost): string | undefined {
+    const hostType = host.getType<'http' | 'graphql' | 'rpc' | 'ws'>();
+    if (hostType === 'rpc') {
+      return normalizeEnvValue(RequestContext.get<string>('userId'));
+    }
+
+    let request: IdentityRequest | undefined;
+    try {
+      request = host.switchToHttp().getRequest<IdentityRequest | undefined>();
+    } catch {
+      request = undefined;
+    }
+
+    if (!request?.user?.uid && hostType === 'graphql') {
+      try {
+        const gqlCtx = GqlExecutionContext.create(host as unknown as ExecutionContext).getContext<{
+          req?: IdentityRequest;
+          request?: IdentityRequest;
+          expressReq?: IdentityRequest;
+        }>();
+        request = gqlCtx.req ?? gqlCtx.request ?? gqlCtx.expressReq;
+      } catch {
+        // Minimal GraphQL test hosts without Nest ExecutionContext fall back to RequestContext.
+      }
+    }
+
+    return normalizeEnvValue(request?.user?.uid) ?? normalizeEnvValue(RequestContext.get<string>('userId'));
+  }
+
+  private captureExceptionBySentry(exception: unknown, host: ArgumentsHost): void {
+    const userId = this.extractUserId(host);
+    const tags = host.getType() === 'rpc' ? { transport: 'rpc', miswired: 'true' } : undefined;
+    captureFatalException(exception, {
+      ...(userId !== undefined ? { userId } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+    });
   }
 
   /**
