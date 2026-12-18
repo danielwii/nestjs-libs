@@ -39,6 +39,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
         SENTRY_ENVIRONMENT: '',
         APP_ENV: '',
         SENTRY_REQUIRED: '',
+        SENTRY_TRACES_SAMPLE_RATE: '',
         SENTRY_DSN: dsn,
         SENTRY_RELEASE: 't10-release@1.0.0',
         NODE_ENV: 'test',
@@ -187,14 +188,16 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
   it('T10(c): awaits flush, runs app.close(), preserves SIGTERM(0)/SIGUSR1(42), and flushes outer errors', async () => {
     const rTerm = startReceiver({ delayMs: 140 });
     const rUsr1 = startReceiver({ delayMs: 140 });
+    const rTermCloseErr = startReceiver({ delayMs: 140 });
     const rCloseErr = startReceiver({ delayMs: 140 });
     const rTermErr = startReceiver({ delayMs: 140 });
     const rIntErr = startReceiver({ delayMs: 140 });
     const rUsr1Err = startReceiver({ delayMs: 140 });
 
-    const [termRes, usr1Res, closeErrRes, termErrRes, intErrRes, usr1ErrRes] = await Promise.all([
+    const [termRes, usr1Res, termCloseErrRes, closeErrRes, termErrRes, intErrRes, usr1ErrRes] = await Promise.all([
       runPreloadedScript(makeShutdownScript('normal', 'SIGTERM'), rTerm.dsn),
       runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rUsr1.dsn),
+      runPreloadedScript(makeShutdownScript('close_throws', 'SIGTERM'), rTermCloseErr.dsn),
       runPreloadedScript(makeShutdownScript('close_throws', 'SIGUSR1'), rCloseErr.dsn),
       runPreloadedScript(makeShutdownScript('server_throws', 'SIGTERM'), rTermErr.dsn),
       runPreloadedScript(makeShutdownScript('server_throws', 'SIGINT'), rIntErr.dsn),
@@ -211,7 +214,12 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     expect(rUsr1.events).toHaveLength(1);
     expect(rUsr1.getLastCompletionTimeMs()!).toBeLessThanOrEqual(usr1Res.exitedAtMs);
 
-    // app.close() throws inside try/catch -> Phase 5 still flushes and preserves SIGUSR1 exit code 42
+    // app.close() throws inside try/catch -> Phase 5 still flushes and preserves SIGTERM(0) / SIGUSR1(42)
+    expect(termCloseErrRes.exitCode).toBe(0);
+    expect(termCloseErrRes.stdout).toContain('__APP_CLOSE_CALLED__');
+    expect(rTermCloseErr.events).toHaveLength(1);
+    expect(rTermCloseErr.getLastCompletionTimeMs()!).toBeLessThanOrEqual(termCloseErrRes.exitedAtMs);
+
     expect(closeErrRes.exitCode).toBe(42);
     expect(closeErrRes.stdout).toContain('__APP_CLOSE_CALLED__');
     expect(rCloseErr.events).toHaveLength(1);
@@ -241,9 +249,9 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     expect(elapsedMs).toBeGreaterThanOrEqual(1500);
     expect(elapsedMs).toBeLessThan(3500);
 
-    // Idle no-other-keepalive subprocess: client.flush() never settles and spawns ZERO sockets/timers.
-    // ONLY flushSentry()'s ref'd setTimeout keeps Bun alive until 180ms and preserves exit code 42
-    // (mutating flushSentry's timer to .unref() immediately collapses this to exit code 0 in <50ms).
+    // Idle no-other-keepalive subprocess calling fire-and-forget void exitWithSentryFlush (matching crash callers):
+    // client.flush() never settles and spawns ZERO sockets/timers. ONLY flushSentry()'s ref'd setTimeout keeps Bun
+    // alive until 180ms and preserves exit code 42 (mutating flushSentry's timer to .unref() collapses this to exit 0).
     const okServer = startReceiver();
     const idleStartMs = Date.now();
     const idleProc = Bun.spawn(
@@ -258,7 +266,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
          });
          const client = Sentry.getClient();
          client.flush = () => new Promise(() => undefined);
-         await exitWithSentryFlush(42, 180);`,
+         void exitWithSentryFlush(42, 180);`,
       ],
       { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
     );

@@ -243,7 +243,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // response.status().json() 抛 `Cannot set headers after they are sent`）会变成
     // floating promise 的 unhandledRejection —— libs/lifecycle.ts 在 EXIT_ON_ERROR 下
     // 因此 process.exit(2)，一次客户端提前断开就能打挂整个进程。这里兜底吞掉过滤器
-    // 自身的内部失败，只记日志 + 尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
+    // 自身的内部失败，上报 Sentry、记日志并尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
     // 它们的 throw / Observable 是 Nest 期望的正常传播通道，不能被这层吞掉）。
     try {
       await this.handleHttp(exception, request, response, host);

@@ -53,6 +53,8 @@ const CLEAN_SENTRY_ENV: Record<string, string> = {
   SENTRY_SERVER_NAME: '',
   SERVICE_NAME: '',
   OTEL_SERVICE_NAME: '',
+  LOG_LEVEL: 'info',
+  SENTRY_TRACES_SAMPLE_RATE: '',
 };
 
 describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
@@ -204,15 +206,13 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(isValidSentryDsn('https://k@sentry.example.com/42')).toBe(true);
     expect(isValidSentryDsn('http://key123@127.0.0.1:9000/1')).toBe(true);
 
-    const runPreloadSubprocess = async (envOverrides: Record<string, string>, cwd = REPO_ROOT) => {
+    const runPreloadSubprocess = async (
+      envOverrides: Record<string, string>,
+      cwd = REPO_ROOT,
+      inlineScript = 'console.log("preload-ready"); process.exit(0);',
+    ) => {
       const proc = Bun.spawn(
-        [
-          process.execPath,
-          '--preload',
-          path.join(REPO_ROOT, 'instrument.ts'),
-          '-e',
-          'console.log("preload-ready"); process.exit(0);',
-        ],
+        [process.execPath, '--preload', path.join(REPO_ROOT, 'instrument.ts'), '-e', inlineScript],
         {
           cwd,
           env: {
@@ -265,14 +265,16 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(resSkipped.stdout).toContain('preload-ready');
     expect(resSkipped.stdout + resSkipped.stderr).toContain('skipped (SENTRY_DSN not set)');
 
-    // (c) SENTRY_REQUIRED=true + valid DSN + missing release (empty cwd so no package.json) -> exit 0 + warning
+    // (c) SENTRY_REQUIRED=true + valid DSN + whitespace SENTRY_RELEASE (empty cwd) -> exit 0 + warning + event omits release (never re-read by SDK)
+    const noReleaseReceiver = startSentryTestReceiver();
+    cleanups.push(() => noReleaseReceiver.stop());
     const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sentry-preload-norelease-'));
     try {
       const resNoRelease = await runPreloadSubprocess(
         {
-          SENTRY_DSN: 'http://SYNTHETIC_KEY@127.0.0.1:9/1',
+          SENTRY_DSN: noReleaseReceiver.dsn,
           SENTRY_REQUIRED: 'true',
-          SENTRY_RELEASE: '',
+          SENTRY_RELEASE: '   ',
           GIT_COMMIT: '',
           COMMIT_SHA: '',
           RENDER_GIT_COMMIT: '',
@@ -280,10 +282,17 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
           NODE_ENV: 'production',
         },
         emptyDir,
+        `import { captureFatalException, flushSentry } from '${path.join(REPO_ROOT, 'nest/src/sentry/sentry-runtime')}';
+         captureFatalException(new Error('t2-blank-release-check'));
+         await flushSentry(1500);
+         console.log('preload-ready');
+         process.exit(0);`,
       );
       expect(resNoRelease.exitCode).toBe(0);
       expect(resNoRelease.stdout).toContain('preload-ready');
       expect(resNoRelease.stderr).toContain('SENTRY_RELEASE_MISSING');
+      expect(noReleaseReceiver.events).toHaveLength(1);
+      expect(noReleaseReceiver.events[0]?.release).toBeUndefined();
     } finally {
       fs.rmSync(emptyDir, { recursive: true, force: true });
     }
@@ -484,7 +493,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(strippedPreloadStdout + strippedPreloadStderr).not.toContain('RAW_PRELOAD_PII');
   }, 15_000);
 
-  it('T5: sendSentryProbe negative matrix distinguishes all 7 non-success modes and prefers initialized client options (A5)', async () => {
+  it('T5: sendSentryProbe negative matrix distinguishes all failure reason codes and prefers initialized client options (A5)', async () => {
     // dsn_not_set
     delete process.env.SENTRY_DSN;
     const noDsn = await sendSentryProbe();
@@ -518,9 +527,14 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
 
     // HTTP 403 & HTTP 429 + A5 metadata source-of-truth from initialized client options
     let serverStatus = 403;
+    let injectUnrelatedDropDuringProbe = false;
     const fakeServer = startSentryTestReceiver({
       onRequest: (events) => {
         if (events.length === 0) return new Response(null, { status: 200 });
+        if (injectUnrelatedDropDuringProbe) {
+          injectUnrelatedDropDuringProbe = false;
+          recordBeforeSendDrop('unrelated-drop-event-id');
+        }
         return new Response('nope', { status: serverStatus });
       },
     });
@@ -553,9 +567,9 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(res403.message.length).toBeGreaterThan(0);
     expect(fakeServer.events.some((e) => e.event_id === res403.eventId)).toBe(true);
 
-    // Unrelated drop eventId must NOT mark a passing HTTP 200 probe as filtered_by_before_send
+    // Unrelated drop eventId occurring mid-probe must NOT mark a passing HTTP 200 probe as filtered_by_before_send
     serverStatus = 200;
-    recordBeforeSendDrop('unrelated-drop-event-id');
+    injectUnrelatedDropDuringProbe = true;
     const res200WithUnrelatedDrop = await sendSentryProbe({ timeoutMs: 1500 });
     expect(res200WithUnrelatedDrop).toMatchObject({
       success: true,
@@ -667,6 +681,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
         hadRawTextPreSend: true,
         hasTracesSampleRate: 'tracesSampleRate' in opts && opts.tracesSampleRate !== undefined,
         hasTracesSampler: 'tracesSampler' in opts && opts.tracesSampler !== undefined,
+        hasVercelAI: integrationNames.includes('VercelAI'),
         hasDedupe: integrationNames.includes('Dedupe'),
         hasOnUncaught: integrationNames.includes('OnUncaughtException'),
         hasOnRejection: integrationNames.includes('OnUnhandledRejection'),
@@ -681,6 +696,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
         SENTRY_DSN: fakeServer.dsn,
         SENTRY_RELEASE: 'rel-t6-1.0.0',
         SENTRY_ENVIRONMENT: 'staging',
+        SENTRY_TRACES_SAMPLE_RATE: '0',
         APP_NAME: 't6-service',
       },
       stdout: 'pipe',
@@ -694,6 +710,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     ]);
     expect(exitCode).toBe(0);
     expect(stderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
+    expect(Bun.stripANSI(stderr)).toContain('Ignoring SENTRY_TRACES_SAMPLE_RATE');
 
     const jsonLine = stdout
       .trim()
@@ -706,6 +723,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       hadRawTextPreSend: boolean;
       hasTracesSampleRate: boolean;
       hasTracesSampler: boolean;
+      hasVercelAI: boolean;
       hasDedupe: boolean;
       hasOnUncaught: boolean;
       hasOnRejection: boolean;
@@ -716,6 +734,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(meta.hadRawTextPreSend).toBe(true);
     expect(meta.hasTracesSampleRate).toBe(false);
     expect(meta.hasTracesSampler).toBe(false);
+    expect(meta.hasVercelAI).toBe(false);
     expect(meta.hasDedupe).toBe(false);
     expect(meta.hasOnUncaught).toBe(false);
     expect(meta.hasOnRejection).toBe(false);

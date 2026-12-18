@@ -1305,6 +1305,9 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
     await expect(
       filter.catch(new BadRequestException('gql-bad-request'), realGqlHostWithParent) as Promise<unknown>,
     ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(new NotFoundException('gql-missing'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
 
     await flushSentry(1500);
     expect(received).toHaveLength(3);

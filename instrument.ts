@@ -10,13 +10,11 @@
  * - LogTape 日志初始化（必须在所有模块 import 前完成）
  * - gRPC 请求自动 tracing + traceparent 传播
  * - 可选：Langfuse span 导出（AI 相关 span）
- * - 可选：Sentry 错误追踪 + OTel 接管
+ * - 可选：Sentry 错误追踪（native `@sentry/bun`，仅错误追踪，不接管 OTel）
  *
- * OTel 策略（二选一，由 SENTRY_DSN 决定）：
- * - Sentry 模式（SENTRY_DSN 已设置）：Sentry 接管 OTel（TracerProvider/ContextManager/Propagator/Sampler），
- *   Langfuse 作为额外 SpanProcessor 挂载，HTTP tracing 由 Sentry httpIntegration 处理
- * - Dev 模式（SENTRY_DSN 未设置）：最小化 NodeSDK，仅生成 traceId，
- *   HTTP tracing 由 bootstrap.ts 中的 otelTraceMiddleware 处理
+ * OTel 策略：
+ * - 独立 NodeSDK（Minimal + GrpcInstrumentation + 可选 HTTP instrumentation）始终负责 OTel traceId/context，
+ *   Langfuse（LANGFUSE_ENABLED=true）作为额外 SpanProcessor 挂载；HTTP tracing 未开 APP_OTEL_HTTP_INSTRUMENTATION_ENABLED 时由 bootstrap.ts 的 otelTraceMiddleware 处理
  *
  * gRPC Trace 传播机制：
  * - 客户端通过 gRPC metadata 传递 traceparent header
@@ -41,7 +39,7 @@
  *     路由信息在 `http.target` / `url.path` 属性里，按属性聚合即可；需要路由模板
  *     (`GET /users/:id`) 的应用应注册框架层 instrumentation（NestJS / Express），
  *     由它在路由匹配后填 `http.route` 并 enrich span name。
- * - SENTRY_DSN: Sentry DSN（启用 Sentry 接管 OTel + 错误追踪）
+ * - SENTRY_DSN: Sentry DSN（启用 Sentry 错误上报，仅结构化异常，OTel 仍由独立 NodeSDK 负责）
  *
  * 注意事项：
  * - 必须在 NestJS 启动前加载（使用 --preload）
@@ -64,6 +62,7 @@ import {
   attachSentryTransportMonitor,
   evaluateSentryStartupContract,
   installSentryProcessErrorHandlers,
+  normalizeEnvValue,
   resolveSentryConfig,
   SentryStartupContractError,
   wrapSentryBeforeSend,
@@ -267,34 +266,51 @@ function bootstrapSentry() {
 
   try {
     const structureOptions = sentryStructureOptions();
+    const hasTracesSampleRateEnv = Object.prototype.hasOwnProperty.call(process.env, 'SENTRY_TRACES_SAMPLE_RATE');
+    const rawTracesSampleRate = process.env.SENTRY_TRACES_SAMPLE_RATE;
+    if (normalizeEnvValue(rawTracesSampleRate) !== undefined) {
+      sentryLogger.warning`${'Ignoring SENTRY_TRACES_SAMPLE_RATE to keep Sentry error-only and prevent VercelAI tracing OOM'}`;
+    }
 
-    Sentry.init({
-      dsn: config.dsn,
-      ...(config.release !== undefined ? { release: config.release } : {}),
-      environment: config.environment,
-      ...(config.serverName !== undefined ? { serverName: config.serverName } : {}),
-      // [DOC-01 / DEF-10 C1] 严禁传入 `tracesSampleRate: 0`！
-      // 在 @sentry/core 中 `hasSpansEnabled(options)` 判定条件为 `options.tracesSampleRate != null || !!options.tracesSampler`。
-      // 传入 `0`（非 null/undefined）会让 `hasSpansEnabled` 返回 `true`，触发 @sentry/bun 挂载全部 32 个
-      // tracing integrations（含 `VercelAI`，它会在 diagnostics_channel 上对多模态 Uint8Array 消息调用 JSON.stringify）。
-      // 省略 `tracesSampleRate` 使 `hasSpansEnabled() === false`，仅加载错误追踪 integrations。
-      // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
-      // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
-      ...(structureOptions as unknown as Partial<Sentry.BunOptions>),
-      beforeSend: wrapSentryBeforeSend(structureOptions.beforeSend) as unknown as Sentry.BunOptions['beforeSend'],
-      // Remove Dedupe (drops distinct consecutive incidents) and SDK process error handlers
-      // (OnUncaughtException/OnUnhandledRejection conflict with framework ignore rules and first-error latch;
-      // unified single handler is mounted via installSentryProcessErrorHandlers).
-      integrations: (defaults) => [
-        ...defaults.filter(
-          (integration) =>
-            integration.name !== 'Dedupe' &&
-            integration.name !== 'OnUncaughtException' &&
-            integration.name !== 'OnUnhandledRejection',
-        ),
-        Sentry.bunRuntimeMetricsIntegration(),
-      ],
-    });
+    // Shield SENTRY_TRACES_SAMPLE_RATE during Sentry.init() so external env vars cannot re-enable tracing integrations.
+    delete process.env.SENTRY_TRACES_SAMPLE_RATE;
+    try {
+      Sentry.init({
+        dsn: config.dsn,
+        // Always pass explicit string release ('' when resolved missing) so @sentry/node never re-reads raw whitespace
+        // SENTRY_RELEASE from process.env while @sentry/core prepareEvent omits empty release strings on events.
+        release: config.release ?? '',
+        environment: config.environment,
+        ...(config.serverName !== undefined ? { serverName: config.serverName } : {}),
+        // [DOC-01 / DEF-10 C1] 严禁传入 `tracesSampleRate: 0`！
+        // 在 @sentry/core 中 `hasSpansEnabled(options)` 判定条件为 `options.tracesSampleRate != null || !!options.tracesSampler`。
+        // 传入 `0`（非 null/undefined）会让 `hasSpansEnabled` 返回 `true`，触发 @sentry/bun 挂载全部 32 个
+        // tracing integrations（含 `VercelAI`，它会在 diagnostics_channel 上对多模态 Uint8Array 消息调用 JSON.stringify）。
+        // 省略 `tracesSampleRate` 使 `hasSpansEnabled() === false`，仅加载错误追踪 integrations。
+        // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
+        // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
+        ...(structureOptions as unknown as Partial<Sentry.BunOptions>),
+        beforeSend: wrapSentryBeforeSend(structureOptions.beforeSend) as unknown as Sentry.BunOptions['beforeSend'],
+        // Remove Dedupe (drops distinct consecutive incidents) and SDK process error handlers
+        // (OnUncaughtException/OnUnhandledRejection conflict with framework ignore rules and first-error latch;
+        // unified single handler is mounted via installSentryProcessErrorHandlers).
+        integrations: (defaults) => [
+          ...defaults.filter(
+            (integration) =>
+              integration.name !== 'Dedupe' &&
+              integration.name !== 'OnUncaughtException' &&
+              integration.name !== 'OnUnhandledRejection',
+          ),
+          Sentry.bunRuntimeMetricsIntegration(),
+        ],
+      });
+    } finally {
+      if (hasTracesSampleRateEnv && rawTracesSampleRate !== undefined) {
+        process.env.SENTRY_TRACES_SAMPLE_RATE = rawTracesSampleRate;
+      } else {
+        delete process.env.SENTRY_TRACES_SAMPLE_RATE;
+      }
+    }
 
     const client = Sentry.getClient();
     if (!client?.getDsn()) {

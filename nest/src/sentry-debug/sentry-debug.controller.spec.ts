@@ -111,6 +111,10 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
           // Ensure client received bg 403 afterSendEvent BEFORE probe 200 responds (kills "first receipt wins")
           await bg1AfterSend;
         }
+        if (orderMode === 'bg_last') {
+          // Inject unrelated drop WHILE probe2's observer is actively registered inside sendSentryProbe()
+          recordBeforeSendDrop('unrelated-concurrent-drop');
+        }
         return new Response(JSON.stringify({ id: eventIds[0] }), { status: 200 });
       },
     });
@@ -190,12 +194,11 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     expect(body1.eventId).not.toBe(bgId1);
     expect(body1.message.length).toBeGreaterThan(0);
 
-    // Phase B: Probe2 receives 200 FIRST while bg2 403 fires LAST + unrelated beforeSend drop occurs -> still HTTP 200
+    // Phase B: Probe2 receives 200 FIRST while bg2 403 fires LAST + unrelated beforeSend drop occurs mid-probe -> still HTTP 200
     orderMode = 'bg_last';
     const bgId2 = Sentry.captureException(new Error('concurrent-bg-403-last'));
     bgEventId = bgId2;
     await bgLastArrived;
-    recordBeforeSendDrop('unrelated-concurrent-drop');
 
     const res2 = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`);
     expect(res2.status).toBe(200);

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getLogger } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
 import { groupBy, mergeMap, Subject, Subscription, throttleTime } from 'rxjs';
+import { z } from 'zod';
 
 import type { SchedulerAction, SchedulerLike } from 'rxjs';
 
@@ -167,17 +168,24 @@ let installedUncaughtListener: ((err: unknown) => void) | null = null;
 let installedRejectionListener: ((err: unknown) => void) | null = null;
 let standaloneExiting = false;
 
+const PackageMetadataSchema = z.object({
+  name: z.string().optional().catch(undefined),
+  version: z.string().optional().catch(undefined),
+});
+
 function readPackageMetadataFallback(): PackageMetadata | undefined {
   try {
     const pkgPath = path.join(process.cwd(), 'package.json');
-    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
-    return {
-      name: typeof parsed.name === 'string' ? parsed.name : undefined,
-      version: typeof parsed.version === 'string' ? parsed.version : undefined,
-    };
+    const raw: unknown = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const parsed = PackageMetadataSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
+}
+
+function isSentrySuccessStatus(statusCode: number): boolean {
+  return statusCode >= 200 && statusCode < 300;
 }
 
 function sanitizeEventId(eventId: string | undefined): string | undefined {
@@ -314,12 +322,11 @@ export function attachSentryTransportMonitor(
 
   const off = client.on('afterSendEvent', (event, sendResponse) => {
     const statusCode = sendResponse.statusCode;
-    if (typeof statusCode === 'number' && statusCode >= 200 && statusCode < 300) {
-      return;
-    }
-
     const eventId = sanitizeEventId(event.event_id);
     if (typeof statusCode === 'number') {
+      if (isSentrySuccessStatus(statusCode)) {
+        return;
+      }
       failures$.next({
         bucket: `http_${statusCode}`,
         statusCode,
@@ -592,18 +599,17 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
 
     const receipt = receipts.get(probeEventId);
     const statusCode = receipt?.statusCode;
-    if (typeof statusCode === 'number' && statusCode >= 200 && statusCode < 300) {
-      return {
-        ...activeMetadata,
-        success: true,
-        eventId: probeEventId,
-        httpStatus: statusCode,
-        flushed: true,
-        message: `Test error delivered to Sentry (HTTP ${statusCode})`,
-      };
-    }
-
     if (typeof statusCode === 'number') {
+      if (isSentrySuccessStatus(statusCode)) {
+        return {
+          ...activeMetadata,
+          success: true,
+          eventId: probeEventId,
+          httpStatus: statusCode,
+          flushed: true,
+          message: `Test error delivered to Sentry (HTTP ${statusCode})`,
+        };
+      }
       return {
         ...activeMetadata,
         success: false,
