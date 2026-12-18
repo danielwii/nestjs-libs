@@ -19,6 +19,7 @@ import { devFormatter } from '@app/utils/log-formatter';
 import { AnyExceptionFilter, clientAddr, toErrorDescriptor } from './any-exception.filter';
 import { ErrorCodes } from './error-codes';
 import { Oops } from './oops';
+import { OopsError } from './oops-error';
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1176,6 +1177,7 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
 
     expect(received).toHaveLength(1);
     expect(originals[0]).toBeInstanceOf(Oops.Panic);
+    expect((originals[0] as OopsError).oopsCode).toBe('GN11');
     expect((originals[0] as Error).cause).toBe(rpcErr);
     expect(received[0]?.tags).toMatchObject({ transport: 'rpc', miswired: 'true' });
 
@@ -1192,8 +1194,10 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
 
     expect(received).toHaveLength(3);
     expect(originals[1]).toBeInstanceOf(Oops.Panic);
+    expect((originals[1] as OopsError).oopsCode).toBe('GN11');
     expect((originals[1] as Error).cause).toBeUndefined();
     expect(originals[2]).toBeInstanceOf(Oops.Panic);
+    expect((originals[2] as OopsError).oopsCode).toBe('GN11');
     expect((originals[2] as Error).cause).toBeUndefined();
 
     // (b) HTTP 4xx input causes response.status() to throw internalError -> ONLY internalError hits Sentry & error logged
@@ -1280,7 +1284,7 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
       RequestContext.run({ userId: 'gql-uid-99' }, () => filter.catch(gqlPanic, realGqlHostNoUser) as Promise<unknown>),
     ).rejects.toBeInstanceOf(GraphQLError);
 
-    // 4xx Oops, Oops.Block, HttpException(400), NotFoundException(404) must NOT hit Sentry
+    // HTTP & GraphQL 4xx Oops, Oops.Block, HttpException(400), NotFoundException(404) must ALL be excluded
     await filter.catch(
       new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'T84X', userMessage: '422' }),
       createHttpHost().host,
@@ -1288,6 +1292,19 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
     await filter.catch(Oops.Block.Forbidden('forbidden'), createHttpHost().host);
     await filter.catch(new HttpException('bad', HttpStatus.BAD_REQUEST), createHttpHost().host);
     await filter.catch(new NotFoundException('missing'), createHttpHost().host);
+
+    await expect(
+      filter.catch(
+        new Oops({ errorCode: ErrorCodes.CLIENT_INPUT_ERROR, oopsCode: 'GQL4', userMessage: 'gql-422' }),
+        realGqlHostWithParent,
+      ) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(Oops.Block.Forbidden('gql-forbidden'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
+    await expect(
+      filter.catch(new BadRequestException('gql-bad-request'), realGqlHostWithParent) as Promise<unknown>,
+    ).rejects.toBeInstanceOf(GraphQLError);
 
     await flushSentry(1500);
     expect(received).toHaveLength(3);

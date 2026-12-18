@@ -60,6 +60,14 @@ export function isServerError(status: number): boolean {
 }
 
 /**
+ * 基於既定 `HttpErrorDescriptor`（`null` 表示未識別異常）判定是否應上報到 Sentry，
+ * 避免調用方在已取得 descriptor 時重複解析。
+ */
+export function shouldReportDescriptorToSentry(descriptor: HttpErrorDescriptor | null): boolean {
+  return descriptor === null || isServerError(descriptor.httpStatus);
+}
+
+/**
  * 统一判定异常是否应由正常业务边界上報到 Sentry。
  * - `OopsError`: 仅 fatal (5xx / Oops.Panic) 上報；Oops / Oops.Block (4xx) 排除。
  * - 已知协议异常 (`toErrorDescriptor`): 仅 `isServerError(httpStatus)` 上報，4xx 排除。
@@ -69,11 +77,7 @@ export function shouldReportExceptionToSentry(exception: unknown): boolean {
   if (exception instanceof OopsError) {
     return exception.isFatal();
   }
-  const descriptor = toErrorDescriptor(exception);
-  if (descriptor !== null) {
-    return isServerError(descriptor.httpStatus);
-  }
-  return true;
+  return shouldReportDescriptorToSentry(toErrorDescriptor(exception));
 }
 
 function isPrismaKnownRequestError(e: unknown): e is PrismaKnownRequestError {

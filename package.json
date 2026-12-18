@@ -139,9 +139,6 @@
     "@opentelemetry/sdk-trace-node": {
       "optional": true
     },
-    "@sentry/bun": {
-      "optional": true
-    },
     "@typesafe-ai/sdk": {
       "optional": true
     },

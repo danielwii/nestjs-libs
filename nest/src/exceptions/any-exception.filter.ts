@@ -10,7 +10,7 @@ import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
-import { isServerError, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
+import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 
@@ -212,9 +212,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       const descriptor = toErrorDescriptor(exception);
       if (descriptor) {
         this.logMappedException(exception, request, descriptor, true);
-        if (isServerError(descriptor.httpStatus)) {
-          this.captureExceptionBySentry(exception, host);
-        }
+        this.captureNormalExceptionIfReportable(exception, host, descriptor);
         throw new GraphQLError(descriptor.message, {
           extensions: {
             code: descriptor.code,
@@ -226,7 +224,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       }
 
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
-      this.captureExceptionBySentry(exception, host);
+      this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
       throw new GraphQLError(UNKNOWN_ERROR_PUBLIC_MESSAGE, {
@@ -287,9 +285,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     const descriptor = toErrorDescriptor(exception);
     if (descriptor) {
       this.logMappedException(exception, request, descriptor, false);
-      if (isServerError(descriptor.httpStatus)) {
-        this.captureExceptionBySentry(exception, host);
-      }
+      this.captureNormalExceptionIfReportable(exception, host, descriptor);
       this.respond(
         response,
         descriptor.httpStatus,
@@ -304,7 +300,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     }
 
     // 只有未被识别的异常才交给 Sentry
-    this.captureExceptionBySentry(exception, host);
+    this.captureNormalExceptionIfReportable(exception, host, null);
 
     // 使用 type guard helpers 安全提取 unknown 异常的属性
     this.logger
@@ -414,6 +410,18 @@ export class AnyExceptionFilter implements ExceptionFilter {
     return normalizeEnvValue(request?.user?.uid) ?? normalizeEnvValue(RequestContext.get<string>('userId'));
   }
 
+  private captureNormalExceptionIfReportable(
+    exception: unknown,
+    host: ArgumentsHost,
+    descriptor?: HttpErrorDescriptor | null,
+  ): void {
+    const reportable =
+      descriptor !== undefined ? shouldReportDescriptorToSentry(descriptor) : shouldReportExceptionToSentry(exception);
+    if (reportable) {
+      this.captureExceptionBySentry(exception, host);
+    }
+  }
+
   private captureExceptionBySentry(exception: unknown, host: ArgumentsHost): void {
     const userId = this.extractUserId(host);
     const tags = host.getType() === 'rpc' ? { transport: 'rpc', miswired: 'true' } : undefined;
@@ -435,8 +443,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
     response: Response,
     host: ArgumentsHost,
   ) {
+    this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
-      this.captureExceptionBySentry(exception, host);
       this.logger
         .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {
@@ -471,8 +479,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
     request: IdentityRequest | undefined,
     host: ArgumentsHost,
   ): Promise<never> {
+    this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
-      this.captureExceptionBySentry(exception, host);
       this.logger
         .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     } else if (exception.httpStatus !== 422) {

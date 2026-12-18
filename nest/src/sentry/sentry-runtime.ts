@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { getLogger } from '@logtape/logtape';
+import * as Sentry from '@sentry/bun';
 import { groupBy, mergeMap, Subject, Subscription, throttleTime } from 'rxjs';
 
 import type { SchedulerAction, SchedulerLike } from 'rxjs';
@@ -22,12 +23,10 @@ export interface SentryResolvedConfig {
 }
 
 export type SentryStartupDiagnosticCode =
-  | 'SENTRY_ENABLED'
   | 'SENTRY_SKIPPED'
   | 'SENTRY_DSN_INVALID'
   | 'SENTRY_DSN_MISSING_IN_DEPLOYED_ENV'
   | 'SENTRY_RELEASE_MISSING'
-  | 'SENTRY_NOT_INSTALLED'
   | 'SENTRY_INIT_FAILED';
 
 export interface SentryStartupDiagnostic {
@@ -77,7 +76,6 @@ export interface SentryFlushResult {
 }
 
 export type SentryProbeFailureReason =
-  | 'sentry_not_installed'
   | 'dsn_not_set'
   | 'dsn_invalid'
   | 'client_not_initialized'
@@ -129,21 +127,7 @@ export class SentryStartupContractError extends Error {
   }
 }
 
-interface SentryScopeLike {
-  setUser(user: { id?: string } | null): void;
-  setTag(key: string, value: string): void;
-}
-
-interface SentryClientLike extends SentryMonitorableClient {
-  getOptions?: () => Record<string, unknown>;
-}
-
-interface SentryBunModuleLike {
-  getClient?: () => SentryClientLike | undefined;
-  captureException?: (exception: unknown) => string;
-  withScope?: <T>(callback: (scope: SentryScopeLike) => T) => T;
-  flush?: (timeout?: number) => Promise<boolean> | boolean;
-}
+type SentryClientInstance = ReturnType<typeof Sentry.getClient>;
 
 const DEFAULT_TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2_000;
@@ -182,15 +166,6 @@ let activeProcessErrorPolicy: SentryProcessErrorPolicy | null = null;
 let installedUncaughtListener: ((err: unknown) => void) | null = null;
 let installedRejectionListener: ((err: unknown) => void) | null = null;
 let standaloneExiting = false;
-
-function getSentryModule(): SentryBunModuleLike | null {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports -- @sentry/bun is an optional peer dependency
-    return require('@sentry/bun') as SentryBunModuleLike;
-  } catch {
-    return null;
-  }
-}
 
 function readPackageMetadataFallback(): PackageMetadata | undefined {
   try {
@@ -389,18 +364,14 @@ export function wrapSentryBeforeSend<TEvent extends SentryEventLike, THint>(
 }
 
 export function captureFatalException(error: unknown, context?: SentryFatalContext): string | undefined {
-  const Sentry = getSentryModule();
-  if (!Sentry || typeof Sentry.captureException !== 'function') {
-    return undefined;
-  }
-  const client = Sentry.getClient?.();
+  const client = Sentry.getClient();
   if (!client?.getDsn()) {
     return undefined;
   }
 
   try {
     const hasTags = context?.tags !== undefined && Object.keys(context.tags).length > 0;
-    if ((context?.userId || hasTags) && typeof Sentry.withScope === 'function') {
+    if (context?.userId || hasTags) {
       const resolvedContext = context;
       return Sentry.withScope((scope) => {
         if (resolvedContext.userId) {
@@ -411,7 +382,7 @@ export function captureFatalException(error: unknown, context?: SentryFatalConte
             scope.setTag(key, value);
           }
         }
-        return Sentry.captureException?.(error);
+        return Sentry.captureException(error);
       });
     }
     return Sentry.captureException(error);
@@ -421,8 +392,7 @@ export function captureFatalException(error: unknown, context?: SentryFatalConte
 }
 
 export async function flushSentry(timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS): Promise<SentryFlushResult> {
-  const Sentry = getSentryModule();
-  if (!Sentry || typeof Sentry.flush !== 'function') {
+  if (!Sentry.getClient()?.getDsn()) {
     return { flushed: true, timedOut: false };
   }
 
@@ -511,14 +481,16 @@ export function registerAppProcessErrorPolicy(policy: SentryProcessErrorPolicy):
   };
 }
 
-function resolveProbeMetadata(config: SentryResolvedConfig, client?: SentryClientLike): SentryProbeMetadata {
-  const clientOptions = client?.getOptions?.();
+function resolveProbeMetadata(config: SentryResolvedConfig, client?: SentryClientInstance): SentryProbeMetadata {
+  const clientOptions = client?.getOptions();
   const clientRelease =
     typeof clientOptions?.release === 'string' ? normalizeEnvValue(clientOptions.release) : undefined;
   const clientEnvironment =
     typeof clientOptions?.environment === 'string' ? normalizeEnvValue(clientOptions.environment) : undefined;
   const clientServerName =
-    typeof clientOptions?.serverName === 'string' ? normalizeEnvValue(clientOptions.serverName) : undefined;
+    clientOptions && 'serverName' in clientOptions && typeof clientOptions.serverName === 'string'
+      ? normalizeEnvValue(clientOptions.serverName)
+      : undefined;
 
   const release = clientRelease ?? config.release;
   const environment = clientEnvironment ?? config.environment;
@@ -534,17 +506,6 @@ function resolveProbeMetadata(config: SentryResolvedConfig, client?: SentryClien
 export async function sendSentryProbe(options?: { readonly timeoutMs?: number }): Promise<SentryProbeResult> {
   const config = resolveSentryConfig();
   const fallbackMetadata = resolveProbeMetadata(config);
-
-  const Sentry = getSentryModule();
-  if (!Sentry) {
-    return {
-      ...fallbackMetadata,
-      success: false,
-      reason: 'sentry_not_installed',
-      flushed: false,
-      message: '@sentry/bun not installed',
-    };
-  }
 
   if (config.dsn === undefined) {
     return {
@@ -566,8 +527,8 @@ export async function sendSentryProbe(options?: { readonly timeoutMs?: number })
     };
   }
 
-  const client = Sentry.getClient?.();
-  if (!client?.getDsn() || typeof Sentry.captureException !== 'function') {
+  const client = Sentry.getClient();
+  if (!client?.getDsn()) {
     return {
       ...fallbackMetadata,
       success: false,

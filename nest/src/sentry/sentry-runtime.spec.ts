@@ -7,6 +7,7 @@ import {
   flushSentry,
   isValidSentryDsn,
   normalizeEnvValue,
+  recordBeforeSendDrop,
   resolveSentryConfig,
   sendSentryProbe,
   SentryStartupContractError,
@@ -36,6 +37,23 @@ function baseIntegrationsFilter(defaults: Array<{ name: string }>) {
 }
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+
+const CLEAN_SENTRY_ENV: Record<string, string> = {
+  SENTRY_DSN: '',
+  SENTRY_REQUIRED: '',
+  SENTRY_ENVIRONMENT: '',
+  APP_ENV: '',
+  NODE_ENV: '',
+  SENTRY_RELEASE: '',
+  GIT_COMMIT: '',
+  COMMIT_SHA: '',
+  RENDER_GIT_COMMIT: '',
+  GITHUB_SHA: '',
+  APP_NAME: '',
+  SENTRY_SERVER_NAME: '',
+  SERVICE_NAME: '',
+  OTEL_SERVICE_NAME: '',
+};
 
 describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -199,6 +217,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
           cwd,
           env: {
             ...process.env,
+            ...CLEAN_SENTRY_ENV,
             ...envOverrides,
           },
           stdout: 'pipe',
@@ -331,16 +350,16 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       integrations: baseIntegrationsFilter,
     });
     const client = Sentry.getClient()!;
-    const scheduler = new VirtualTimeScheduler();
+    const scheduler = new VirtualTimeScheduler(undefined, 59_999);
     const observed: SentryTransportFailure[] = [];
+    // Omit cooldownMs so default 60_000ms window is exercised directly against VirtualTimeScheduler boundaries
     const detach = attachSentryTransportMonitor(client, {
-      cooldownMs: 60_000,
       scheduler,
       onFailure: (f) => observed.push(f),
     });
     cleanups.push(detach);
 
-    // (a) HTTP 403 twice in the same 60s window -> 1 alert
+    // (a) HTTP 403 & HTTP 500 throttled per bucket at t=0, still throttled at t=59_999ms, and BOTH recover after t=60_000ms
     statusToReturn = 403;
     const piiSecret = 'RAW_USER_PII_DO_NOT_LEAK';
     Sentry.captureException(new Error(`err-1 ${piiSecret}`));
@@ -349,7 +368,6 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_403')).toHaveLength(1);
 
-    // Different bucket (HTTP 500) fires immediately within same window AND is itself throttled on repeat
     statusToReturn = 500;
     Sentry.captureException(new Error(`err-500-1 ${piiSecret}`));
     await flushSentry(1500);
@@ -357,13 +375,28 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_500')).toHaveLength(1);
 
-    // Advance VirtualTimeScheduler beyond 60s cooldown so throttleTime expiry action runs
+    // Before 60_000ms (maxFrames = 59_999): cooldown timers have NOT fired yet -> retries remain suppressed
     scheduler.flush();
+    statusToReturn = 403;
+    Sentry.captureException(new Error(`err-before-60s-403 ${piiSecret}`));
+    await flushSentry(1500);
+    statusToReturn = 500;
+    Sentry.captureException(new Error(`err-before-60s-500 ${piiSecret}`));
+    await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_403')).toHaveLength(1);
+    expect(observed.filter((f) => f.bucket === 'http_500')).toHaveLength(1);
+
+    // Advance VirtualTimeScheduler past 60_000ms -> BOTH buckets expire and emit their next failure
+    scheduler.maxFrames = 60_001;
+    scheduler.flush();
     statusToReturn = 403;
     Sentry.captureException(new Error(`err-3 ${piiSecret}`));
     await flushSentry(1500);
+    statusToReturn = 500;
+    Sentry.captureException(new Error(`err-500-3 ${piiSecret}`));
+    await flushSentry(1500);
     expect(observed.filter((f) => f.bucket === 'http_403')).toHaveLength(2);
+    expect(observed.filter((f) => f.bucket === 'http_500')).toHaveLength(2);
 
     // (b) HTTP 429 triggers http_429; 2nd call during SDK 60s rate limit sends NO HTTP request & triggers transport_or_ratelimited
     statusToReturn = 429;
@@ -397,13 +430,14 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(deadObserved).toHaveLength(1);
     expect(deadObserved[0]?.bucket).toBe('transport_or_ratelimited');
 
-    // (d) No secrets or PII leaked into stdout or stderr logs
-    const joinedStderr = Bun.stripANSI(stderrLines.join('\n'));
+    // (d) Exact per-bucket stderr line counts and zero leaked secrets/PII in stdout or stderr
+    const strippedStderrLines = stderrLines.map((line) => Bun.stripANSI(line));
+    const joinedStderr = strippedStderrLines.join('\n');
     const joinedStdout = Bun.stripANSI(stdoutLines.join('\n'));
-    expect(joinedStderr).toContain('[http_403]');
-    expect(joinedStderr).toContain('[http_500]');
-    expect(joinedStderr).toContain('[http_429]');
-    expect(joinedStderr).toContain('[transport_or_ratelimited]');
+    expect(strippedStderrLines.filter((line) => line.includes('[http_403]'))).toHaveLength(2);
+    expect(strippedStderrLines.filter((line) => line.includes('[http_500]'))).toHaveLength(2);
+    expect(strippedStderrLines.filter((line) => line.includes('[http_429]'))).toHaveLength(1);
+    expect(strippedStderrLines.filter((line) => line.includes('[transport_or_ratelimited]'))).toHaveLength(2);
     expect(joinedStdout + joinedStderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
     expect(joinedStdout + joinedStderr).not.toContain(piiSecret);
 
@@ -419,9 +453,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
         '--preload',
         path.join(REPO_ROOT, 'instrument.ts'),
         '-e',
-        `import { devFormatter } from '@app/utils/log-formatter';
-
-import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
+        `import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
          captureFatalException(new Error('standalone-403-secret RAW_PRELOAD_PII'));
          await flushSentry(1500);`,
       ],
@@ -429,6 +461,7 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
         cwd: REPO_ROOT,
         env: {
           ...process.env,
+          ...CLEAN_SENTRY_ENV,
           SENTRY_DSN: preload403Server.dsn,
           SENTRY_RELEASE: 't3-preload@1.0.0',
           NODE_ENV: 'test',
@@ -518,6 +551,17 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
     });
     expect(res403.eventId).toBeTruthy();
     expect(res403.message.length).toBeGreaterThan(0);
+    expect(fakeServer.events.some((e) => e.event_id === res403.eventId)).toBe(true);
+
+    // Unrelated drop eventId must NOT mark a passing HTTP 200 probe as filtered_by_before_send
+    serverStatus = 200;
+    recordBeforeSendDrop('unrelated-drop-event-id');
+    const res200WithUnrelatedDrop = await sendSentryProbe({ timeoutMs: 1500 });
+    expect(res200WithUnrelatedDrop).toMatchObject({
+      success: true,
+      httpStatus: 200,
+      flushed: true,
+    });
 
     serverStatus = 429;
     const res429 = await sendSentryProbe({ timeoutMs: 1500 });
@@ -580,9 +624,7 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
 
     const script = `
       import * as Sentry from '@sentry/bun';
-      import { devFormatter } from '@app/utils/log-formatter';
-
-import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-runtime';
+      import { captureFatalException, flushSentry, sendSentryProbe } from './nest/src/sentry/sentry-runtime';
 
       const client = Sentry.getClient();
       if (!client) throw new Error('Expected initialized Sentry client');
@@ -610,8 +652,18 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
       });
       await flushSentry(1500);
 
+      // Verify instrument.ts wraps beforeSend with recordBeforeSendDrop in the real preload
+      const origClientCapture = client.captureException.bind(client);
+      client.captureException = ((_err, hint, currentScope) => {
+        const noisy = new Error('MISSING_ENV_FILE');
+        return origClientCapture(noisy, { ...hint, originalException: noisy }, currentScope);
+      }) as typeof client.captureException;
+      const noisyDropProbe = await sendSentryProbe({ timeoutMs: 1500 });
+      client.captureException = origClientCapture;
+
       console.log(JSON.stringify({
         eventId,
+        noisyDropReason: noisyDropProbe.success ? 'unexpected-success' : noisyDropProbe.reason,
         hadRawTextPreSend: true,
         hasTracesSampleRate: 'tracesSampleRate' in opts && opts.tracesSampleRate !== undefined,
         hasTracesSampler: 'tracesSampler' in opts && opts.tracesSampler !== undefined,
@@ -625,6 +677,7 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
       cwd: REPO_ROOT,
       env: {
         ...process.env,
+        ...CLEAN_SENTRY_ENV,
         SENTRY_DSN: fakeServer.dsn,
         SENTRY_RELEASE: 'rel-t6-1.0.0',
         SENTRY_ENVIRONMENT: 'staging',
@@ -649,6 +702,7 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
     expect(jsonLine).toBeDefined();
     const meta = JSON.parse(jsonLine!) as {
       eventId: string;
+      noisyDropReason: string;
       hadRawTextPreSend: boolean;
       hasTracesSampleRate: boolean;
       hasTracesSampler: boolean;
@@ -658,6 +712,7 @@ import { captureFatalException, flushSentry } from './nest/src/sentry/sentry-run
     };
 
     expect(meta.eventId).toBeTruthy();
+    expect(meta.noisyDropReason).toBe('filtered_by_before_send');
     expect(meta.hadRawTextPreSend).toBe(true);
     expect(meta.hasTracesSampleRate).toBe(false);
     expect(meta.hasTracesSampler).toBe(false);

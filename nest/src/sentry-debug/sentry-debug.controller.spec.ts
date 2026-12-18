@@ -5,7 +5,7 @@ import { NestFactory } from '@nestjs/core';
 
 import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { LocalOnlyGuard } from '@app/nest/guards';
-import { attachSentryTransportMonitor } from '@app/nest/sentry/sentry-runtime';
+import { attachSentryTransportMonitor, recordBeforeSendDrop } from '@app/nest/sentry/sentry-runtime';
 import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
 
 import { SentryDebugController } from './sentry-debug.controller';
@@ -54,7 +54,7 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     }
   });
 
-  it('T4: enforces HTTP @LocalOnly rejection and isolates probeEventId with concurrent 403 completing after probe 200', async () => {
+  it('T4: enforces HTTP @LocalOnly rejection and isolates probeEventId regardless of concurrent 403/drop order', async () => {
     const guard = new LocalOnlyGuard();
     expect(() => guard.canActivate(makeMockHttpContext('192.0.2.1'))).toThrow();
     expect(guard.canActivate(makeMockHttpContext('127.0.0.1'))).toBe(true);
@@ -62,15 +62,29 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     expect(guard.canActivate(makeMockHttpContext('::ffff:127.0.0.1'))).toBe(true);
 
     let bgEventId = '';
+    let orderMode: 'bg_first' | 'bg_last' = 'bg_first';
     const receivedProbeEnvelopeEventIds: string[] = [];
 
-    let markBgArrived!: () => void;
-    const bgArrived = new Promise<void>((resolve) => {
-      markBgArrived = resolve;
+    let markBgFirstArrived!: () => void;
+    const bgFirstArrived = new Promise<void>((resolve) => {
+      markBgFirstArrived = resolve;
     });
-    let markProbeHandled!: () => void;
-    const probeHandled = new Promise<void>((resolve) => {
-      markProbeHandled = resolve;
+    let markProbe1Arrived!: () => void;
+    const probe1Arrived = new Promise<void>((resolve) => {
+      markProbe1Arrived = resolve;
+    });
+    let markBg1AfterSend!: () => void;
+    const bg1AfterSend = new Promise<void>((resolve) => {
+      markBg1AfterSend = resolve;
+    });
+
+    let markBgLastArrived!: () => void;
+    const bgLastArrived = new Promise<void>((resolve) => {
+      markBgLastArrived = resolve;
+    });
+    let markProbe2AfterSend!: () => void;
+    const probe2AfterSend = new Promise<void>((resolve) => {
+      markProbe2AfterSend = resolve;
     });
 
     const fakeSentryServer = startSentryTestReceiver({
@@ -80,19 +94,23 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
           return new Response(null, { status: 200 });
         }
         if (bgEventId && eventIds.every((id) => id === bgEventId)) {
-          // Hold background 403 in-flight until probe 200 has already completed so 403 arrives LAST
-          // inside sendSentryProbe's flush(), catching naive "last receipt wins" regressions.
-          markBgArrived();
-          await probeHandled;
-          await Bun.sleep(15);
-          return new Response('background rejected', { status: 403 });
+          if (orderMode === 'bg_first') {
+            markBgFirstArrived();
+            await probe1Arrived;
+            return new Response('background rejected first', { status: 403 });
+          }
+          markBgLastArrived();
+          await probe2AfterSend;
+          return new Response('background rejected last', { status: 403 });
         }
         for (const id of eventIds) {
-          if (id !== bgEventId) {
-            receivedProbeEnvelopeEventIds.push(id);
-          }
+          receivedProbeEnvelopeEventIds.push(id);
         }
-        markProbeHandled();
+        if (orderMode === 'bg_first') {
+          markProbe1Arrived();
+          // Ensure client received bg 403 afterSendEvent BEFORE probe 200 responds (kills "first receipt wins")
+          await bg1AfterSend;
+        }
         return new Response(JSON.stringify({ id: eventIds[0] }), { status: 200 });
       },
     });
@@ -113,8 +131,18 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
           (i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection',
         ),
     });
-    const detachMonitor = attachSentryTransportMonitor(Sentry.getClient()!);
+    const client = Sentry.getClient()!;
+    const detachMonitor = attachSentryTransportMonitor(client, { cooldownMs: 60_000 });
     cleanups.push(detachMonitor);
+    const offHook = client.on('afterSendEvent', (event, sendResponse) => {
+      if (event.event_id === bgEventId && orderMode === 'bg_first') {
+        markBg1AfterSend();
+      }
+      if (orderMode === 'bg_last' && event.event_id !== bgEventId && sendResponse.statusCode === 200) {
+        markProbe2AfterSend();
+      }
+    });
+    cleanups.push(offHook);
 
     const app = await NestFactory.create(SentryDebugTestModule, { logger: false });
     // Enable trust proxy in test app so X-Forwarded-For exercises real HTTP non-localhost rejection through Nest guards/filters
@@ -132,13 +160,15 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
     });
     expect(remoteRes.status).toBe(403);
 
-    // Concurrent background error rejected with HTTP 403 must be in-flight before GET /sentry-debug
-    bgEventId = Sentry.captureException(new Error('concurrent-bg-403-noise'));
-    await bgArrived;
+    // Phase A: Concurrent 403 fires afterSendEvent FIRST while probe1 awaits flush -> probe1 still gets HTTP 200
+    orderMode = 'bg_first';
+    const bgId1 = Sentry.captureException(new Error('concurrent-bg-403-first'));
+    bgEventId = bgId1;
+    await bgFirstArrived;
 
-    const res = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
+    const res1 = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`);
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as {
       success: boolean;
       eventId?: string;
       httpStatus?: number;
@@ -148,8 +178,7 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
       serverName?: string;
       message: string;
     };
-
-    expect(body).toMatchObject({
+    expect(body1).toMatchObject({
       success: true,
       httpStatus: 200,
       flushed: true,
@@ -157,9 +186,31 @@ describe('SentryDebugController (@LocalOnly GET /sentry-debug · T4)', () => {
       environment: 'staging',
       serverName: 't4-app',
     });
-    expect(body.eventId).toBeTruthy();
-    expect(body.eventId).not.toBe(bgEventId);
-    expect(receivedProbeEnvelopeEventIds).toEqual([body.eventId!]);
-    expect(body.message.length).toBeGreaterThan(0);
+    expect(body1.eventId).toBeTruthy();
+    expect(body1.eventId).not.toBe(bgId1);
+    expect(body1.message.length).toBeGreaterThan(0);
+
+    // Phase B: Probe2 receives 200 FIRST while bg2 403 fires LAST + unrelated beforeSend drop occurs -> still HTTP 200
+    orderMode = 'bg_last';
+    const bgId2 = Sentry.captureException(new Error('concurrent-bg-403-last'));
+    bgEventId = bgId2;
+    await bgLastArrived;
+    recordBeforeSendDrop('unrelated-concurrent-drop');
+
+    const res2 = await fetch(`http://127.0.0.1:${address.port}/sentry-debug`);
+    expect(res2.status).toBe(200);
+    const body2 = (await res2.json()) as typeof body1;
+    expect(body2).toMatchObject({
+      success: true,
+      httpStatus: 200,
+      flushed: true,
+      release: 't4-release@1.0.0',
+      environment: 'staging',
+      serverName: 't4-app',
+    });
+    expect(body2.eventId).toBeTruthy();
+    expect(body2.eventId).not.toBe(bgId2);
+    expect(body2.message.length).toBeGreaterThan(0);
+    expect(receivedProbeEnvelopeEventIds).toEqual([body1.eventId!, body2.eventId!]);
   });
 });

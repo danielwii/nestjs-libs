@@ -85,8 +85,9 @@ import { diag } from '@opentelemetry/api';
 import { getStringFromEnv } from '@opentelemetry/core';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-node';
+import * as Sentry from '@sentry/bun';
 
-import type { SentryMonitorableClient, SentryStartupDiagnostic } from '@app/nest/sentry/sentry-runtime';
+import type { SentryStartupDiagnostic } from '@app/nest/sentry/sentry-runtime';
 import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
 
 export { flushOtel };
@@ -265,12 +266,6 @@ function bootstrapSentry() {
   }
 
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports -- optional dependency, import() exposes strict type mismatch
-    const Sentry = require('@sentry/bun') as {
-      init: (opts: Record<string, unknown>) => void;
-      getClient?: () => SentryMonitorableClient | undefined;
-      bunRuntimeMetricsIntegration: () => { name: string };
-    };
     const structureOptions = sentryStructureOptions();
 
     Sentry.init({
@@ -285,12 +280,12 @@ function bootstrapSentry() {
       // 省略 `tracesSampleRate` 使 `hasSpansEnabled() === false`，仅加载错误追踪 integrations。
       // Only structure leaves the process (owner decision 2026-11-05): see sentry-structure.ts. Leaving tracesSampleRate,
       // tracesSampler and enableLogs out of these options is a premise of that file, not an omission.
-      ...structureOptions,
-      beforeSend: wrapSentryBeforeSend(structureOptions.beforeSend),
+      ...(structureOptions as unknown as Partial<Sentry.BunOptions>),
+      beforeSend: wrapSentryBeforeSend(structureOptions.beforeSend) as unknown as Sentry.BunOptions['beforeSend'],
       // Remove Dedupe (drops distinct consecutive incidents) and SDK process error handlers
       // (OnUncaughtException/OnUnhandledRejection conflict with framework ignore rules and first-error latch;
       // unified single handler is mounted via installSentryProcessErrorHandlers).
-      integrations: (defaults: Array<{ name: string }>) => [
+      integrations: (defaults) => [
         ...defaults.filter(
           (integration) =>
             integration.name !== 'Dedupe' &&
@@ -301,7 +296,7 @@ function bootstrapSentry() {
       ],
     });
 
-    const client = Sentry.getClient?.();
+    const client = Sentry.getClient();
     if (!client?.getDsn()) {
       sentryLogger.error`${'SENTRY_INIT_FAILED: Sentry client did not initialize with a valid DSN'}`;
       if (config.required) {

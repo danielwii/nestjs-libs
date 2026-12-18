@@ -25,10 +25,9 @@ export interface SentryTestReceiverOptions {
 
 export interface SentryTestReceiver {
   readonly dsn: string;
-  readonly url: string;
-  readonly port: number;
   readonly events: CapturedEnvelopeEvent[];
   readonly stop: () => void | Promise<void>;
+  readonly getArrivedRequestsCount: () => number;
   readonly getTotalEventRequests: () => number;
   readonly getLastCompletionTimeMs: () => number | undefined;
 }
@@ -69,6 +68,7 @@ export function decodeSentryEnvelopeEvents(
 
 export function startSentryTestReceiver(options?: SentryTestReceiverOptions): SentryTestReceiver {
   const events: CapturedEnvelopeEvent[] = [];
+  let arrivedRequestsCount = 0;
   let totalEventRequests = 0;
   let lastCompletionTimeMs: number | undefined;
 
@@ -78,6 +78,9 @@ export function startSentryTestReceiver(options?: SentryTestReceiverOptions): Se
     async fetch(req) {
       const raw = new Uint8Array(await req.arrayBuffer());
       const parsed = decodeSentryEnvelopeEvents(raw, req.headers.get('content-encoding'));
+      if (parsed.length > 0) {
+        arrivedRequestsCount += 1;
+      }
 
       if (options?.hangForever) {
         await new Promise(() => undefined);
@@ -108,10 +111,9 @@ export function startSentryTestReceiver(options?: SentryTestReceiverOptions): Se
   const dsn = `http://SYNTHETIC_SECRET_TOKEN@127.0.0.1:${server.port}/1`;
   return {
     dsn,
-    url: `http://127.0.0.1:${server.port}`,
-    port: server.port ?? 0,
     events,
     stop: () => server.stop(true),
+    getArrivedRequestsCount: () => arrivedRequestsCount,
     getTotalEventRequests: () => totalEventRequests,
     getLastCompletionTimeMs: () => lastCompletionTimeMs,
   };

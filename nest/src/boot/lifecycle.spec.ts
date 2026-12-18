@@ -36,6 +36,9 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       cwd: REPO_ROOT,
       env: {
         ...process.env,
+        SENTRY_ENVIRONMENT: '',
+        APP_ENV: '',
+        SENTRY_REQUIRED: '',
         SENTRY_DSN: dsn,
         SENTRY_RELEASE: 't10-release@1.0.0',
         NODE_ENV: 'test',
@@ -68,8 +71,10 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       };
       runApp(mockApp);
 
-      // Ignored graphql-upload-ts cleanup noise and AI_NoOutputGeneratedError must NOT be sent to Sentry
-      setTimeout(() => { throw new TypeError('callback is not a function'); }, 20);
+      // Ignored cleanup, request closed, and AI_NoOutputGeneratedError noise must NOT be sent to Sentry
+      setTimeout(() => { throw new TypeError('callback is not a function'); }, 15);
+      // eslint-disable-next-line @typescript-eslint/only-throw-error -- runtime checks err === 'request closed'
+      setTimeout(() => { throw 'request closed'; }, 25);
       setTimeout(() => {
         const aiErr = new Error('No output generated');
         aiErr.name = 'AI_NoOutputGeneratedError';
@@ -163,21 +168,23 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
         };
       },
       close: async () => {
+        console.log('__APP_CLOSE_CALLED__');
         if (${mode === 'close_throws'}) {
           throw new Error('app.close failed');
         }
       },
     });
 
-    // No keep-alive timer after signal delivery: once shutdown reaches Phase 5, ONLY flushSentry()'s
-    // ref'd timer prevents natural early exit(0), verifying SIGUSR1 preserves exit code 42 and HTTP completion.
+    // Capture a pending error right before signal delivery and assert app.close() + HTTP completion before exit.
+    // Note: while SDK HTTP request is active, Sentry HTTP transport keeps the event loop alive; dedicated
+    // idle ref'd timer preservation when SDK transport has no active handles is tested explicitly in T10(d).
     setTimeout(() => {
       Sentry.captureException(new Error('pending-at-signal'));
       process.kill(process.pid, '${signalToSend}');
     }, 20);
   `;
 
-  it('T10(c): awaits flush and preserves SIGTERM(0)/SIGUSR1(42), including app.close() and SIGTERM/SIGINT/SIGUSR1 outer errors', async () => {
+  it('T10(c): awaits flush, runs app.close(), preserves SIGTERM(0)/SIGUSR1(42), and flushes outer errors', async () => {
     const rTerm = startReceiver({ delayMs: 140 });
     const rUsr1 = startReceiver({ delayMs: 140 });
     const rCloseErr = startReceiver({ delayMs: 140 });
@@ -195,16 +202,18 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     ]);
 
     expect(termRes.exitCode).toBe(0);
+    expect(termRes.stdout).toContain('__APP_CLOSE_CALLED__');
     expect(rTerm.events).toHaveLength(1);
     expect(rTerm.getLastCompletionTimeMs()!).toBeLessThanOrEqual(termRes.exitedAtMs);
 
-    // SIGUSR1 normal -> MUST stay 42 and finish AFTER Sentry HTTP completion (no keep-alive timer masking unref)
     expect(usr1Res.exitCode).toBe(42);
+    expect(usr1Res.stdout).toContain('__APP_CLOSE_CALLED__');
     expect(rUsr1.events).toHaveLength(1);
     expect(rUsr1.getLastCompletionTimeMs()!).toBeLessThanOrEqual(usr1Res.exitedAtMs);
 
     // app.close() throws inside try/catch -> Phase 5 still flushes and preserves SIGUSR1 exit code 42
     expect(closeErrRes.exitCode).toBe(42);
+    expect(closeErrRes.stdout).toContain('__APP_CLOSE_CALLED__');
     expect(rCloseErr.events).toHaveLength(1);
     expect(rCloseErr.getLastCompletionTimeMs()!).toBeLessThanOrEqual(closeErrRes.exitedAtMs);
 
@@ -220,17 +229,46 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     }
   }, 15_000);
 
-  it('T10(d): enforces bounded wall-clock flush timeout on hung or rejecting SDK flush while keeping exit code 42', async () => {
+  it('T10(d): enforces full wall-clock flush deadline (refd timer keeps idle exit 42) and handles hung/rejected flush', async () => {
     const rHang = startReceiver({ hangForever: true });
     const startMs = Date.now();
     const hangRes = await runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rHang.dsn);
     const elapsedMs = Date.now() - startMs;
     expect(hangRes.exitCode).toBe(42);
+    expect(rHang.getArrivedRequestsCount()).toBeGreaterThanOrEqual(1);
     expect(rHang.events).toHaveLength(0);
+    // Must wait out the ~2000ms wall-clock flush bound rather than exiting immediately
+    expect(elapsedMs).toBeGreaterThanOrEqual(1500);
     expect(elapsedMs).toBeLessThan(3500);
 
-    // Direct SDK client flush edge cases: never-resolving Promise vs rejecting Promise
+    // Idle no-other-keepalive subprocess: client.flush() never settles and spawns ZERO sockets/timers.
+    // ONLY flushSentry()'s ref'd setTimeout keeps Bun alive until 180ms and preserves exit code 42
+    // (mutating flushSentry's timer to .unref() immediately collapses this to exit code 0 in <50ms).
     const okServer = startReceiver();
+    const idleStartMs = Date.now();
+    const idleProc = Bun.spawn(
+      [
+        process.execPath,
+        '-e',
+        `import * as Sentry from '@sentry/bun';
+         import { exitWithSentryFlush } from './nest/src/sentry/sentry-runtime';
+         Sentry.init({
+           dsn: '${okServer.dsn}',
+           integrations: (defaults) => defaults.filter((i) => i.name !== 'Dedupe' && i.name !== 'OnUncaughtException' && i.name !== 'OnUnhandledRejection'),
+         });
+         const client = Sentry.getClient();
+         client.flush = () => new Promise(() => undefined);
+         await exitWithSentryFlush(42, 180);`,
+      ],
+      { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
+    );
+    const idleExitCode = await idleProc.exited;
+    const idleElapsedMs = Date.now() - idleStartMs;
+    expect(idleExitCode).toBe(42);
+    expect(idleElapsedMs).toBeGreaterThanOrEqual(140);
+    expect(idleElapsedMs).toBeLessThan(1500);
+
+    // Direct SDK client flush edge cases: never-resolving Promise vs rejecting Promise
     Sentry.init({
       dsn: okServer.dsn,
       integrations: (defaults) =>
@@ -245,6 +283,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     const hungStart = Date.now();
     const hungResult = await flushSentry(120);
     expect(hungResult).toEqual({ flushed: false, timedOut: true });
+    expect(Date.now() - hungStart).toBeGreaterThanOrEqual(90);
     expect(Date.now() - hungStart).toBeLessThan(800);
 
     client.flush = () => Promise.reject(new Error('sdk-flush-rejected'));
