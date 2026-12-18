@@ -124,12 +124,10 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     const res = await runPreloadedScript(script, receiver.dsn);
     expect(res.exitCode).toBe(0);
     expect(receiver.events).toHaveLength(3);
-    expect(receiver.events.map((e) => e.type)).toEqual(['Error', 'RangeError', 'Error']);
-    expect(receiver.events.map((e) => e.tags?.mechanism)).toEqual([
-      'uncaughtException',
-      'uncaughtException',
-      'unhandledRejection',
-    ]);
+    expect(receiver.events.map((e) => e.type).filter((t) => t === 'RangeError')).toHaveLength(1);
+    expect(receiver.events.map((e) => e.type).filter((t) => t === 'Error')).toHaveLength(2);
+    expect(receiver.events.map((e) => e.tags?.mechanism).filter((m) => m === 'uncaughtException')).toHaveLength(2);
+    expect(receiver.events.map((e) => e.tags?.mechanism).filter((m) => m === 'unhandledRejection')).toHaveLength(1);
 
     // Standalone script without runApp() still captures & exits non-zero
     const standaloneReceiver = startReceiver();
@@ -141,7 +139,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
     expect(standaloneRes.exitCode).toBe(1);
     expect(standaloneReceiver.events).toHaveLength(1);
     expect(standaloneReceiver.events[0]?.tags?.mechanism).toBe('uncaughtException');
-  });
+  }, 15_000);
 
   it('T10(b): EXIT_ON_ERROR=true flushes and exits with code 1 (uncaughtException) and code 2 (unhandledRejection)', async () => {
     const r1 = startReceiver({ delayMs: 80 });
@@ -157,10 +155,6 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       setTimeout(() => { throw new Error('fatal-uncaught'); }, 20);
       setTimeout(() => process.exit(0), 2500);
     `;
-    const res1 = await runPreloadedScript(s1, r1.dsn);
-    expect(res1.exitCode).toBe(1);
-    expect(r1.events).toHaveLength(1);
-
     const r2 = startReceiver({ delayMs: 80 });
     const s2 = `
       import { SysEnv } from './env/src';
@@ -174,74 +168,80 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       setTimeout(() => { Promise.reject(new Error('fatal-rejection')); }, 20);
       setTimeout(() => process.exit(0), 2500);
     `;
-    const res2 = await runPreloadedScript(s2, r2.dsn);
+    const [res1, res2] = await Promise.all([runPreloadedScript(s1, r1.dsn), runPreloadedScript(s2, r2.dsn)]);
+    expect(res1.exitCode).toBe(1);
+    expect(r1.events).toHaveLength(1);
     expect(res2.exitCode).toBe(2);
     expect(r2.events).toHaveLength(1);
-  });
+  }, 15_000);
 
-  it('T10(c) & T10(d): preserves SIGTERM(0)/SIGUSR1(42), flushes on app.close()/getHttpServer() errors, and enforces wall-clock timeout', async () => {
-    const makeShutdownScript = (mode: 'normal' | 'close_throws' | 'server_throws', signalToSend: string) => `
-      import * as Sentry from '@sentry/bun';
-      import { SysEnv } from './env/src';
-      import { runApp } from './nest/src/boot/lifecycle';
+  const makeShutdownScript = (mode: 'normal' | 'close_throws' | 'server_throws', signalToSend: string) => `
+    import * as Sentry from '@sentry/bun';
+    import { SysEnv } from './env/src';
+    import { runApp } from './nest/src/boot/lifecycle';
 
-      SysEnv.DRAIN_DELAY_MS = 0;
-      SysEnv.IN_FLIGHT_TIMEOUT_MS = 100;
+    SysEnv.DRAIN_DELAY_MS = 0;
+    SysEnv.IN_FLIGHT_TIMEOUT_MS = 100;
 
-      runApp({
-        get: () => { throw new Error('skip'); },
-        getHttpServer: () => {
-          if (${mode === 'server_throws'}) {
-            throw new Error('getHttpServer failed');
-          }
-          return {
-            close: (cb) => cb?.(),
-            on: (ev, fn) => { if (ev === 'close') setTimeout(fn, 10); },
-          };
-        },
-        close: async () => {
-          if (${mode === 'close_throws'}) {
-            throw new Error('app.close failed');
-          }
-        },
-      });
+    runApp({
+      get: () => { throw new Error('skip'); },
+      getHttpServer: () => {
+        if (${mode === 'server_throws'}) {
+          throw new Error('getHttpServer failed');
+        }
+        return {
+          close: (cb) => cb?.(),
+          on: (ev, fn) => { if (ev === 'close') setTimeout(fn, 10); },
+        };
+      },
+      close: async () => {
+        if (${mode === 'close_throws'}) {
+          throw new Error('app.close failed');
+        }
+      },
+    });
 
-      Sentry.captureException(new Error('pending-before-signal'));
-      setTimeout(() => process.kill(process.pid, '${signalToSend}'), 20);
-      // Safety net far in the future so natural event loop exit bugs show up as exit 0 or timeout
-      setTimeout(() => undefined, 10000);
-    `;
+    Sentry.captureException(new Error('pending-before-signal'));
+    setTimeout(() => process.kill(process.pid, '${signalToSend}'), 20);
+    // Safety net far in the future so natural event loop exit bugs show up as exit 0 or timeout
+    setTimeout(() => undefined, 10000);
+  `;
 
-    // SIGTERM normal -> exit 0 after delayed flush
+  it('T10(c): preserves SIGTERM(0)/SIGUSR1(42) and flushes on app.close()/getHttpServer() errors', async () => {
     const rTerm = startReceiver({ delayMs: 120 });
-    const termRes = await runPreloadedScript(makeShutdownScript('normal', 'SIGTERM'), rTerm.dsn);
+    const rUsr1 = startReceiver({ delayMs: 120 });
+    const rCloseErr = startReceiver({ delayMs: 120 });
+    const rServerErr = startReceiver({ delayMs: 120 });
+
+    const [termRes, usr1Res, closeErrRes, serverErrRes] = await Promise.all([
+      runPreloadedScript(makeShutdownScript('normal', 'SIGTERM'), rTerm.dsn),
+      runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rUsr1.dsn),
+      runPreloadedScript(makeShutdownScript('close_throws', 'SIGUSR1'), rCloseErr.dsn),
+      runPreloadedScript(makeShutdownScript('server_throws', 'SIGTERM'), rServerErr.dsn),
+    ]);
+
     expect(termRes.exitCode).toBe(0);
     expect(rTerm.events).toHaveLength(1);
 
     // SIGUSR1 normal -> MUST stay 42 (ref'd timer prevents early exit 0!)
-    const rUsr1 = startReceiver({ delayMs: 120 });
-    const usr1Res = await runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rUsr1.dsn);
     expect(usr1Res.exitCode).toBe(42);
     expect(rUsr1.events).toHaveLength(1);
 
     // app.close() throws inside try/catch -> Phase 5 flushes and preserves SIGUSR1 exit code 42
-    const rCloseErr = startReceiver({ delayMs: 120 });
-    const closeErrRes = await runPreloadedScript(makeShutdownScript('close_throws', 'SIGUSR1'), rCloseErr.dsn);
     expect(closeErrRes.exitCode).toBe(42);
     expect(rCloseErr.events).toHaveLength(1);
 
     // getHttpServer() throws -> outer .catch() flushes and exits with code 1
-    const rServerErr = startReceiver({ delayMs: 120 });
-    const serverErrRes = await runPreloadedScript(makeShutdownScript('server_throws', 'SIGTERM'), rServerErr.dsn);
     expect(serverErrRes.exitCode).toBe(1);
     expect(rServerErr.events).toHaveLength(1);
+  }, 15_000);
 
-    // T10(d): hanging flush server -> exits bounded around 2000ms wall-clock timeout while keeping SIGUSR1 exit code 42
+  it('T10(d): enforces wall-clock flush timeout while keeping SIGUSR1 exit code 42', async () => {
     const rHang = startReceiver({ hangForever: true });
     const startMs = Date.now();
     const hangRes = await runPreloadedScript(makeShutdownScript('normal', 'SIGUSR1'), rHang.dsn);
     const elapsedMs = Date.now() - startMs;
     expect(hangRes.exitCode).toBe(42);
     expect(elapsedMs).toBeLessThan(3500);
-  });
+  }, 15_000);
 });

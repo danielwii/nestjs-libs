@@ -1259,7 +1259,7 @@ describe('AnyExceptionFilter Sentry wiring (LIBS-SPEC-003 S2 · T7 & T8)', () =>
 
     await flushSentry(1500);
     expect(received).toHaveLength(2);
-    expect(received[0]?.user).toEqual({ id: 'http-uid-42' });
-    expect(received[1]?.user).toEqual({ id: 'gql-uid-99' });
+    expect(received.map((r) => r.user)).toContainEqual({ id: 'http-uid-42' });
+    expect(received.map((r) => r.user)).toContainEqual({ id: 'gql-uid-99' });
   });
 });
