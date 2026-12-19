@@ -13,6 +13,14 @@ import { getCostFromUsage } from './cost-calculator';
 import { describe, expect, it } from 'bun:test';
 
 describe('pricing table coverage', () => {
+  it('estimates the bare Gemma 4 31B OpenRouter ID only when no actual cost is reported', () => {
+    const model = 'google/gemma-4-31b-it';
+    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, model)).toBe(0.1);
+    expect(getCostFromUsage({ inputTokens: 0, outputTokens: 1_000_000 }, model)).toBe(0.34);
+    expect(getCostFromUsage({ inputTokens: 1_000_000, cost: 0.4 }, model)).toBe(0.4);
+    expect(getCostFromUsage({ inputTokens: 1_000_000 }, model + ':free')).toBeNull();
+  });
+
   it('prices Gemini Helium at standard input and output rates across routes', () => {
     for (const key of [
       'google:gemini-helium',
