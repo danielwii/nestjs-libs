@@ -309,11 +309,21 @@ export interface LLMModelRegistry {
   /**
    * GPT-4o Mini
    *
+   * @deprecated OpenAI API 将于 2027-01-14 停用 GPT-4o、GPT-4o mini、GPT-4.1 和 GPT-4.1 mini。
+   * 请评估 `openrouter:gpt-6-luna`，先用推理强度 `none` 对比质量、延迟和成本。
+   * OpenRouter 下线时间以其公告为准。旧别名保留，不自动切换。
+   * @see https://developers.openai.com/api/docs/deprecations/
+   * @see https://help.openai.com/en/articles/20001600
+   *
    * 定价参考（2026.02）：Input $0.15/M, Output $0.60/M, Context 128K
    *
    * @see https://openrouter.ai/openai/gpt-4o-mini
    */
   'openrouter:gpt-4o-mini': ModelConfig<'openrouter'>;
+  /**
+   * @deprecated OpenAI API 将于 2027-01-14 停用此模型。请评估 `openrouter:openai/gpt-6-luna`（推理强度 `none`）。
+   * @see https://help.openai.com/en/articles/20001600
+   */
   'openrouter:openai/gpt-4o-mini': ModelConfig<'openrouter'>;
   /**
    * Grok 3 Mini — 绝对 legacy（OpenRouter 404；4.x 线接班）
