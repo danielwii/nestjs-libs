@@ -22,10 +22,11 @@
 
 import { Injectable, Module, Optional } from '@nestjs/common';
 
+import { getAppLogger } from '@app/utils/app-logger';
+
+// oxlint-disable-next-line typescript/consistent-type-imports -- Nest needs the runtime constructor for DI metadata.
 import { HealthRegistry } from '../health/health-registry';
 import { createGrpcHealthIndicator } from '../health/indicators/grpc.health-indicator';
-
-import { getAppLogger } from '@app/utils/app-logger';
 
 import type { DynamicModule, OnModuleInit } from '@nestjs/common';
 

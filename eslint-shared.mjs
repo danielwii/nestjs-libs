@@ -9,6 +9,8 @@
  *   export default createEslintConfig({ rootDir: import.meta.dirname, ignores: ['src/cli'] });
  */
 
+import { restrictedImports, retiredIdentifier } from './lint-exceptions.mjs';
+
 import eslint from '@eslint/js';
 import { defineConfig } from 'eslint/config';
 import globals from 'globals';
@@ -58,73 +60,8 @@ export function createEslintConfig({ rootDir, tsconfigPath = './tsconfig.json', 
           'error',
           { 'ts-ignore': 'allow-with-description', 'ts-expect-error': 'allow-with-description' },
         ],
-        'no-restricted-imports': [
-          'error',
-          {
-            paths: [
-              {
-                name: '@app/contract/exceptions',
-                importNames: [
-                  'BusinessException',
-                  'FatalException',
-                  'OopsException',
-                  'BusinessErrorCode',
-                  'extractBusinessError',
-                  'businessErrorMiddleware',
-                ],
-                message: 'The V1 exception model is retired. Import OopsError, Oops, or OopsCode.',
-              },
-              {
-                name: '@/common/exceptions',
-                importNames: [
-                  'BusinessException',
-                  'FatalException',
-                  'OopsException',
-                  'BusinessErrorCode',
-                  'extractBusinessError',
-                  'businessErrorMiddleware',
-                ],
-                message: 'The V1 exception model is retired. Import canonical Oops symbols.',
-              },
-            ],
-            patterns: [
-              {
-                group: [
-                  '**/business-exception',
-                  '**/business-exception/**',
-                  '**/business.exception',
-                  '**/business.exception/**',
-                  '**/business.error-codes',
-                  '**/business.error-codes/**',
-                  '**/fatal-exception',
-                  '**/fatal-exception/**',
-                  '**/fatal.exception',
-                  '**/fatal.exception/**',
-                  '**/oops-exception',
-                  '**/oops-exception/**',
-                  '**/oops.exception',
-                  '**/oops.exception/**',
-                  '**/business-error-codes',
-                  '**/business-error-codes/**',
-                  '**/business-error-middleware',
-                  '**/business-error-middleware/**',
-                  '**/business.error-middleware',
-                  '**/business.error-middleware/**',
-                ],
-                message: 'The V1 exception module is retired with no compatibility import path.',
-              },
-            ],
-          },
-        ],
-        'no-restricted-syntax': [
-          'error',
-          {
-            selector:
-              'Identifier[name=/^(BusinessException|FatalException|OopsException|BusinessErrorCode|extractBusinessError|businessErrorMiddleware)$/]',
-            message:
-              'The V1 exception identifier is retired. Use the canonical Oops model with no compatibility alias.',
-          },
-        ],
+        'no-restricted-imports': ['error', restrictedImports],
+        'no-restricted-syntax': ['error', retiredIdentifier],
 
         // ====== Deprecation（渐进迁移，不阻断） ======
         '@typescript-eslint/no-deprecated': 'warn',

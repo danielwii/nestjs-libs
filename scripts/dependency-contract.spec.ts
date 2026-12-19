@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'bun:test';
-import ts from 'typescript';
+import { parseSync, Visitor } from 'oxc-parser';
 
 interface PackageManifest {
   dependencies?: Record<string, string>;
@@ -19,33 +19,24 @@ function externalPackageName(specifier: string): string | undefined {
 
 function collectImports(filePath: string): { staticPackages: Set<string>; dynamicPackages: Set<string> } {
   const sourceText = readFileSync(filePath, 'utf8');
-  const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const { program, errors } = parseSync(filePath, sourceText);
+  expect(errors).toEqual([]);
   const staticPackages = new Set<string>();
   const dynamicPackages = new Set<string>();
 
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const packageName = externalPackageName(node.moduleSpecifier.text);
+  new Visitor({
+    ImportDeclaration(node) {
+      const packageName = externalPackageName(node.source.value);
       if (packageName) staticPackages.add(packageName);
-    }
-
-    const requireArgument = ts.isCallExpression(node) ? node.arguments[0] : undefined;
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'require' &&
-      node.arguments.length === 1 &&
-      requireArgument !== undefined &&
-      ts.isStringLiteral(requireArgument)
-    ) {
-      const packageName = externalPackageName(requireArgument.text);
+    },
+    CallExpression({ callee, arguments: args }) {
+      if (callee.type !== 'Identifier' || callee.name !== 'require' || args.length !== 1) return;
+      const [arg] = args;
+      if (arg?.type !== 'Literal' || typeof arg.value !== 'string') return;
+      const packageName = externalPackageName(arg.value);
       if (packageName) dynamicPackages.add(packageName);
-    }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+    },
+  }).visit(program);
   return { staticPackages, dynamicPackages };
 }
 

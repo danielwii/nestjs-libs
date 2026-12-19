@@ -52,7 +52,7 @@ jobs:
       - name: 📦 Install Dependencies
         run: bun install
 
-      - name: 🧹 Lint (ESLint)
+      - name: 🧹 Lint (Oxlint type-aware)
         run: bun run lint
 
       - name: 👮 Type Check (Bun Check)

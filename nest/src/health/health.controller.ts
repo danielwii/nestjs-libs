@@ -3,6 +3,7 @@ import { Controller, Get, HttpStatus, Res } from '@nestjs/common';
 import { shutdownState } from '@app/nest/boot/shutdown-state';
 import { getAppLogger } from '@app/utils/app-logger';
 
+// oxlint-disable-next-line typescript/consistent-type-imports -- Nest needs the runtime constructor for DI metadata.
 import { HealthRegistry } from './health-registry';
 
 import type { HealthIndicatorResult } from './health-indicator';

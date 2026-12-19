@@ -10,10 +10,11 @@ import { OopsError } from './oops-error';
 
 import { Metadata as GrpcMetadata, status } from '@grpc/grpc-js';
 import * as Sentry from '@sentry/bun';
-import { Observable, of, throwError } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { ZodError } from 'zod';
 
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
+import type { Observable } from 'rxjs';
 
 const MIN_GRPC_STATUS_CODE: number = status.OK;
 const MAX_GRPC_STATUS_CODE: number = status.UNAUTHENTICATED;
