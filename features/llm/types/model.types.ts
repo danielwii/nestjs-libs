@@ -534,11 +534,13 @@ export interface LLMModelRegistry {
   'openrouter:gemini-3.8-flash': ModelConfig<'openrouter'>;
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
   /**
-   * Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
+   * Gemini Helium / Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
    * disable 未 live-probed，不標 reasoningRequired。
    *
    * @see https://aistudio.google.com/docs/latest-model
    */
+  'openrouter:gemini-helium': ModelConfig<'openrouter'>;
+  'openrouter:google/gemini-helium': ModelConfig<'openrouter'>;
   'openrouter:gemini-4-hydrogen': ModelConfig<'openrouter'>;
   'openrouter:google/gemini-4-hydrogen': ModelConfig<'openrouter'>;
   'openrouter:gemini-4-neon': ModelConfig<'openrouter'>;
@@ -975,7 +977,8 @@ export interface LLMModelRegistry {
   /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'google:gemini-3.7-flash': ModelConfig<'google'>;
   'google:gemini-3.8-flash': ModelConfig<'google'>;
-  // Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
+  // Gemini Helium / Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
+  'google:gemini-helium': ModelConfig<'google'>;
   'google:gemini-4-hydrogen': ModelConfig<'google'>;
   'google:gemini-4-neon': ModelConfig<'google'>;
   'google:gemini-4-carbon': ModelConfig<'google'>;
@@ -998,6 +1001,7 @@ export interface LLMModelRegistry {
   /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'vertex:gemini-3.7-flash': ModelConfig<'vertex'>;
   'vertex:gemini-3.8-flash': ModelConfig<'vertex'>;
+  'vertex:gemini-helium': ModelConfig<'vertex'>;
   'vertex:gemini-4-hydrogen': ModelConfig<'vertex'>;
   'vertex:gemini-4-neon': ModelConfig<'vertex'>;
   'vertex:gemini-4-carbon': ModelConfig<'vertex'>;
@@ -1011,6 +1015,7 @@ export interface LLMModelRegistry {
   // 'vertex-global:gemini-2.5-pro': ModelConfig<'vertex-global'>; // 不考虑使用（output ≥ $10/M）
   'vertex-global:gemini-2.5-flash-lite': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-3-flash-preview': ModelConfig<'vertex-global'>;
+  'vertex-global:gemini-helium': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-4-hydrogen': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-4-neon': ModelConfig<'vertex-global'>;
   'vertex-global:gemini-4-carbon': ModelConfig<'vertex-global'>;
@@ -1483,7 +1488,9 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
+  // Gemini Helium and Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
+  ['openrouter:gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium' }],
+  ['openrouter:google/gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium' }],
   ['openrouter:gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
   ['openrouter:google/gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
   ['openrouter:gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon' }],
@@ -1745,7 +1752,11 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini 4 direct. disable 未 live-probed，none→low。
+  // Gemini Helium and Gemini 4 direct. disable 未 live-probed，none→low。
+  [
+    'google:gemini-helium',
+    { provider: 'google', modelId: 'gemini-helium', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
   [
     'google:gemini-4-hydrogen',
     { provider: 'google', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
@@ -1852,6 +1863,10 @@ const modelRegistry = new Map<string, ModelConfig>([
     },
   ],
   [
+    'vertex:gemini-helium',
+    { provider: 'vertex', modelId: 'gemini-helium', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+  ],
+  [
     'vertex:gemini-4-hydrogen',
     { provider: 'vertex', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
   ],
@@ -1940,6 +1955,15 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
+    },
+  ],
+  [
+    'vertex-global:gemini-helium',
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-helium',
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
     },
   ],
   [

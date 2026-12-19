@@ -100,6 +100,7 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'google/gemini-3.6-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
   'google/gemini-3.7-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
   'google/gemini-3.8-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
+  'google/gemini-helium': { input: 1.5, output: 7.5 },
   'google/gemini-4-hydrogen': { input: 1.5, output: 7.5 }, // aistudio latest-model 2026-12-09
   'google/gemini-4-neon': { input: 3.0, output: 15.0 },
   'google/gemini-4-carbon': { input: 4.0, output: 20.0 },
@@ -118,6 +119,7 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-3.6-flash': { input: 1.5, output: 7.5 },
   'gemini-3.7-flash': { input: 0.375, output: 1.875 },
   'gemini-3.8-flash': { input: 0.75, output: 3.75 },
+  'gemini-helium': { input: 1.5, output: 7.5 },
   'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
   'gemini-4-neon': { input: 3.0, output: 15.0 },
   'gemini-4-carbon': { input: 4.0, output: 20.0 },
