@@ -4,21 +4,21 @@
   "description": "Shadcn-style CLI for nestjs-libs",
   "type": "module",
   "scripts": {
-    "lint": "eslint . --no-fix",
-    "lint:fix": "eslint . --fix",
+    "lint": "oxlint --type-aware",
+    "lint:fix": "oxlint --type-aware --fix",
     "format": "prettier --write \"{nest,utils,env,features}/**/*.ts\"",
     "test": "bun test",
     "test:cov": "bun test --coverage",
     "test:settings-integration": "bun test ./env/src/schema-config-sync.integration.ts",
     "typecheck": "bun check",
-    "typecheck:tsc": "tsc --noEmit",
+    "typecheck:tsc": "tsc --noEmit --singleThreaded",
     "prepare": "husky",
     "check:bedrock-tiers": "bun scripts/check-bedrock-service-tiers.ts"
   },
   "lint-staged": {
     "*.ts": [
       "prettier --write",
-      "eslint --fix"
+      "oxlint --type-aware --fix"
     ]
   },
   "dependencies": {
@@ -184,7 +184,6 @@
     "@ai-sdk/otel": "^1.0.198",
     "@ai-sdk/provider": "^4.0.41",
     "@ai-sdk/provider-utils": "^5.0.93",
-    "@eslint/js": "^10.0.1",
     "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
     "@ianvs/prettier-plugin-sort-imports": "^4.7.1",
@@ -226,12 +225,8 @@
     "compression": "^1.8.2",
     "connect-redis": "^10.0.0",
     "cookie-parser": "^1.4.7",
-    "eslint": "^10.17.0",
-    "eslint-config-prettier": "^10.2.0",
-    "eslint-plugin-prettier": "^5.5.7",
     "express": "^5.3.0",
     "express-session": "^1.19.0",
-    "globals": "^17.15.0",
     "graphql": "^16.15.0",
     "graphql-upload-ts": "^2.2.0",
     "graphql-yoga": "^6.2.0",
@@ -240,13 +235,15 @@
     "lint-staged": "^17.7.0",
     "morgan": "^1.12.1",
     "nice-grpc": "^2.2.0",
+    "oxc-parser": "^0.152.0",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "prettier": "^3.10.3",
     "redis": "^6.3.1",
     "reflect-metadata": "^0.2.2",
     "response-time": "^2.3.4",
     "rxjs": "^7.8.2",
-    "typescript": "^6.0.3",
-    "typescript-eslint": "^8.76.0"
+    "typescript": "^7.1.2"
   },
   "volta": {
     "node": "24.20.0"
