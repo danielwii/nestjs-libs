@@ -13,6 +13,19 @@ import { getCostFromUsage } from './cost-calculator';
 import { describe, expect, it } from 'bun:test';
 
 describe('pricing table coverage', () => {
+  it('prices Gemini Helium at standard input and output rates across routes', () => {
+    for (const key of [
+      'google:gemini-helium',
+      'vertex:gemini-helium',
+      'vertex-global:gemini-helium',
+      'openrouter:gemini-helium',
+      'openrouter:google/gemini-helium',
+    ] as const) {
+      expect(getCostFromUsage({ inputTokens: 100_000, outputTokens: 0 }, key)).toBeCloseTo(0.15);
+      expect(getCostFromUsage({ inputTokens: 0, outputTokens: 100_000 }, key)).toBeCloseTo(0.75);
+    }
+  });
+
   // 路由器模型没有静态定价：底层模型按请求决定，成本以 API 返回值为准。
   const DYNAMIC_PRICING = ['openrouter:openrouter/auto'];
 

@@ -85,8 +85,11 @@ describe('LLM Vertex Gemini 3.5 Flash-Lite thinking requests', () => {
     expect(await captureThinkingConfig('vertex:gemini-3.6-flash', 'none')).toEqual({ thinkingBudget: 0 });
   });
 
-  it('falls untested gemini-3.8-flash none back to thinkingLevel low on google and vertex routes', async () => {
+  it('falls back to thinkingLevel low when disabling thinking is unverified', async () => {
     for (const model of [
+      'google:gemini-helium',
+      'vertex:gemini-helium',
+      'vertex-global:gemini-helium',
       'google:gemini-3.8-flash',
       'vertex:gemini-3.8-flash',
       'vertex-global:gemini-3.8-flash',

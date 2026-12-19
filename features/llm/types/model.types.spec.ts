@@ -433,6 +433,12 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     }
   });
 
+  it('routes both OpenRouter Helium aliases to the published Google model ID', () => {
+    for (const key of ['openrouter:gemini-helium', 'openrouter:google/gemini-helium'] as const) {
+      expect(getModel(key)).toMatchObject({ provider: 'openrouter', modelId: 'google/gemini-helium' });
+    }
+  });
+
   it('registers the 2026-12 flagship additions and leaves the expensive pair unregistered', () => {
     expect(getModel('google:gemini-4-hydrogen').modelId).toBe('gemini-4-hydrogen');
     expect(getModel('vertex:gemini-4-neon').modelId).toBe('gemini-4-neon');
