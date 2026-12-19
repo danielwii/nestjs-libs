@@ -1,15 +1,23 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { expect, it } from 'bun:test';
 
-it('enforces type-aware rules and retired exceptions through the lint script', () => {
+function withLintWorkspace(run: (cwd: string) => void) {
   const cwd = mkdtempSync(join(tmpdir(), 'libs-lint-'));
   try {
     for (const file of ['package.json', 'node_modules', 'oxlint.config.ts', 'lint-exceptions.mjs']) {
       symlinkSync(join(import.meta.dir, '..', file), join(cwd, file));
     }
+    run(cwd);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+it('enforces type-aware rules and retired exceptions through the lint script', () => {
+  withLintWorkspace((cwd) => {
     writeFileSync(
       join(cwd, 'tsconfig.json'),
       JSON.stringify({
@@ -44,7 +52,44 @@ it('enforces type-aware rules and retired exceptions through the lint script', (
       'typescript(no-explicit-any)',
       'typescript(no-floating-promises)',
     ]);
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
+  });
+});
+
+it('keeps required and optional Nest injections working after lint:fix', () => {
+  withLintWorkspace((cwd) => {
+    for (const path of ['tsconfig.json', 'nest/src/health', 'nest/src/grpc', 'nest/src/boot/shutdown-state.ts']) {
+      cpSync(join(import.meta.dir, '..', path), join(cwd, path), { recursive: true });
+    }
+    symlinkSync(join(import.meta.dir, '..', 'utils'), join(cwd, 'utils'));
+    const fix = Bun.spawnSync([process.execPath, 'run', 'lint:fix', 'nest/src/health', 'nest/src/grpc'], { cwd });
+    expect(fix.exitCode, fix.stdout.toString() + fix.stderr.toString()).toBe(0);
+
+    writeFileSync(
+      join(cwd, 'boot.ts'),
+      `
+      import { strict as assert } from 'node:assert';
+      import { Module } from '@nestjs/common';
+      import { NestFactory } from '@nestjs/core';
+      import { HealthModule } from './nest/src/health/health.module';
+      import { HealthRegistry } from './nest/src/health/health-registry';
+      import { GrpcClientModule } from './nest/src/grpc/grpc-client.module';
+
+      @Module({ imports: [HealthModule, GrpcClientModule.register({
+        token: 'TEST', name: 'test', address: () => 'localhost:1',
+        clientFactory: () => ({}), healthCheckFactory: () => async () => true,
+      })] })
+      class App {}
+      const app = await NestFactory.createApplicationContext(App, { abortOnError: false, logger: false });
+      try {
+        const indicators = app.get(HealthRegistry).getByType('topology');
+        assert.equal(indicators.length, 1);
+        assert.equal((await indicators[0].check()).name, 'grpc:test');
+      } finally {
+        await app.close();
+      }
+    `,
+    );
+    const boot = Bun.spawnSync([process.execPath, 'boot.ts'], { cwd });
+    expect(boot.exitCode, boot.stderr.toString()).toBe(0);
+  });
 });

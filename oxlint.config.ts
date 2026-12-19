@@ -134,7 +134,8 @@ export default {
     'typescript/unbound-method': ['error', { ignoreStatic: true }],
     'typescript/unified-signatures': 'error',
     'typescript/use-unknown-in-catch-callback-variable': 'error',
-    'typescript/consistent-type-imports': 'error',
+    // Nest uses class values in decorator metadata. Auto-fixing to import type erases injection tokens.
+    'typescript/consistent-type-imports': 'off',
     'typescript/prefer-nullish-coalescing': [
       'warn',
       { ignoreConditionalTests: true, ignoreMixedLogicalExpressions: true },
