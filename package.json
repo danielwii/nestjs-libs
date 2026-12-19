@@ -13,6 +13,8 @@
     "typecheck": "bun check",
     "typecheck:tsc": "tsc --noEmit --singleThreaded",
     "prepare": "husky",
+    "verify": "bun run typecheck && bun run lint",
+    "format:check": "prettier --check \"{nest,utils,env,features}/**/*.ts\"",
     "check:bedrock-tiers": "bun scripts/check-bedrock-service-tiers.ts"
   },
   "lint-staged": {
