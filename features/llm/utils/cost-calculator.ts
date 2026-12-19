@@ -83,6 +83,10 @@ interface ModelPricing extends TokenPricing {
  * 更新频率：每月检查一次（对 /api/v1/models/{id}/endpoints 逐个核）
  */
 const MODEL_PRICING: Record<string, ModelPricing> = {
+  // OpenRouter kt / coreweave/fp4 (2026-12-19). LiveKit Inference bills the same ID separately.
+  // https://openrouter.ai/api/v1/models/google/gemma-4-31b-it/endpoints
+  'google/gemma-4-31b-it': { input: 0.1, output: 0.34 },
+
   // Gemini 系列
   // Gemini 定价来源: https://ai.google.dev/gemini-api/docs/pricing
   // OpenRouter 和 Vertex/Google AI 直连价格相同
