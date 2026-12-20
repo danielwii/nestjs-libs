@@ -589,14 +589,14 @@ export class AnyExceptionFilter implements ExceptionFilter {
       return null;
     }
 
-    const headers = request.headers ?? {};
-    const xLocale = headers['x-locale'];
+    // A locale is a single value. Preserve the identity fallback for repeated headers.
+    const xLocale = readHeader(request.headers, 'x-locale');
 
     if (typeof xLocale === 'string') {
       const trimmed = xLocale.trim();
 
       // 过滤空字符串和通配符
-      if (trimmed && trimmed !== '*') {
+      if (trimmed && trimmed !== '*' && !trimmed.includes(',')) {
         return trimmed; // 原样返回：'zh-Hans', 'zh-hans', 'en', 'zh', ...
       }
     }

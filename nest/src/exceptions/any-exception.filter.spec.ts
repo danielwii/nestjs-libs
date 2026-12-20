@@ -33,6 +33,7 @@ import { GraphQLError } from 'graphql';
 import { lastValueFrom, throwError } from 'rxjs';
 import { ZodError } from 'zod';
 
+import type { II18nService } from '@app/nest/common/i18n.interface';
 import type { ArgumentsHost } from '@nestjs/common';
 import type { Observable } from 'rxjs';
 
@@ -705,6 +706,55 @@ describe('AnyExceptionFilter', () => {
   // ==================== i18n 翻译降级 ====================
 
   describe('i18n 翻译', () => {
+    it('HTTP 普通请求头和 GraphQL Fetch Headers 以同一错误键及用户语言查询文案', async () => {
+      const previous = SysEnv.I18N_EXCEPTION_ENABLED;
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+      try {
+        const exception = Oops.Panic.Database('internal operation');
+        const message = 'The system is busy. Please try again later.';
+        const translateErrorMessage = mock(async (input: Parameters<II18nService['translateErrorMessage']>[0]) =>
+          input.targetLanguage === 'en' ? message : input.sourceMessage,
+        );
+        const service: II18nService = {
+          errorSourceLocale: 'en',
+          getMessagesByLocale: async () => ({}),
+          translateErrorMessage,
+        };
+        const localized = new AnyExceptionFilter({ get: () => service } as never);
+        const request = createMockRequest({ headers: { 'x-locale': 'en' } });
+        const http = createHttpHost({ request });
+        await localized.catch(exception, http.host);
+        expect(getResponseBody(http.response)).toMatchObject({ code: exception.getCombinedCode(), message });
+        const gql = new ExecutionContextHost([
+          null,
+          {},
+          {
+            request: new Request('https://example.test/graphql', {
+              headers: { 'X-Locale': 'en' },
+            }),
+          },
+          {},
+        ]);
+        gql.setType('graphql');
+        await expect(localized.catch(exception, gql)).rejects.toMatchObject({
+          message,
+          extensions: { code: exception.getCombinedCode(), userMessage: message },
+        });
+        expect(translateErrorMessage).toHaveBeenCalledTimes(2);
+        for (const args of translateErrorMessage.mock.calls) {
+          expect(args).toEqual([
+            {
+              key: 'errors.0x0401GN09',
+              sourceMessage: '系统繁忙，请稍后重试',
+              targetLanguage: 'en',
+            },
+          ]);
+        }
+      } finally {
+        SysEnv.I18N_EXCEPTION_ENABLED = previous;
+      }
+    });
+
     it('i18nService 不存在 → 返回原始 userMessage', async () => {
       const filterNoApp = new AnyExceptionFilter();
       const { host, response } = createHttpHost();
@@ -783,6 +833,13 @@ describe('AnyExceptionFilter', () => {
       expect(wildcardCase.translateErrorMessage).toHaveBeenCalledWith(
         expect.objectContaining({ targetLanguage: 'ko' }),
       );
+    });
+
+    it('重复语言头不作为单个语言覆盖用户偏好', async () => {
+      const { filter, translateErrorMessage } = createI18nFilter();
+      const request = createMockRequest({ headers: { 'x-locale': 'en, zh-Hans' }, preferredLocale: 'ja' });
+      await filter.catch(Oops.Validation('原始消息'), createHttpHost({ request }).host);
+      expect(translateErrorMessage).toHaveBeenCalledWith(expect.objectContaining({ targetLanguage: 'ja' }));
     });
 
     it('空 preferredLocale / wildcard preferredLocale / product-specific user.language 都不作为语言信号', async () => {
