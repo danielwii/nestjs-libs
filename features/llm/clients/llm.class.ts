@@ -2031,6 +2031,7 @@ export class LLM {
         onAbort: callerOnAbort,
       },
       {
+        signal,
         cleanup,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
@@ -2226,6 +2227,7 @@ export class LLM {
         onAbort: callerOnAbort,
       },
       {
+        signal,
         cleanup,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
@@ -2623,6 +2625,7 @@ export class LLM {
     >(
       {},
       {
+        signal,
         cleanup,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
@@ -2719,11 +2722,7 @@ export class LLM {
       lifecycle.fail(error);
       throw error;
     } finally {
-      if (lifecycle.getState() === 'pending') {
-        await lifecycle.onAbort({});
-      } else {
-        cleanup();
-      }
+      if (lifecycle.getState() === 'pending') await lifecycle.onAbort({});
     }
   }
 
