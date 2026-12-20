@@ -17,10 +17,15 @@ interface AbortEvent {
 
 function createHarness<ERROR_RESULT = void>(
   callbacks: Parameters<typeof createStreamLifecycle<ErrorEvent, EndEvent, AbortEvent, ERROR_RESULT>>[0] = {},
+  signal?: AbortSignal,
+  timedOut = false,
 ) {
   const trace: string[] = [];
+  const failures: unknown[] = [];
   const loggedErrorResults: (ERROR_RESULT | undefined)[] = [];
   const lifecycle = createStreamLifecycle(callbacks, {
+    signal,
+    timedOut: () => timedOut,
     cleanup: () => trace.push('cleanup'),
     logErrorEvent: (_event, result) => {
       loggedErrorResults.push(result);
@@ -28,13 +33,83 @@ function createHarness<ERROR_RESULT = void>(
     },
     logSuccess: (event) => trace.push(`success:${event.usage.totalTokens}`),
     logAbort: () => trace.push('abort'),
-    logFailure: () => trace.push('failure'),
+    logFailure: (error) => {
+      failures.push(error);
+      trace.push('failure');
+    },
   });
 
-  return { lifecycle, trace, loggedErrorResults };
+  return { lifecycle, trace, loggedErrorResults, failures };
 }
 
 describe('createStreamLifecycle', () => {
+  for (const first of ['usage', 'callback']) {
+    for (const source of ['caller cancellation', 'managed timeout', 'SDK timeout']) {
+      it(`classifies ${source} once with ${first} first`, async () => {
+        const controller = new AbortController();
+        const events: AbortEvent[] = [];
+        const timeout = source !== 'caller cancellation';
+        const { lifecycle, trace, failures } = createHarness(
+          {
+            onAbort: (event) => {
+              events.push(event);
+            },
+          },
+          controller.signal,
+          source === 'managed timeout',
+        );
+        const reason = timeout ? new DOMException('deadline', 'TimeoutError') : new Error('stopped');
+        if (source !== 'SDK timeout') controller.abort(reason);
+        const event = { reason, steps: [1] };
+
+        if (first === 'usage') lifecycle.fail(reason);
+        await lifecycle.onAbort(event);
+        if (first === 'callback') lifecycle.fail(reason);
+        await lifecycle.onAbort({ reason: 'duplicate' });
+
+        expect(events).toHaveLength(1);
+        expect(events[0]).toBe(event);
+        expect(lifecycle.getState()).toBe(timeout ? 'failure' : 'abort');
+        expect(lifecycle.getOutcome()).toEqual(
+          timeout ? { status: 'failed', error: reason } : { status: 'aborted', reason },
+        );
+        if (timeout) expect(failures[0]).toBe(reason);
+        expect(trace).toEqual(['cleanup', timeout ? 'failure' : 'abort']);
+      });
+    }
+
+    it(`keeps provider failures with ${first} first`, async () => {
+      const controller = new AbortController();
+      const { lifecycle, trace, failures } = createHarness({}, controller.signal);
+      const error = new Error('client_cancelled');
+      if (first === 'usage') lifecycle.fail(error);
+      await lifecycle.onError({ error });
+      if (first === 'callback') lifecycle.fail(error);
+      expect(lifecycle.getOutcome()).toEqual({ status: 'failed', error });
+      expect(failures[0]).toBe(error);
+      expect(trace.filter((x) => x !== 'error-event')).toEqual(['cleanup', 'failure']);
+    });
+  }
+
+  it('settles a rejected usage without waiting for a possibly absent abort callback', () => {
+    const controller = new AbortController();
+    const { lifecycle, trace } = createHarness({}, controller.signal);
+    controller.abort();
+    expect(lifecycle.fail(controller.signal.reason)).toBe(true);
+    expect(lifecycle.getState()).toBe('abort');
+    expect(trace).toEqual(['cleanup', 'abort']);
+  });
+
+  it('does not hide a distinct failure when cancellation races with it', () => {
+    const controller = new AbortController();
+    const { lifecycle, trace } = createHarness({}, controller.signal);
+    controller.abort();
+    const error = new Error('upstream');
+    lifecycle.fail(error);
+    expect(lifecycle.getOutcome()).toEqual({ status: 'failed', error });
+    expect(trace).toEqual(['cleanup', 'failure']);
+  });
+
   it('finalizes success once with aggregate usage rather than final-step usage', async () => {
     const { lifecycle, trace } = createHarness({
       onEnd: () => {

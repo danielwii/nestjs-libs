@@ -1138,6 +1138,53 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(sentEvents().length).toBeGreaterThanOrEqual(1);
   });
 
+  it.each(['client_cancelled', 'TimeoutError'])('logs caller abort (%s) once without Sentry', async (name) => {
+    const controller = new AbortController();
+    const chunk = {
+      id: 'fixture',
+      object: 'chat.completion.chunk',
+      created: 0,
+      model: 'fixture',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'hello' }, finish_reason: null }],
+    };
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(body) {
+            body.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            controller.signal.addEventListener('abort', () => body.close(), { once: true });
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )) as unknown as typeof fetch;
+    const callbacks: unknown[] = [];
+    const stream = LLM.streamText({
+      id: 'abort-stream',
+      model: 'openrouter:gemini-2.5-flash',
+      instructions: statelessInstructions({ id: 'abort-stream', text: 'System' }),
+      messages: [{ role: 'user', content: 'test' }],
+      maxRetries: 0,
+      abortSignal: controller.signal,
+      ai: {
+        onAbort: (event) => {
+          callbacks.push(event);
+        },
+      },
+    });
+    for await (const token of stream.textStream) {
+      expect(token).toBe('hello');
+      controller.abort(name === 'TimeoutError' ? Object.assign(new Error('stop'), { name }) : name);
+    }
+    const [result] = await Promise.allSettled([stream.usage]);
+    expect(result.status).toBe('rejected');
+    expect(callbacks).toHaveLength(1);
+    expect(callbacks[0]).toMatchObject({ steps: [], callId: expect.any(String) });
+    await Sentry.flush(1000);
+    expect(formattedLogs().filter((line) => line.includes('[LLM:abort]'))).toHaveLength(1);
+    expect(formattedLogs().some((line) => line.includes('[LLM:error]'))).toBe(false);
+    expect(sentEvents()).toHaveLength(0);
+  });
+
   it('normalizes pre-aborted and async non-Error caller abort reasons to DOMException(AbortError) without cause=string', async () => {
     const abortPrompt = 'PRIVATE_ABORT_USER_PROMPT';
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = ((_url: unknown, init?: RequestInit) =>

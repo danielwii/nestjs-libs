@@ -993,9 +993,11 @@ function formatTierLogPart(tier?: VertexTier, vertexRequestType?: VertexRequestT
 function createManagedSignal(
   timeoutMs: number,
   callerSignal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; cleanup: () => void; timedOut: () => boolean } {
   const controller = new AbortController();
+  let timedOut = false;
   const timer = setTimeout(() => {
+    timedOut = true;
     controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
   }, timeoutMs);
 
@@ -1016,6 +1018,7 @@ function createManagedSignal(
 
   return {
     signal: controller.signal,
+    timedOut: () => timedOut,
     cleanup: () => {
       clearTimeout(timer);
       if (callerHandler && callerSignal) {
@@ -1999,7 +2002,7 @@ export class LLM {
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
 
-    const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal ?? aiOptions?.abortSignal);
+    const managed = createManagedSignal(spec.timeout, abortSignal ?? aiOptions?.abortSignal);
 
     let ttftLogged = false;
 
@@ -2009,7 +2012,7 @@ export class LLM {
     type StreamOnAbortEvent = Parameters<NonNullable<LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>['onAbort']>>[0];
 
     // spread 前剥离 caller 的原始生命周期回调，统一在下方组合为单一 handler，
-    // 保证 caller 回调 → managed-signal cleanup → 内部日志各恰好执行一次
+    // 终态清理和日志只执行一次，SDK 的原始中止通知可能在终态之后才送达。
     const {
       onEnd: callerOnEnd,
       onError: callerOnError,
@@ -2031,7 +2034,7 @@ export class LLM {
         onAbort: callerOnAbort,
       },
       {
-        cleanup,
+        ...managed,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
           LLM.logErrorEvent(
@@ -2080,7 +2083,7 @@ export class LLM {
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       maxRetries: streamSetup.maxRetries,
-      abortSignal: signal,
+      abortSignal: managed.signal,
       telemetry: withProvenanceTelemetry(telemetry),
       runtimeContext: mergeProvenanceRuntimeContext<RUNTIME_CONTEXT>(aiOptions?.runtimeContext),
       allowSystemInMessages: allowsSystemInMessages(modelKey),
@@ -2190,7 +2193,7 @@ export class LLM {
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
 
-    const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal ?? aiOptions?.abortSignal);
+    const managed = createManagedSignal(spec.timeout, abortSignal ?? aiOptions?.abortSignal);
 
     let ttftLogged = false;
 
@@ -2226,7 +2229,7 @@ export class LLM {
         onAbort: callerOnAbort,
       },
       {
-        cleanup,
+        ...managed,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
           LLM.logErrorEvent(
@@ -2274,7 +2277,7 @@ export class LLM {
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       maxRetries: streamSetup.maxRetries,
-      abortSignal: signal,
+      abortSignal: managed.signal,
       telemetry: withProvenanceTelemetry(telemetry),
       runtimeContext: mergeProvenanceRuntimeContext<RUNTIME_CONTEXT>(aiOptions?.runtimeContext),
       allowSystemInMessages: allowsSystemInMessages(modelKey),
@@ -2613,7 +2616,7 @@ export class LLM {
 
     const toolChoice = { type: 'tool' as const, toolName };
 
-    const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal);
+    const managed = createManagedSignal(spec.timeout, abortSignal);
     const lifecycle = createStreamLifecycle<
       { error: unknown },
       { usage: TokenUsage },
@@ -2623,7 +2626,7 @@ export class LLM {
     >(
       {},
       {
-        cleanup,
+        ...managed,
         extractErrorDiagnostics: (event) => extractSanitizedApiErrorDiagnostics(event.error),
         logErrorEvent: (event, result, diagnostics) => {
           LLM.logErrorEvent(
@@ -2659,31 +2662,31 @@ export class LLM {
       },
     );
 
-    const result = streamText({
-      model: languageModel,
-      instructions: cachedInstructions(modelKey, resolvedInstructions),
-      messages,
-      tools,
-      toolChoice,
-      providerOptions,
-      headers: tierHeaders,
-      temperature,
-      maxOutputTokens,
-      maxRetries: streamSetup.maxRetries,
-      abortSignal: signal,
-      telemetry: withProvenanceTelemetry(telemetry),
-      runtimeContext: mergeProvenanceRuntimeContext(),
-      allowSystemInMessages: allowsSystemInMessages(modelKey),
-      onError: lifecycle.onError,
-    });
-
-    let ttftLogged = false;
-
-    // 用于累积 JSON 字符串
-    let jsonBuffer = '';
-    let lastPartial: Partial<T> | null = null;
-
     try {
+      const result = streamText({
+        model: languageModel,
+        instructions: cachedInstructions(modelKey, resolvedInstructions),
+        messages,
+        tools,
+        toolChoice,
+        providerOptions,
+        headers: tierHeaders,
+        temperature,
+        maxOutputTokens,
+        maxRetries: streamSetup.maxRetries,
+        abortSignal: managed.signal,
+        telemetry: withProvenanceTelemetry(telemetry),
+        runtimeContext: mergeProvenanceRuntimeContext(),
+        allowSystemInMessages: allowsSystemInMessages(modelKey),
+        onError: lifecycle.onError,
+      });
+
+      let ttftLogged = false;
+
+      // 用于累积 JSON 字符串
+      let jsonBuffer = '';
+      let lastPartial: Partial<T> | null = null;
+
       // 遍历 v7 canonical stream 获取 tool-input 相关事件
       for await (const event of result.stream) {
         if (!ttftLogged) {
@@ -2719,11 +2722,7 @@ export class LLM {
       lifecycle.fail(error);
       throw error;
     } finally {
-      if (lifecycle.getState() === 'pending') {
-        await lifecycle.onAbort({});
-      } else {
-        cleanup();
-      }
+      if (lifecycle.getState() === 'pending') await lifecycle.onAbort({});
     }
   }
 
