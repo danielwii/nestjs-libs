@@ -98,7 +98,7 @@ function isSingleDecisionInputPart(item: unknown): boolean {
   return false;
 }
 
-function isDecisionInputPartArray<M extends DecisionModelKey>(
+export function isDecisionInputPartArray<M extends DecisionModelKey>(
   input: DecisionInput<M>,
 ): input is readonly DecisionInputPart<M>[] {
   return Array.isArray(input) && input.length > 0 && input.every(isSingleDecisionInputPart);

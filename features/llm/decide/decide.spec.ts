@@ -2,6 +2,7 @@ import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 
 import { LLM } from '../clients/llm.class';
+import { isDecisionInputPartArray } from '../index';
 import { getCostFromUsage } from '../utils/cost-calculator';
 import { D } from './d';
 import { setDecideFetcherForTest } from './decide.client';
@@ -655,6 +656,11 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
     expect(missingScoreLevelRes.isErr()).toBe(true);
     expect(missingScoreLevelRes._unsafeUnwrapErr().oopsCode).toBe('GN10');
+  });
+
+  it('distinguishes ordinary JSON records from decision parts through the public LLM export', () => {
+    expect(isDecisionInputPartArray([{ type: 'file', record: 'raw-id' }])).toBe(false);
+    expect(isDecisionInputPartArray([D.text('Receipt'), D.image(Uint8Array.of(1, 2, 3))])).toBe(true);
   });
 
   it('disambiguates domain JSON arrays with type="text" or type="file" from branded D.* multimodal parts (F4 / #4549863171)', async () => {

@@ -1,6 +1,6 @@
 export { D } from './d';
 export type { AudioPartOptions, FileUriPartOptions, ImagePartOptions, PdfPartOptions, VideoPartOptions } from './d';
-export { executeDecide, setDecideFetcherForTest, type DecideFetcher } from './decide.client';
+export { executeDecide, isDecisionInputPartArray, setDecideFetcherForTest, type DecideFetcher } from './decide.client';
 export { classifyDecideError, DecideHttpError, resolveDecisionProvider } from './decide.errors';
 export type {
   AbstentionBand,
