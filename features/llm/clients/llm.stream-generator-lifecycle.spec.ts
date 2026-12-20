@@ -7,6 +7,7 @@ import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
+import { stepCountIs, tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
@@ -99,7 +100,60 @@ afterEach(() => {
   resetLLMClients();
 });
 
+it('forwards the SDK timeout once with the original call ID and completed tool step', async () => {
+  const firstResponse = ApiFetcher.fetch;
+  let calls = 0;
+  (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (...args: Parameters<typeof firstResponse>) => {
+    if (++calls === 1) return firstResponse(...args);
+    return new Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } });
+  }) as unknown as typeof fetch;
+  let callId: string | undefined;
+  const aborts: unknown[] = [];
+  const stream = LLM.streamText({
+    id: 'sdk-timeout',
+    model: 'openrouter:gemini-2.5-flash',
+    instructions: statelessInstructions({ id: 'sdk-timeout', text: 'Extract value.' }),
+    messages: [{ role: 'user', content: 'extract value' }],
+    maxRetries: 0,
+    ai: {
+      timeout: 500,
+      tools: { extract: tool({ inputSchema: z.object({ value: z.string() }), execute: (input) => input }) },
+      stopWhen: stepCountIs(2),
+      onStart: (event) => {
+        callId = event.callId;
+      },
+      onAbort: (event) => {
+        aborts.push(event);
+      },
+    },
+  });
+  for await (const _ of stream.stream) {
+    // Drain until the SDK cancels the second step.
+  }
+  const [usage] = await Promise.allSettled([stream.usage]);
+  expect(usage.status).toBe('rejected');
+  expect(calls).toBe(2);
+  expect(callId).toBeString();
+  expect(aborts).toHaveLength(1);
+  expect(aborts[0]).toMatchObject({ callId, steps: [{ toolCalls: [{ toolCallId: 'call-fixture' }] }] });
+});
+
 describe('LLM.streamObjectViaTool lifecycle', () => {
+  it('removes the abort listener when the SDK rejects invalid parameters synchronously', async () => {
+    const tracking = createTrackingAbortSignal();
+    const iterator = LLM.streamObjectViaTool({
+      id: 'invalid-tokens',
+      model: 'openrouter:grok-4.3',
+      schema: z.object({ value: z.string() }),
+      instructions: statelessInstructions({ id: 'invalid-tokens', text: 'Extract value.' }),
+      messages: [{ role: 'user', content: 'extract value' }],
+      abortSignal: tracking.signal,
+      maxOutputTokens: 0,
+    });
+    await expect(iterator.next()).rejects.toThrow(/maxOutputTokens/);
+    expect(tracking.removed()).toBe(1);
+  });
+
   it('removes the caller abort listener when the consumer returns early', async () => {
     const tracking = createTrackingAbortSignal();
     const iterator = LLM.streamObjectViaTool({

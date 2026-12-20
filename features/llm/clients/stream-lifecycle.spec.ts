@@ -18,11 +18,14 @@ interface AbortEvent {
 function createHarness<ERROR_RESULT = void>(
   callbacks: Parameters<typeof createStreamLifecycle<ErrorEvent, EndEvent, AbortEvent, ERROR_RESULT>>[0] = {},
   signal?: AbortSignal,
+  timedOut = false,
 ) {
   const trace: string[] = [];
+  const failures: unknown[] = [];
   const loggedErrorResults: (ERROR_RESULT | undefined)[] = [];
   const lifecycle = createStreamLifecycle(callbacks, {
     signal,
+    timedOut: () => timedOut,
     cleanup: () => trace.push('cleanup'),
     logErrorEvent: (_event, result) => {
       loggedErrorResults.push(result);
@@ -30,28 +33,33 @@ function createHarness<ERROR_RESULT = void>(
     },
     logSuccess: (event) => trace.push(`success:${event.usage.totalTokens}`),
     logAbort: () => trace.push('abort'),
-    logFailure: () => trace.push('failure'),
+    logFailure: (error) => {
+      failures.push(error);
+      trace.push('failure');
+    },
   });
 
-  return { lifecycle, trace, loggedErrorResults };
+  return { lifecycle, trace, loggedErrorResults, failures };
 }
 
 describe('createStreamLifecycle', () => {
   for (const first of ['usage', 'callback']) {
-    for (const timeout of [false, true]) {
-      it(`classifies ${timeout ? 'timeout' : 'caller cancellation'} once with ${first} first`, async () => {
+    for (const source of ['caller cancellation', 'managed timeout', 'SDK timeout']) {
+      it(`classifies ${source} once with ${first} first`, async () => {
         const controller = new AbortController();
         const events: AbortEvent[] = [];
-        const { lifecycle, trace } = createHarness(
+        const timeout = source !== 'caller cancellation';
+        const { lifecycle, trace, failures } = createHarness(
           {
             onAbort: (event) => {
               events.push(event);
             },
           },
           controller.signal,
+          source === 'managed timeout',
         );
         const reason = timeout ? new DOMException('deadline', 'TimeoutError') : new Error('stopped');
-        controller.abort(reason);
+        if (source !== 'SDK timeout') controller.abort(reason);
         const event = { reason, steps: [1] };
 
         if (first === 'usage') lifecycle.fail(reason);
@@ -65,18 +73,20 @@ describe('createStreamLifecycle', () => {
         expect(lifecycle.getOutcome()).toEqual(
           timeout ? { status: 'failed', error: reason } : { status: 'aborted', reason },
         );
+        if (timeout) expect(failures[0]).toBe(reason);
         expect(trace).toEqual(['cleanup', timeout ? 'failure' : 'abort']);
       });
     }
 
     it(`keeps provider failures with ${first} first`, async () => {
       const controller = new AbortController();
-      const { lifecycle, trace } = createHarness({}, controller.signal);
+      const { lifecycle, trace, failures } = createHarness({}, controller.signal);
       const error = new Error('client_cancelled');
       if (first === 'usage') lifecycle.fail(error);
       await lifecycle.onError({ error });
       if (first === 'callback') lifecycle.fail(error);
       expect(lifecycle.getOutcome()).toEqual({ status: 'failed', error });
+      expect(failures[0]).toBe(error);
       expect(trace.filter((x) => x !== 'error-event')).toEqual(['cleanup', 'failure']);
     });
   }

@@ -93,7 +93,7 @@ export function createStreamLifecycle<
   callbacks: StreamLifecycleCallbacks<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT>,
   effects: StreamLifecycleEffects<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT, ERROR_DIAGNOSTICS> &
     // A managed signal can settle before the SDK supplies an abort event.
-    ({ signal?: never } | { signal: AbortSignal | undefined; logAbort: () => void }),
+    ({ signal?: never } | { signal: AbortSignal | undefined; timedOut: () => boolean; logAbort: () => void }),
 ): StreamLifecycle<ERROR_EVENT, END_EVENT, ABORT_EVENT, ERROR_RESULT, ERROR_DIAGNOSTICS> {
   let state: StreamTerminalState = 'pending';
   let lastErrorDiagnostics: ERROR_DIAGNOSTICS | undefined;
@@ -119,16 +119,13 @@ export function createStreamLifecycle<
 
   // The SDK rejects usage with the signal's exact reason before it can deliver
   // onAbort. Do not substitute a synthetic event for the SDK's callId and steps.
-  let awaitingAbortEvent = false;
+  let abortDelivered = false;
   const rejectStream = (error: unknown): boolean => {
     if (state !== 'pending') return false;
-    if (effects.signal?.aborted && error === effects.signal.reason) {
-      awaitingAbortEvent = true;
-      if (!(error instanceof Error && error.name === 'TimeoutError')) {
-        claim('abort', { status: 'aborted', reason: error });
-        finalize(effects.logAbort);
-        return true;
-      }
+    if (effects.signal?.aborted && error === effects.signal.reason && !effects.timedOut()) {
+      claim('abort', { status: 'aborted', reason: error });
+      finalize(effects.logAbort);
+      return true;
     }
     claim('failure', {
       status: 'failed',
@@ -166,18 +163,24 @@ export function createStreamLifecycle<
       }
     },
     onAbort: async (event) => {
-      if (effects.signal?.aborted) {
-        rejectStream(effects.signal.reason);
-        if (!awaitingAbortEvent) return;
-        awaitingAbortEvent = false;
-        await callbacks.onAbort?.(event);
-        return;
-      }
+      if (abortDelivered || state === 'success') return;
+      abortDelivered = true;
       const reason =
         typeof event === 'object' && event !== null && 'reason' in event
           ? (event as { reason?: unknown }).reason
           : undefined;
-      if (!claim('abort', reason !== undefined ? { status: 'aborted', reason } : { status: 'aborted' })) return;
+
+      // The SDK also has its own deadline. It can abort without firing our signal.
+      if (effects.signal && (effects.signal.aborted || reason !== undefined)) {
+        rejectStream(reason ?? effects.signal.reason);
+      }
+
+      // A prior usage rejection owns cleanup, never delivery of the SDK event.
+      if (state !== 'pending') {
+        if (effects.signal) await callbacks.onAbort?.(event);
+        return;
+      }
+      claim('abort', reason !== undefined ? { status: 'aborted', reason } : { status: 'aborted' });
       try {
         await callbacks.onAbort?.(event);
       } finally {

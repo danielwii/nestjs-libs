@@ -1138,7 +1138,7 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     expect(sentEvents().length).toBeGreaterThanOrEqual(1);
   });
 
-  it('records a mid-stream caller cancellation once without reporting a failure to Sentry', async () => {
+  it.each(['client_cancelled', 'TimeoutError'])('logs caller abort (%s) once without Sentry', async (name) => {
     const controller = new AbortController();
     const chunk = {
       id: 'fixture',
@@ -1173,7 +1173,7 @@ describe('LLM runtime diagnostics integration with real Sentry structure and pro
     });
     for await (const token of stream.textStream) {
       expect(token).toBe('hello');
-      controller.abort('client_cancelled');
+      controller.abort(name === 'TimeoutError' ? Object.assign(new Error('stop'), { name }) : name);
     }
     const [result] = await Promise.allSettled([stream.usage]);
     expect(result.status).toBe('rejected');
