@@ -753,8 +753,8 @@ verdicts: []
 | S2.1（`modx` Schema＋Addon＋雙基線範本） | 2 | `i18n.prisma` 可空欄＋`addon.config.ts` 依賴與最低 libs 版本＋1 支雙基線 AST 棘輪範本 | 對標 `modx#28` 結構改動，多 1 支純靜態 AST 棘輪腳本（共 2 個明確產物），超過單檔 1 點、未達核心狀態機 3 點，故取 **2** | 5 模板產生與 `modx doctor`；遠端 CI 受帳單阻塞另追蹤 |
 | S2.2（`modx` Service＋T5–T9） | 3 | 重寫 `i18n.service.ts`：L1 最先、`staticCatalogKeys` 封閉集、去正則直返、`async-cache-dedupe`＋`sourceHash`＋L4 守衛 | 牽涉多層快取狀態機＋LLM 佔位符校驗＋7 類負向矩陣（a–g），高於單純結構改動（2 點），但無新基礎設施（已裝 `async-cache-dedupe`），故取 **3**（非 5） | 舊污染列零讀取與併發去重驗證；單測＋離線 mock DB/LLM |
 | **P1 小計** | **8** | **兩層契約與插件改造（≤10 點）** | **S1 (1+2=3) + S2 (2+3=5) = 8** | **無單一任務 ≥13 點** |
-| S3.1（`calo-server` 收斂＋T10） | 3 | 配套鎖版補套新版 modx 插件、150 長碼標 `deprecated`、保 `translateTemplate`、刪舊 266 行服務 | 需跨倉對齊 `CALO-SPEC-122` 並保工單模板與 150 條靜態表等價回歸（風險與回歸面高於 S4 的 2 點，但無新架構設計），故取 **3**（非 5） | 線上 DB 歷史列唯讀盤點＋Calo 產品端到端驗收 |
-| S4.1（`unee-server` 升級＋T11） | 2 | 配套升級、去中文直返與正則、保巢狀 `getMessagesByLocale`、1 NotFound／8 Validation 評估遷移 | 結構較 `calo-server` 單純且無 266 行重複自寫引擎拆除，故取 **2**（低於 S3 的 3 點、高於單檔 1 點） | 舊實作巢狀表相容與表內鍵補登範圍 |
+| S3.1（`calo-server` 收斂＋T10） | 3 | **1 + 2 = 3**：① `calo-contract` PR（**1 點**）：`infra.i18n_messages` 新增可空 `source_hash` 與 `is_manual_override` 欄＋migration SQL＋fail-safe 回填 SQL（對照 `ein/operations ec2a1250`：Prod `206/0`、STG `245/35`）；② `calo-server` PR（**2 點**）：基於 `dev` 配套鎖版 `libs@30009bec`＋`modx@ed8088d`、保留 `ErrorMessageDef`（150 長碼標 `deprecated`）與工單 `translateTemplate`、導入雙基線 AST 門禁、移除舊 266 行自寫服務、查核 `calo-admin-web` 寫入口並驗證 `T10` | 對標 S2.1（單純 schema＋門禁為 2，此處純 schema 遷移取 **1**）與 S1.2（雙層過濾與回歸測試為 **2**），合計 **3**（非 2 因跨 2 倉＋工單模板與 150 條等價回歸；非 5 因 `calo/output-designer 159f7225` 已確認零 `A2`/`A5`/`N5`/`download-messages` 風險且 `#1178` 正交） | `calo-admin-web` 寫入口尚未查證＋STG 遷移回填後核對與產品 UAT 簽收 |
+| S4.1（`unee-server` 升級＋T11） | 2 | **1 + 1 = 2**：① `unee-contract` PR（**1 點**）：`public.i18n_messages` 新增可空 `source_hash` 與 `is_manual_override` 欄＋migration SQL＋fail-safe 回填 SQL（對照 `ein/operations ec2a1250`：Prod `32/32` errors `19/19`、STG `30/32` errors `18/20`）；② `unee-server` PR（**1 點**）：基於 `origin/dev@750eb686` 配套升級 `libs`（`7b0aa103→30009bec`）＋`modx@ed8088d`、對齊 `A5`（`APP_I18N_DEFAULT_LOCALE` 與 `I18nLanguage.isEnabled`）、保留巢狀 `getMessagesByLocale` 與 `LocalOnlyGuard`、評估 9 處已定位 Oops（`voiceprint.service.ts:230`＋8 處 `Validation`）並驗證 `T11` | 對標 S1.1（純契約／小範圍升級為 **1**）；`unee/developer 59f047f0` 已確認 `open PR=0`、無 `A2` 碰撞、`getAllMessages` 僅 `controller`/`service` 讀且無 `$$`/`$&` 原文，無 266 行自寫服務拆除，故 `1 + 1 = 2`（低於 S3 的 **3**） | `A5` 設定對齊後一般訊息語言實測、9 處 Oops 遷移範圍與 STG 回填核對 |
 | **P2 小計** | **5** | **雙服務收斂與升級** | **S3 (3) + S4 (2) = 5** | **不阻塞 P1 驗收** |
 
 ## 判斷機制表
@@ -806,11 +806,11 @@ verdicts: []
    - Prisma migration SQL diff 核對：僅新增可空 `source_hash` 欄與帶預設值 `is_manual_override BOOLEAN NOT NULL DEFAULT false` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常，附冪等 fail-safe 回填 SQL（`backfillLegacyManualOverrides`）與顯式 `setManualErrorOverride` 寫入口，且 `addon.config.ts` 已宣告最低相容 `nestjs-libs` 版本與可執行雙基線棘輪腳本。
    - 以實際請求探針驗證 `registered: false` 之表外鍵（如 `errors.0x0204LIST_ITEM_TAG_STALE` 含 `Tag "Trip"`）產出結構化告警且 DB 查詢計數 `0`、LLM 呼叫計數 `0`。
    - 遠端 GitHub Actions 恢復後（待 Daniel 處置帳單），重跑 `test-templates (*)` 5 項全綠。
-3. **S3（`calo-server`）與 S4（`unee-server`）完成判準**：
-   - 核對服務鎖版檔同時升級 `nestjs-libs` 與新版 `modx` 插件；以真實雙語／gRPC／工單 `translateTemplate` 請求與產品側 UAT 簽收確認 `calo-server` 舊 266 行 `I18nService` 刪除後行為等價（`ERROR_MESSAGES` 150 長碼標 `deprecated: true` 保留）。
-   - `unee-server` 以實際呼叫確認巢狀 `getMessagesByLocale` 回應結構不變、去中文直返／正則並完成 T11。
-   - 首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`。
-   - 交付前以實際 Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資。
+3. **S3（`calo-server`）與 S4（`unee-server`）完成判準（單元測試以外之可觀測驗收）**：
+   - **資料庫遷移與回填實測**：兩份 contract PR 須附 `prisma migrate diff`（僅新增可空 `source_hash` 與帶預設值 `is_manual_override BOOLEAN NOT NULL DEFAULT false`）；合入並獲部署授權後，於 STG 唯讀副本核對回填前後計數對齊 `ein/operations ec2a1250` 基線（Calo STG `infra.i18n_messages` `245/35`、Unee STG `public.i18n_messages` `30/32`；確認 `is_ai_generated=false AND source_hash IS NULL` 舊列皆受 `is_manual_override=true` 保護），**不以單元測試替代實庫遷移驗證**。
+   - **`calo-server` 端到端與產品驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；查證 `calo-admin-web` 是否存在寫入口；在真實 HTTP／GraphQL／gRPC 與工單 `translateTemplate` 請求下確認舊 266 行 `I18nService` 移除後行為等價（`ERROR_MESSAGES` 150 長碼標 `deprecated: true` 保留），並取得 Calo 產品側 UAT 簽收。
+   - **`unee-server` 端到端與設定驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；以實際呼叫確認巢狀 `getMessagesByLocale` 與 `LocalOnlyGuard` 不破壞、`A5`（`APP_I18N_DEFAULT_LOCALE` 與 `I18nLanguage.isEnabled`）對齊後一般訊息語言正確、已去除中文直返／正則並完成 9 處 Oops 評估及 `T11`。
+   - **跨倉協作與 Prompt 檢查**：首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`；交付前以實際 Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資。
 
 ## 作者 Ready 前 `spec-review` 自檢紀錄
 
@@ -830,3 +830,4 @@ verdicts: []
   - `P2` 四庫唯讀副本盤點完成（`ein/operations ec2a1250`，`2026-12-21T22:08:12-13Z`，`$0` 僅 `SELECT`）：四庫皆缺 `source_hash`、`is_manual_override`；Unee STG（`public`）`30/32`（`errors.%` `18/20`）、Unee Prod（`public`）`32/32`（`errors.%` `19/19`）、Calo STG（`infra`）`245/35`（`errors.%` `241/29`，`zh-Hant 4`）、Calo Prod（`infra`）`206/0`（`errors.%` `206/0`）。
   - `calo/output-designer` `159f7225` 確認 `calo-server` 無 `A2`/`A5`/`N5`/`download-messages` 風險、`#1178` 與 `S3` 正交（`S3` 直接基於 `dev` 切入，保留 `ErrorMessageDef` 與 `translateTemplate`）；`unee/developer` `59f047f0` 確認 `unee-server origin/dev@750eb686`（`libs@7b0aa103`、open PR=0、`LocalOnlyGuard`、無 `A2` 碰撞、`A5` 有落差、`getAllMessages` 僅 controller/service 讀），另唯讀掃描確認 `unee` 1 處 `Oops.Block.NotFound`（`voiceprint.service.ts:230`）＋8 處 `Oops.Validation` 且無 `$$`/`$&` 錯誤原文。
   - `S3`（`calo-contract`＋`calo-server` 2 PR，經 `calo:designer` 跨塊審核並指派開發席；`calo:hygiene-dev` 已依拓撲邊界退回 `a0eaaba4`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
+  - **P2 Ready 前 `spec-review` 自檢補強（回饋 `VER-01:Q1` / `VER-07:Q1`）**：① 已於 `驗收條件` 第 3 項補齊單元測試以外的可觀測完成判準（實庫 `prisma migrate diff` 與 STG 回填前後計數對齊 `ec2a1250`、`calo-admin-web` 寫入口核查、真實 HTTP/GraphQL/gRPC/`translateTemplate`/產品 UAT 簽收、Unee `A5` 設定與 `LocalOnlyGuard` 實測、Rendered Prompt 檢查），並納入後續 Ready 前自檢必查項「**是否明列單元測試以外之實庫／端到端／UAT 驗收依據**」；② 已於 `工作量估算與推導依據` 表將 `S3` 拆為 `1 + 2 = 3`（`calo-contract` 遷移＋`calo-server` 接入回歸）及 `S4` 拆為 `1 + 1 = 2`（`unee-contract` 遷移＋`unee-server` 升級回歸），逐項引用 `ec2a1250`、`159f7225`、`59f047f0` 盤點依據。
