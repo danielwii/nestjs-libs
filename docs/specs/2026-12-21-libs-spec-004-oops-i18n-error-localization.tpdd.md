@@ -620,3 +620,27 @@ verdicts: []
 | `registry/addons/i18n/files/prisma/schema/i18n.prisma#I18nMessage` | S2 | 2 |
 | `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts#I18nService` | S2 | 2 |
 | `src/infrastructure/i18n/error-messages.ts#ERROR_MESSAGES` | S3 | 3 |
+
+## 驗收條件（單元測試以外之交付判準）
+
+除 Test Plan A 的自動化測試（T1–T10）外，各切片須通過以下可觀測交付判準方視為符合需求：
+
+1. **S1（`nestjs-libs`）**：
+   - `bun run check`、`tsc --noEmit` 與 lint 通過（零新增 `any` 與零未授權破壞性型別變更）。
+   - `nestjs-libs/architect` 完成 `II18nService`、`NON_CODE_CACHEABLE_ERROR_KEYS`、`UNKNOWN_ERROR_I18N_KEY` 與 5 服務混合版本相容性把關回覆（無未處置阻斷）。
+   - 本地真實 Nest HTTP + GraphQL Yoga（Fetch Headers）端到端請求實測：英文請求遇 `0x0401GN09` 回英文、中文請求遇未知 500 回中文、gRPC 端點 `x-oops-error-bin` 位元組完全不變、且原 Sentry 上報事件仍送達。
+2. **S2（`modx`）**：
+   - 本地建置 `modx` CLI 後對 5 個模板（`contract`、`monolith`、`nestjs-ddd`、`nestjs-full`、`grpc-service`）執行模板產生與 `modx doctor` 全數通過。
+   - Prisma schema 遷移 diff 核對：僅新增可空 `source_hash` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常。
+   - 遠端 GitHub Actions 恢復後（待 Daniel 處置帳單），重跑 `test-templates (*)` 5 項全綠。
+3. **S3（`calo-server`）與 S4（`unee-server`）**：
+   - `calo-server` 確認舊自寫 193 行 `I18nService` 已刪除、靜態 `ERROR_MESSAGES` 完整保留，並由 Calo 產品側完成端到端驗收（含 `CALO-SPEC-122` Phase 2 `zh-Hant` 銜接核對）。
+   - 首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`。
+   - 交付前以實際Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資（遵循 `ai-context-engineering`「原始碼註釋與模型可見請求分離」不變量）。
+
+## 作者 Ready 前 `spec-review` 自檢紀錄
+
+- **2026-12-21（Proposal / Design convergence 初檢）**：
+  - 已補齊「驗收條件（單元測試以外之交付判準）」（回應 `VER-01:Q1` 缺漏回饋，避免 Ready 前只列單元測試矩陣）。
+  - 已確認 `ai-context-engineering` 規範：L4 補譯 Prompt 明確拆分 Context Slot、模型可見指令與維護註釋，且要求驗收時核對真實組裝後的請求。
+  - 尚待補齊後才可送 `Ready`：`nestjs-libs/architect` 對 S1 介面與相容性的把關結論、各切片點數估算、以及 `calo-voice` 的 `GN01`/`GN02` 補掃紀錄。
