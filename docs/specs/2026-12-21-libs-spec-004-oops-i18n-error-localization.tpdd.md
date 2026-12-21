@@ -639,7 +639,7 @@ slices:
       - prisma/schema/infra/i18n.prisma
       - src/infrastructure/i18n/
       - src/common/exceptions/calo-exception.filter.ts
-    condition: "已完成四庫唯讀盤點（ein/operations ec2a1250：infra.i18n_messages Prod 206/0、STG 245/35，兩庫皆缺 source_hash 與 is_manual_override）與 calo/output-designer 159f7225 核對（無 A2/A5/N5/download-messages 風險、#1178 正交、保留 ErrorMessageDef 與 translateTemplate）。由 calo:hygiene-dev 執行。"
+    condition: "已完成四庫唯讀盤點（ein/operations ec2a1250：infra.i18n_messages Prod 206/0、STG 245/35，兩庫皆缺 source_hash 與 is_manual_override）與 calo/output-designer 159f7225 核對（無 A2/A5/N5/download-messages 風險、#1178 正交、保留 ErrorMessageDef 與 translateTemplate）。經 calo:designer（跨塊契約審核與分派）指派 calo-contract/calo-server 開發席執行。"
     depends_on: [S1, S2]
     note: "因 schema 位於 calo-contract 與實作 calo-server 分屬兩倉，拆兩支 PR：PR1 calo-contract 新增欄位與 fail-safe 回填 SQL；PR2 calo-server 基於 dev 配套鎖版（libs@30009bec、modx@ed8088d）補套新版插件、保留 ErrorMessageDef（150 長碼標 deprecated）與工單 translateTemplate，移除舊 266 行自寫服務。"
     tasks:
@@ -778,7 +778,7 @@ verdicts: []
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | 1 | Done (`main@30009bec`) | `nest/src/common/i18n.interface.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/exceptions/any-exception.filter.spec.ts` | `nestjs-libs/modx-maintainer`（介面由 `nestjs-libs/architect` 把關） | `nestjs-libs#156`（已合入） | 3 |
 | S2 | 2 | Done (`main@ed8088d`) | `registry/addons/i18n/addon.config.ts`, `registry/addons/i18n/files/prisma/schema/i18n.prisma`, `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts`, `registry/addons/i18n/files/src/common/i18n/` | `nestjs-libs/modx-maintainer` | `modx#28`（已合入，R8 依 `#c5ced143 B` 豁免） | 5 |
-| S3 | 3 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:hygiene-dev`＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 3 |
+| S3 | 3 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:designer`（跨塊分派開發席）＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 3 |
 | S4 | 4 | Ready | `unee-contract:prisma/schema/infra/i18n.prisma`, `unee-server:src/generic/i18n/`, `unee-server:src/env.ts` | `unee:developer`＋`nestjs-libs/modx-maintainer` | 跨 2 倉 2 PR（`unee-contract` 先、`unee-server` 後，`timing`） | 2 |
 
 ### Surface-Landing Index
@@ -829,4 +829,4 @@ verdicts: []
   - `P1`（8 點）全數合入 `main`：`S1` `danielwii/nestjs-libs#156 @ 30009bec7a28d26a4bcbaf270fe04de75441a057`；`S2` `danielwii/modx#28 @ ed8088d771225c31c1d96a7fb7706a42af2ace12`（`965f57f` 經 `#c5ced143 B` 豁免 R8、經 `#1000135b A` 授權 squash merge，已通知 `nestjs-libs:architect` `599e1979`）。
   - `P2` 四庫唯讀副本盤點完成（`ein/operations ec2a1250`，`2026-12-21T22:08:12-13Z`，`$0` 僅 `SELECT`）：四庫皆缺 `source_hash`、`is_manual_override`；Unee STG（`public`）`30/32`（`errors.%` `18/20`）、Unee Prod（`public`）`32/32`（`errors.%` `19/19`）、Calo STG（`infra`）`245/35`（`errors.%` `241/29`，`zh-Hant 4`）、Calo Prod（`infra`）`206/0`（`errors.%` `206/0`）。
   - `calo/output-designer` `159f7225` 確認 `calo-server` 無 `A2`/`A5`/`N5`/`download-messages` 風險、`#1178` 與 `S3` 正交（`S3` 直接基於 `dev` 切入，保留 `ErrorMessageDef` 與 `translateTemplate`）；`unee/developer` `59f047f0` 確認 `unee-server origin/dev@750eb686`（`libs@7b0aa103`、open PR=0、`LocalOnlyGuard`、無 `A2` 碰撞、`A5` 有落差、`getAllMessages` 僅 controller/service 讀），另唯讀掃描確認 `unee` 1 處 `Oops.Block.NotFound`（`voiceprint.service.ts:230`）＋8 處 `Oops.Validation` 且無 `$$`/`$&` 錯誤原文。
-  - `S3`（`calo-contract`＋`calo-server` 2 PR，交 `calo:hygiene-dev`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
+  - `S3`（`calo-contract`＋`calo-server` 2 PR，經 `calo:designer` 跨塊審核並指派開發席；`calo:hygiene-dev` 已依拓撲邊界退回 `a0eaaba4`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
