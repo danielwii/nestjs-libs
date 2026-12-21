@@ -308,6 +308,41 @@ design: |
      - 成功寫回 Prisma（upsert `i18nTranslationKey` + `i18nMessage` 並記錄 `sourceHash` 與 `isAIGenerated: true`，不覆蓋人工 `isAIGenerated: false` 列）
   ```
 
+  ### 邊界 Schema / IDL（Zod 執行期邊界與 Prisma 儲存契約，`CFT-01`）
+  ```ts
+  // nestjs-libs / modx 邊界校驗契約（示意，實作沿用倉內既有 zod 版本；Zero any）
+  import { z } from 'zod';
+
+  export const errorTranslationRequestSchema = z.object({
+    key: z.string().min(1), // 接受任意非空 errors.<combinedCode>，不做 8 位長度拒收
+    sourceMessage: z.string().min(1), // 永不允許空字串進入翻譯層
+    targetLanguage: z.string().nullish(),
+    cacheableByCode: z.boolean().optional(), // 只能額外收緊為 false
+  });
+
+  export const staticErrorCatalogEntrySchema = z.object({
+    key: z.string().min(1),
+    messages: z.record(z.string().min(1), z.string().min(1)),
+    deprecated: z.boolean().optional(),
+  });
+
+  export const i18nPluginConfigSchema = z.object({
+    defaultTargetLocale: z.string().min(1),
+    enabledLocales: z.array(z.string().min(1)).min(1),
+    staticCatalog: z.array(staticErrorCatalogEntrySchema).min(1),
+  }).refine((c) => c.enabledLocales.includes(c.defaultTargetLocale), {
+    message: 'defaultTargetLocale must be included in enabledLocales',
+  });
+  ```
+  ```prisma
+  // modx: registry/addons/i18n/files/prisma/schema/i18n.prisma（僅新增可空欄位）
+  model I18nMessage {
+    // 既有欄位、外鍵與 @@unique([key, languageCode]) 保持不變
+    sourceHash String? @map("source_hash")
+  }
+  ```
+  - **gRPC 邊界（無 Proto 變更）**：不修改 `.proto` 與 `x-oops-error-bin` metadata IDL，維持原樣透傳。
+
   ### AI Context Engineering（L4 表內缺語 LLM 補譯 Prompt 契約）
   - **觸發條件與決策**：僅在 `staticCatalogKeys.has(key) === true`、缺該目標語 L1 文案、`allowDynamicCodeCache === true`、且 L2/L3 無匹配 `sourceHash` 時觸發；模型唯一決策是「將輸入錯誤文案準確譯為指定目標語」。
   - **Context Slot 盤點**：
@@ -664,16 +699,18 @@ verdicts: []
 
 ## 工作量估算與推導依據
 
-| Slice / Task | Points | 行為變更與觸發場景 | 對標基線／推導邏輯 | 最大不確定性與驗證成本 |
+全規格初估沿用既有數字（**`P1 = 8`、`P2 = 5`，合計 `13` 點**，Fibonacci 單一透明估算；未執行雙盲估點）。
+
+| Slice / Task | Points | 改動規模與行為變更 | 對標基線與檔位推導（為何不是上一檔／下一檔） | 最大不確定性與驗證成本 |
 | --- | --- | --- | --- | --- |
-| S1.1（`libs` 契約） | 1 | `II18nService` 去 Prisma、匯出 `isCodeCacheableErrorKey` 與 `UNKNOWN_ERROR_I18N_KEY` | 單檔介面＋純函式＋私有不可變 Set，無 DB/IO | 確認 `TS2741`/`TS2339` 說明完整；`typecheck` + `typecheck:tsc` |
-| S1.2（`libs` 攔截器＋T1–T4） | 2 | Fetch Headers、未知 500 接翻譯、更新 `#156` 測試 | 對標 `nestjs-libs#156`（約 2 點），補 T2 wire 斷言與 T4 gRPC 隔離 | 保留 descriptor/ws/sync-RPC 分支；真實 HTTP/GraphQL Yoga 測試 |
-| S2.1（`modx` Schema＋Addon＋雙基線範本） | 2 | 可空 `source_hash`、`addon.config.ts` 宣告依賴與最低 libs 版本、CI 雙基線棘輪範本 | 對標 `modx#28` 結構調整＋單支 AST 棘輪檢查範本 | 5 模板產生與 `modx doctor`；遠端 CI 受帳單阻塞另追蹤 |
-| S2.2（`modx` Service＋T5–T9） | 3 | L1 最先、`staticCatalogKeys` 封閉集、去正則與直返、`async-cache-dedupe`＋`sourceHash`＋L4 守衛 | 核心狀態機＋離線故障注入＋6 場景＋(g) 表外拒收測試矩陣 | 確保舊污染列絕不讀取與佔位符守衛；單測＋mock DB/LLM |
-| **P1 小計** | **8** | **兩層契約與插件改造（≤10 點）** | **S1 (3) + S2 (5)** | **無單一任務 ≥13 點** |
-| S3.1（`calo-server` 收斂＋T10） | 3 | 配套鎖版補套新版 modx 插件、150 長碼標 `deprecated`、保 `translateTemplate`、刪舊 266 行服務 | 需與 `CALO-SPEC-122` 對齊並做雙語／gRPC／工單等價回歸 | 線上 DB 歷史列唯讀盤點＋產品驗收 |
-| S4.1（`unee-server` 升級＋T11） | 2 | 配套升級、去中文直返與正則、保巢狀 `getMessagesByLocale`、1 NotFound／8 Validation 評估遷移 | 結構較 `calo-server` 單純，需補登欲翻譯之靜態錯誤鍵 | 舊實作巢狀表相容與表內鍵補登範圍 |
-| **P2 小計** | **5** | **雙服務收斂與升級** | **S3 (3) + S4 (2)** | **不阻塞 P1 驗收** |
+| S1.1（`libs` 契約） | 1 | 單檔 `i18n.interface.ts`：去 Prisma delegate、私有 Set＋`isCodeCacheableErrorKey`、`UNKNOWN_ERROR_I18N_KEY`、`errorTranslationRequestSchema` | 單檔純型別＋4 鍵常數＋Zod 邊界，無 DB/IO；小於 PR `#156` 完整改動（2 點），故取 **1**（非 2） | `TS2741`/`TS2339` 說明完整；`typecheck` + `typecheck:tsc` |
+| S1.2（`libs` 攔截器＋T1–T4） | 2 | 2 檔（`any-exception.filter.ts`＋`.spec.ts`）：Fetch Headers、未知 500 接翻譯、更新 `#156` 斷言 | 直接對標已完成之 `nestjs-libs#156`（Fetch Headers＋測試約 **2** 點），補 T2 wire 斷言與 T4 gRPC 隔離，不到跨模組 3 點 | 保留 descriptor/ws/sync-RPC 分支；真實 HTTP/GraphQL Yoga 測試 |
+| S2.1（`modx` Schema＋Addon＋雙基線範本） | 2 | `i18n.prisma` 可空欄＋`addon.config.ts` 依賴與最低 libs 版本＋1 支雙基線 AST 棘輪範本 | 對標 `modx#28` 結構改動，多 1 支純靜態 AST 棘輪腳本（共 2 個明確產物），超過單檔 1 點、未達核心狀態機 3 點，故取 **2** | 5 模板產生與 `modx doctor`；遠端 CI 受帳單阻塞另追蹤 |
+| S2.2（`modx` Service＋T5–T9） | 3 | 重寫 `i18n.service.ts`：L1 最先、`staticCatalogKeys` 封閉集、去正則直返、`async-cache-dedupe`＋`sourceHash`＋L4 守衛 | 牽涉多層快取狀態機＋LLM 佔位符校驗＋7 類負向矩陣（a–g），高於單純結構改動（2 點），但無新基礎設施（已裝 `async-cache-dedupe`），故取 **3**（非 5） | 舊污染列零讀取與併發去重驗證；單測＋離線 mock DB/LLM |
+| **P1 小計** | **8** | **兩層契約與插件改造（≤10 點）** | **S1 (1+2=3) + S2 (2+3=5) = 8** | **無單一任務 ≥13 點** |
+| S3.1（`calo-server` 收斂＋T10） | 3 | 配套鎖版補套新版 modx 插件、150 長碼標 `deprecated`、保 `translateTemplate`、刪舊 266 行服務 | 需跨倉對齊 `CALO-SPEC-122` 並保工單模板與 150 條靜態表等價回歸（風險與回歸面高於 S4 的 2 點，但無新架構設計），故取 **3**（非 5） | 線上 DB 歷史列唯讀盤點＋Calo 產品端到端驗收 |
+| S4.1（`unee-server` 升級＋T11） | 2 | 配套升級、去中文直返與正則、保巢狀 `getMessagesByLocale`、1 NotFound／8 Validation 評估遷移 | 結構較 `calo-server` 單純且無 266 行重複自寫引擎拆除，故取 **2**（低於 S3 的 3 點、高於單檔 1 點） | 舊實作巢狀表相容與表內鍵補登範圍 |
+| **P2 小計** | **5** | **雙服務收斂與升級** | **S3 (3) + S4 (2) = 5** | **不阻塞 P1 驗收** |
 
 ## 判斷機制表
 
@@ -711,21 +748,22 @@ verdicts: []
 | `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts#I18nService` | S2 | 2 |
 | `src/infrastructure/i18n/error-messages.ts#ERROR_MESSAGES` | S3 | 3 |
 
-## 驗收條件（單元測試以外之交付判準）
+## 驗收條件（單元測試以外之完成判準，`VER-01`）
 
-除 Test Plan A 的自動化測試（T1–T11）外，各切片須通過以下可觀測交付判準方視為符合需求：
+除 Test Plan A 的自動化測試（T1–T11）與靜態語言檢查外，各切片須通過以下可觀測端到端完成判準，方可判定完成：
 
-1. **S1（`nestjs-libs`）**：
-   - `bun run typecheck`、`bun run typecheck:tsc` 與 lint 通過（零新增 `any`、零未授權破壞性型別變更，並明註移除 `II18nService.prisma` 之 `TS2741`/`TS2339` 遷移說明）。
+1. **S1（`nestjs-libs`）完成判準**：
+   - `bun run typecheck`、`bun run typecheck:tsc` 與 lint 通過（零新增 `any`、零未授權破壞性型別變更，並附移除 `II18nService.prisma` 之 `TS2741`/`TS2339` 遷移說明）。
    - `nestjs-libs/architect` 完成 R3 缺口複核放行。
-   - 本地真實 Nest HTTP + GraphQL Yoga（Fetch Headers）端到端請求實測：英文請求遇 `0x0401GN09` 回英文、中文請求遇未知 500 回中文（且 wire 欄位不變）、gRPC 端點 `x-oops-error-bin` 位元組完全不變、且原 Sentry 上報事件仍送達。
-2. **S2（`modx`）**：
-   - 本地建置 `modx` CLI 後對 5 個模板（`contract`、`monolith`、`nestjs-ddd`、`nestjs-full`、`grpc-service`）執行模板產生與 `modx doctor` 全數通過。
-   - Prisma schema 遷移 diff 核對：僅新增可空 `source_hash` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常，且驗證 `addon.config.ts` 已宣告最低相容 `nestjs-libs` 版本與雙基線棘輪範本。
+   - **真實執行期端到端驗證**：啟動本地真實 Nest HTTP + GraphQL Yoga（Fetch Headers）測試應用送出請求，實際觀測 HTTP JSON／GraphQL 回應內容：英文請求遇 `0x0401GN09` 回英文、中文請求遇未知 500 回中文（且 HTTP `500 + {statusCode,message}` 與 GraphQL `code=0x0405/httpStatus=500` 欄位不變）、gRPC 端點 `x-oops-error-bin` 位元組完全不變、且原 Sentry 上報事件與日誌紀錄仍正常產出。
+2. **S2（`modx`）完成判準**：
+   - 本地建置 `modx` CLI 後對 5 個模板（`contract`、`monolith`、`nestjs-ddd`、`nestjs-full`、`grpc-service`）實際產生專案並跑通 `modx doctor`（零錯誤）。
+   - Prisma migration SQL diff 核對：僅新增可空 `source_hash` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常，且 `addon.config.ts` 已宣告最低相容 `nestjs-libs` 版本與雙基線棘輪範本。
+   - 以實際請求探針驗證 `registered: false` 之表外鍵（如 `errors.0x0204LIST_ITEM_TAG_STALE` 含 `Tag "Trip"`）產出結構化告警且 DB 查詢計數 `0`、LLM 呼叫計數 `0`。
    - 遠端 GitHub Actions 恢復後（待 Daniel 處置帳單），重跑 `test-templates (*)` 5 項全綠。
-3. **S3（`calo-server`）與 S4（`unee-server`）**：
-   - 確認服務鎖版檔同時升級 `nestjs-libs` 與新版 `modx` 插件；以功能等價確認 `calo-server` 舊 266 行 `I18nService` 已刪除、`ERROR_MESSAGES`（150 長碼標 `deprecated: true`）與工單 `translateTemplate(work_order.result.*)` 單次插值入口完整保留，並由 Calo 產品側完成端到端驗收。
-   - `unee-server` 確認巢狀 `getMessagesByLocale` 與 T11 通過。
+3. **S3（`calo-server`）與 S4（`unee-server`）完成判準**：
+   - 核對服務鎖版檔同時升級 `nestjs-libs` 與新版 `modx` 插件；以真實雙語／gRPC／工單 `translateTemplate` 請求與產品側 UAT 簽收確認 `calo-server` 舊 266 行 `I18nService` 刪除後行為等價（`ERROR_MESSAGES` 150 長碼標 `deprecated: true` 保留）。
+   - `unee-server` 以實際呼叫確認巢狀 `getMessagesByLocale` 回應結構不變、去中文直返／正則並完成 T11。
    - 首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`。
    - 交付前以實際 Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資。
 
@@ -737,5 +775,6 @@ verdicts: []
   - **已關閉架構 #1**：導入 `staticCatalogKeys` 嚴格封閉有限集資格檢查；`isCodeCacheableErrorKey` 明確只判框架禁令不授予表外資格；更新 `T7`（表內缺語）與 `T8(g)`（`LIST_ITEM_TAG_STALE` 含 `Tag "Trip"` 與未登錄短碼即使 `true` 亦零 DB/LLM 回退）。
   - **已關閉架構 #2**：區分靜態目錄基線（150）與全倉 AST 拋錯點基線（412＝52 表內＋360 表外），更新 `R5`/`T9` 驗證「只新增表外長碼也紅」且「360 舊碼維持綠燈」。
   - **已關閉非架構 #1–#2**：`現狀事實` 全 10 列補齊可核對之 `path#keyword` / `repo:path#keyword` 錨點；更正 `14/15` 固定中文（`GN01` 取呼叫端訊息）；`T3` 例改 `errors.0x0401READ_UNAVAILABLE`；`T10` 改 `covers: [M5]` 並新增 `T11`（`covers: [M6]`/`S4`）；防串句改標 **`S1 + S2` 配套鎖版清零**；補齊單一透明初估點數（`P1 = 8`、`P2 = 5`，合計 `13` 點）與推導依據。
+  - **Stop hook 自檢補強（`VER-01:Q1` / `CFT-01:Q1` / `VER-07:Q1`）**：已自檢並回饋先前缺口——補齊 Zod 執行期邊界 Schema 與 Prisma `I18nMessage` IDL 增量定義（`CFT-01`）；將 `驗收條件` 補強為超越單元測試／語言檢查的可觀測端到端完成判準（含實際 HTTP/GraphQL/gRPC 回應、DB/LLM 零呼叫計數、5 模板 `modx doctor` 與產品 UAT 簽收）；補齊各子項（`S1.1:1, S1.2:2, S2.1:2, S2.2:3, S3.1:3, S4.1:2`）對標基線與檔位選擇理由。
   - **驗證邊界誠實聲明**：截至 R3，已執行架構席 `64da462b`/`e81e1c97` 之工廠實測、TS strict 探針、離線 Filter 探針與靜態 AST 掃描、本地樣本 `calo-ios` 掃描與 TPDD `Ready` 副本錨點驗證；**尚未執行**五倉整包建置、真實 DB/LLM 測試、線上頻率查詢或任何部署動作。
   - **尚待補齊後才可送 `Ready`**：`nestjs-libs/architect` 對 R3 之放行回執、Daniel 對 `P1=8 / P2=5` 初估點數之確認、以及 S3/S4 前線上 DB 歷史列唯讀盤點。
