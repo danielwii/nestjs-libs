@@ -3,10 +3,12 @@ import {
   ConflictException,
   HttpException,
   HttpStatus,
+  Module,
   NotFoundException,
   UnauthorizedException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { ModuleRef, NestFactory } from '@nestjs/core';
 import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host';
 import { ThrottlerException } from '@nestjs/throttler';
 
@@ -138,14 +140,27 @@ function getResponseBody(response: ReturnType<typeof createMockResponse>) {
   return response._body as { success: boolean; code?: string; message?: string; errors?: unknown };
 }
 
+function createStrictI18nApp(service: II18nService) {
+  return {
+    get: mock((token: unknown) => {
+      if (token === ModuleRef) {
+        return undefined;
+      }
+      if (token === 'I18nService') {
+        return service;
+      }
+      throw new Error(`Unexpected DI token requested: ${String(token)}`);
+    }),
+  };
+}
+
 function createI18nFilter() {
   SysEnv.I18N_EXCEPTION_ENABLED = true;
   const translateErrorMessage = mock((options: { sourceMessage: string }) => Promise.resolve(options.sourceMessage));
-  const app = {
-    get: mock(() => ({
-      translateErrorMessage,
-    })),
-  };
+  const app = createStrictI18nApp({
+    getMessagesByLocale: async () => ({}),
+    translateErrorMessage,
+  });
   return { filter: new AnyExceptionFilter(app as never), translateErrorMessage };
 }
 
@@ -730,7 +745,7 @@ describe('AnyExceptionFilter', () => {
           getMessagesByLocale: async () => ({}),
           translateErrorMessage,
         };
-        const localized = new AnyExceptionFilter({ get: () => service } as never);
+        const localized = new AnyExceptionFilter(createStrictI18nApp(service) as never);
         const request = createMockRequest({ headers: { 'x-locale': 'en' } });
         const http = createHttpHost({ request });
         await localized.catch(exception, http.host);
@@ -765,8 +780,11 @@ describe('AnyExceptionFilter', () => {
       }
     });
 
-    it('T2: 未知 500（HTTP / GraphQL）僅送固定翻譯鍵與兜底文案，失敗或空值回退安全文案且不改 wire 結構', async () => {
+    it('T2: 未知 500（HTTP / GraphQL）僅送固定翻譯鍵與兜底文案，失敗、空值或關閉開關皆回退安全文案且不改 wire 結構', async () => {
       SysEnv.I18N_EXCEPTION_ENABLED = true;
+      expect(UNKNOWN_ERROR_I18N_KEY).toBe('errors.0x0405GN99');
+      expect(UNKNOWN_ERROR_PUBLIC_MESSAGE).toBe('Internal server error');
+
       const localizedFallback = '服务暂时不可用，请稍后重试';
       const translateErrorMessage = mock(
         async (_input: Parameters<II18nService['translateErrorMessage']>[0]) => localizedFallback,
@@ -775,7 +793,7 @@ describe('AnyExceptionFilter', () => {
         getMessagesByLocale: async () => ({}),
         translateErrorMessage,
       };
-      const localized = new AnyExceptionFilter({ get: () => service } as never);
+      const localized = new AnyExceptionFilter(createStrictI18nApp(service) as never);
       const secretError = new Error('secret db password leaked');
 
       const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
@@ -796,7 +814,7 @@ describe('AnyExceptionFilter', () => {
       await expect(localized.catch(secretError, gql)).rejects.toMatchObject({
         message: localizedFallback,
         extensions: {
-          code: ErrorCodes.SYSTEM_INTERNAL_ERROR,
+          code: '0x0405',
           httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
           userMessage: localizedFallback,
         },
@@ -806,14 +824,14 @@ describe('AnyExceptionFilter', () => {
       for (const args of translateErrorMessage.mock.calls) {
         expect(args).toEqual([
           {
-            key: UNKNOWN_ERROR_I18N_KEY,
-            sourceMessage: UNKNOWN_ERROR_PUBLIC_MESSAGE,
+            key: 'errors.0x0405GN99',
+            sourceMessage: 'Internal server error',
             targetLanguage: 'zh-Hans',
           },
         ]);
       }
 
-      // 翻譯拋錯 / 回空字串 / 回純空白 → 均回退固定安全文案
+      // 翻譯拋錯 / 回空字串 / 回純空白 → HTTP 與 GraphQL 均回退固定安全文案
       for (const badImpl of [
         async () => {
           throw new Error('translator down');
@@ -821,30 +839,222 @@ describe('AnyExceptionFilter', () => {
         async () => '',
         async () => '   ',
       ]) {
-        const broken = new AnyExceptionFilter({
-          get: () => ({ getMessagesByLocale: async () => ({}), translateErrorMessage: badImpl }),
-        } as never);
+        const broken = new AnyExceptionFilter(
+          createStrictI18nApp({ getMessagesByLocale: async () => ({}), translateErrorMessage: badImpl }) as never,
+        );
         const resHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
         await broken.catch(secretError, resHttp.host);
         expect((resHttp.response as { _body: unknown })._body).toEqual({
           statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-          message: UNKNOWN_ERROR_PUBLIC_MESSAGE,
+          message: 'Internal server error',
+        });
+
+        const resGql = new ExecutionContextHost([
+          null,
+          {},
+          { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
+          {},
+        ]);
+        resGql.setType('graphql');
+        await expect(broken.catch(secretError, resGql)).rejects.toMatchObject({
+          message: 'Internal server error',
+          extensions: {
+            code: '0x0405',
+            httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
+            userMessage: 'Internal server error',
+          },
         });
       }
 
-      // 關閉開關 / 未註冊服務 → 不呼叫翻譯且回退固定安全文案
+      // 關閉翻譯開關 → HTTP 與 GraphQL 均不呼叫翻譯並回退固定安全文案（未註冊服務情境見下方真實 Nest 容器測試）
       SysEnv.I18N_EXCEPTION_ENABLED = false;
       const disabledHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
       await localized.catch(secretError, disabledHttp.host);
       expect((disabledHttp.response as { _body: unknown })._body).toEqual({
         statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-        message: UNKNOWN_ERROR_PUBLIC_MESSAGE,
+        message: 'Internal server error',
+      });
+
+      const disabledGql = new ExecutionContextHost([
+        null,
+        {},
+        { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
+        {},
+      ]);
+      disabledGql.setType('graphql');
+      await expect(localized.catch(secretError, disabledGql)).rejects.toMatchObject({
+        message: 'Internal server error',
+        extensions: {
+          code: '0x0405',
+          httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
+          userMessage: 'Internal server error',
+        },
       });
       expect(translateErrorMessage).toHaveBeenCalledTimes(2);
     });
 
-    it('T3: isCodeCacheableErrorKey 封鎖 4 個共用碼且無公開可變 Set，filter 僅收緊不拒絕存量長碼', async () => {
-      expect('NON_CODE_CACHEABLE_ERROR_KEYS' in i18nContract).toBe(false);
+    it('A1 真實 Nest 容器：開啟翻譯且未註冊 I18nService 時不退出程序並安全降級，已註冊時透過 ModuleRef 正常翻譯', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+
+      @Module({})
+      class EmptyModule {}
+
+      const emptyApp = await NestFactory.create(EmptyModule, { logger: false });
+      try {
+        const realFilter = new AnyExceptionFilter(emptyApp);
+        const secretError = new Error('boom-missing-i18n');
+
+        const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
+        await realFilter.catch(secretError, http.host);
+        expect((http.response as { _statusCode: number })._statusCode).toBe(HttpStatus.INTERNAL_SERVER_ERROR);
+        expect((http.response as { _body: unknown })._body).toEqual({
+          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+          message: 'Internal server error',
+        });
+
+        const gql = new ExecutionContextHost([
+          null,
+          {},
+          { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
+          {},
+        ]);
+        gql.setType('graphql');
+        await expect(realFilter.catch(secretError, gql)).rejects.toMatchObject({
+          message: 'Internal server error',
+          extensions: {
+            code: '0x0405',
+            httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
+            userMessage: 'Internal server error',
+          },
+        });
+
+        const oopsHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'en' } }) });
+        await realFilter.catch(Oops.Panic.Database('db down'), oopsHttp.host);
+        expect(getResponseBody(oopsHttp.response).message).toBe('系统繁忙，请稍后重试');
+      } finally {
+        await emptyApp.close();
+      }
+
+      const translateErrorMessage = mock(
+        async (_input: Parameters<II18nService['translateErrorMessage']>[0]) => '服务暂时不可用（Nest DI）',
+      );
+      @Module({
+        providers: [
+          {
+            provide: 'I18nService',
+            useValue: { getMessagesByLocale: async () => ({}), translateErrorMessage },
+          },
+        ],
+      })
+      class WithI18nModule {}
+
+      const wiredApp = await NestFactory.create(WithI18nModule, { logger: false });
+      try {
+        const wiredFilter = new AnyExceptionFilter(wiredApp);
+        const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
+        await wiredFilter.catch(new Error('boom-with-i18n'), http.host);
+        expect((http.response as { _body: unknown })._body).toEqual({
+          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+          message: '服务暂时不可用（Nest DI）',
+        });
+        expect(translateErrorMessage).toHaveBeenCalledTimes(1);
+      } finally {
+        await wiredApp.close();
+      }
+    });
+
+    it('A2 執行期 Schema 攔截：Oops.Validation 空或純空白原文不呼叫翻譯，並於 HTTP / GraphQL 安全回退', async () => {
+      const translateErrorMessage = mock(async () => 'should-not-be-called');
+      const localized = new AnyExceptionFilter(
+        createStrictI18nApp({ getMessagesByLocale: async () => ({}), translateErrorMessage }) as never,
+      );
+
+      for (const enabled of [true, false]) {
+        SysEnv.I18N_EXCEPTION_ENABLED = enabled;
+        const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
+        await localized.catch(Oops.Validation(''), http.host);
+        expect((http.response as { _body: unknown })._body).toMatchObject({
+          message: 'Internal server error',
+        });
+
+        const gql = new ExecutionContextHost([
+          null,
+          {},
+          { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
+          {},
+        ]);
+        gql.setType('graphql');
+        await expect(localized.catch(Oops.Validation('   '), gql)).rejects.toMatchObject({
+          message: 'Internal server error',
+          extensions: { userMessage: 'Internal server error' },
+        });
+      }
+      expect(translateErrorMessage).not.toHaveBeenCalled();
+    });
+
+    it('N6 翻譯降級紀錄：非法請求、空白譯文與拋錯均同時記錄 key= 與 reason=', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+      const stderrLines: string[] = [];
+      const origError = console.error;
+      const origWarn = console.warn;
+      const origLog = console.log;
+      console.error = (...args: unknown[]) => stderrLines.push(args.map(String).join(' '));
+      console.warn = (...args: unknown[]) => stderrLines.push(args.map(String).join(' '));
+      console.log = (...args: unknown[]) => stderrLines.push(args.map(String).join(' '));
+      await configure({
+        reset: true,
+        sinks: { console: getConsoleSink({ formatter: devFormatter }) },
+        loggers: [
+          { category: ['logtape', 'meta'], sinks: ['console'], lowestLevel: 'warning' },
+          { category: [], sinks: ['console'], lowestLevel: 'debug' },
+        ],
+      });
+      try {
+        const emptyFilter = new AnyExceptionFilter(
+          createStrictI18nApp({
+            getMessagesByLocale: async () => ({}),
+            translateErrorMessage: async () => '',
+          }) as never,
+        );
+        await emptyFilter.catch(
+          Oops.Validation(''),
+          createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'en' } }) }).host,
+        );
+        await emptyFilter.catch(
+          new Error('empty-translation'),
+          createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'en' } }) }).host,
+        );
+
+        const throwFilter = new AnyExceptionFilter(
+          createStrictI18nApp({
+            getMessagesByLocale: async () => ({}),
+            translateErrorMessage: async () => {
+              throw new Error('translator down');
+            },
+          }) as never,
+        );
+        await throwFilter.catch(
+          new Error('throw-translation'),
+          createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'en' } }) }).host,
+        );
+
+        const joined = Bun.stripANSI(stderrLines.join('\n'));
+        expect(joined).toContain('key=errors.0x0101GN01');
+        expect(joined).toContain('key=errors.0x0405GN99');
+        expect(joined).toContain('reason=empty');
+        expect(joined).toContain('reason=translator down');
+      } finally {
+        console.error = origError;
+        console.warn = origWarn;
+        console.log = origLog;
+        await resetLogTape();
+      }
+    });
+
+    it('T3: isCodeCacheableErrorKey 封鎖 4 個共用碼且無公開 Set（含別名），filter 僅收緊不拒絕存量長碼', async () => {
+      for (const [exportName, value] of Object.entries(i18nContract)) {
+        expect(value instanceof Set, `unexpected Set export: ${exportName}`).toBe(false);
+      }
       for (const banned of [
         'errors.0x0101GN01',
         'errors.0x0101GN02',
@@ -857,7 +1067,7 @@ describe('AnyExceptionFilter', () => {
         'errors.0x0401GN09',
         'errors.0x0106DEVICE_NAME_TAKEN',
         'errors.0x0401READ_UNAVAILABLE',
-        UNKNOWN_ERROR_I18N_KEY,
+        'errors.0x0405GN99',
       ]) {
         expect(isCodeCacheableErrorKey(allowed)).toBe(true);
       }
@@ -870,18 +1080,21 @@ describe('AnyExceptionFilter', () => {
         }).success,
       ).toBe(true);
       expect(errorTranslationRequestSchema.safeParse({ key: '', sourceMessage: 'x' }).success).toBe(false);
+      expect(errorTranslationRequestSchema.safeParse({ key: 'errors.0x0101GN01', sourceMessage: '   ' }).success).toBe(
+        false,
+      );
 
       SysEnv.I18N_EXCEPTION_ENABLED = true;
       const calls: Array<Parameters<II18nService['translateErrorMessage']>[0]> = [];
-      const localized = new AnyExceptionFilter({
-        get: () => ({
+      const localized = new AnyExceptionFilter(
+        createStrictI18nApp({
           getMessagesByLocale: async () => ({}),
           translateErrorMessage: mock(async (opts: Parameters<II18nService['translateErrorMessage']>[0]) => {
             calls.push(opts);
             return opts.sourceMessage;
           }),
-        }),
-      } as never);
+        }) as never,
+      );
       const req = createMockRequest({ headers: { 'x-locale': 'en' } });
 
       await localized.catch(Oops.Validation('音量必须在 0-100'), createHttpHost({ request: req }).host);
@@ -909,12 +1122,12 @@ describe('AnyExceptionFilter', () => {
       });
     });
 
-    it('T4: gRPC / rpc 路徑即使開啟翻譯也不呼叫 II18nService', async () => {
+    it('AnyExceptionFilter 接錯線的 sync rpc 兜底不呼叫 II18nService（正式 gRPC 隔離見 grpc-exception.filter.spec.ts T4）', async () => {
       SysEnv.I18N_EXCEPTION_ENABLED = true;
       const translateErrorMessage = mock(async () => 'translated');
-      const localized = new AnyExceptionFilter({
-        get: () => ({ getMessagesByLocale: async () => ({}), translateErrorMessage }),
-      } as never);
+      const localized = new AnyExceptionFilter(
+        createStrictI18nApp({ getMessagesByLocale: async () => ({}), translateErrorMessage }) as never,
+      );
       const rpcHost = new ExecutionContextHost([{}, {}, {}]);
       rpcHost.setType('rpc');
       const exception = new Oops({
@@ -1250,9 +1463,11 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
       const translateErrorMessage = mock(({ sourceMessage }: { sourceMessage: string }) =>
         Promise.resolve(`[translated] ${sourceMessage}`),
       );
-      const app = {
-        get: mock(() => ({ translateErrorMessage })),
-      };
+      const app = createStrictI18nApp({
+        getMessagesByLocale: async () => ({}),
+        translateErrorMessage,
+      });
+      const countI18nLookups = () => app.get.mock.calls.filter(([token]) => token === 'I18nService').length;
       const filter = new AnyExceptionFilter(app as never);
       const makeException = () =>
         new Oops({
@@ -1295,7 +1510,7 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
 
       const host2 = createHttpHost();
       await filter.catch(makeException(), host2.host);
-      expect(app.get).toHaveBeenCalledTimes(1);
+      expect(countI18nLookups()).toBe(1);
       expect(getResponseBody(host2.response).message).toBe('[translated] raw message');
 
       // 3. DB sync flips I18N_EXCEPTION_ENABLED back to 'false': immediately returns raw message without throwing or extra app.get
@@ -1305,7 +1520,7 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
 
       const host3 = createHttpHost();
       await filter.catch(makeException(), host3.host);
-      expect(app.get).toHaveBeenCalledTimes(1);
+      expect(countI18nLookups()).toBe(1);
       expect(getResponseBody(host3.response).message).toBe('raw message');
     } finally {
       SysEnv.I18N_EXCEPTION_ENABLED = savedEnabled;
@@ -1320,10 +1535,14 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
   it('degrades to raw message and caches lookup failure once when app.get throws', async () => {
     SysEnv.I18N_EXCEPTION_ENABLED = true;
     const app = {
-      get: mock(() => {
+      get: mock((token: unknown) => {
+        if (token === ModuleRef) {
+          return undefined;
+        }
         throw new Error('UnknownElementException: I18nService');
       }),
     };
+    const countI18nLookups = () => app.get.mock.calls.filter(([token]) => token === 'I18nService').length;
     const filter = new AnyExceptionFilter(app as never);
     const exception = new Oops({
       errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
@@ -1334,12 +1553,12 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
     const host1 = createHttpHost();
     await filter.catch(exception, host1.host);
     expect(getResponseBody(host1.response).message).toBe('fallback raw');
-    expect(app.get).toHaveBeenCalledTimes(1);
+    expect(countI18nLookups()).toBe(1);
 
     const host2 = createHttpHost();
     await filter.catch(exception, host2.host);
     expect(getResponseBody(host2.response).message).toBe('fallback raw');
-    expect(app.get).toHaveBeenCalledTimes(1);
+    expect(countI18nLookups()).toBe(1);
   });
 });
 

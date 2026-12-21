@@ -32,27 +32,24 @@ export function isCodeCacheableErrorKey(key: string): boolean {
  */
 export const UNKNOWN_ERROR_I18N_KEY = 'errors.0x0405GN99';
 
-/** ErrorTranslationRequest 的執行期邊界校驗 Schema。 */
+/**
+ * ErrorTranslationRequest 的唯一權威契約（Schema 與型別單一來源）。
+ * - key / sourceMessage：必填非空白字串；缺省、空字串或純空白皆拒收。
+ * - targetLanguage：可選／可空；缺省或 null 表示無可用語言信號，由翻譯服務回退 defaultTargetLocale。
+ * - cacheableByCode：可選收緊提示，僅控制 L2/L3/L4 動態補譯快取（不擋 L1 核准靜態目錄）；
+ *   缺省表示不額外收緊；false 禁止按碼動態快取；true 絕不可推翻表外拒絕或框架禁令。
+ */
 export const errorTranslationRequestSchema = z.object({
-  key: z.string().min(1),
-  sourceMessage: z.string().min(1),
+  /** 穩定錯誤鍵，接受任意非空 `errors.<combinedCode>` 或 UNKNOWN_ERROR_I18N_KEY（不做 8 位長度拒收）。 */
+  key: z.string().trim().min(1),
+  /** 呼叫點提供之非空白可展示原文（不假設為中文或英文）。 */
+  sourceMessage: z.string().trim().min(1),
+  /** 請求端語言標籤（原始 HTTP/GraphQL 標頭或 request.user.preferredLocale）。 */
   targetLanguage: z.string().nullish(),
   cacheableByCode: z.boolean().optional(),
 });
 
-export interface ErrorTranslationRequest {
-  /** 穩定錯誤鍵，接受任意非空 `errors.<combinedCode>` 或 UNKNOWN_ERROR_I18N_KEY（不做 8 位長度拒收）。 */
-  key: string;
-  /** 呼叫點提供之可展示原文（不假設為中文或英文）。 */
-  sourceMessage: string;
-  /** 請求端語言標籤（原始 HTTP/GraphQL 標頭或 request.user.preferredLocale）。 */
-  targetLanguage?: string | null;
-  /**
-   * 可選的額外收緊提示，僅控制 L2/L3/L4 動態補譯快取（不擋 L1 核准靜態目錄）。
-   * 只能收緊為 false；缺省或顯式傳 true 絕不可推翻表外鍵拒絕或 isCodeCacheableErrorKey(key) === false。
-   */
-  cacheableByCode?: boolean;
-}
+export type ErrorTranslationRequest = z.infer<typeof errorTranslationRequestSchema>;
 
 /**
  * AnyExceptionFilter 使用的翻譯接口。目錄儲存及寫入由翻譯服務負責。

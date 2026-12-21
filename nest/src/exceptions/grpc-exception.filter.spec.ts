@@ -1,15 +1,24 @@
 import { HttpException, HttpStatus, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { RpcException } from '@nestjs/microservices';
 
+import { SysEnv } from '@app/env';
+
 import { ErrorCodes } from './error-codes';
 import { GrpcExceptionFilter } from './grpc-exception.filter';
 import { Oops } from './oops';
 
 import { Metadata, status } from '@grpc/grpc-js';
-import { describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { firstValueFrom } from 'rxjs';
+import { ZodError } from 'zod';
 
 import type { ArgumentsHost } from '@nestjs/common';
+
+const ORIGINAL_I18N_EXCEPTION_ENABLED = SysEnv.I18N_EXCEPTION_ENABLED;
+
+afterEach(() => {
+  SysEnv.I18N_EXCEPTION_ENABLED = ORIGINAL_I18N_EXCEPTION_ENABLED;
+});
 
 // ==================== Test Helpers ====================
 
@@ -389,6 +398,79 @@ describe('GrpcExceptionFilter', () => {
           const parsed = JSON.parse(grpcError.details) as { httpStatus: number };
           expect(parsed.httpStatus).toBe(httpStatus);
         }
+      }
+    });
+  });
+
+  describe('T4: gRPC 協議隔離（不呼叫翻譯，契約鎖定文案與 x-oops-error-bin 原樣保留）', () => {
+    it('I18N_EXCEPTION_ENABLED=true 時，Oops 422 VALIDATION_ERROR 中英文原文與 x-oops-error-bin 逐字保留', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+      for (const userMessage of ['参数非法', 'Invalid input']) {
+        const { host, sentMetadata } = mockGrpcHost();
+        const exception = new Oops({
+          errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+          oopsCode: 'VALIDATION_ERROR',
+          userMessage,
+        });
+
+        const response = await firstValueFrom(filter.catch(exception, host));
+        expect(response).toEqual({});
+        expect(sentMetadata).toHaveLength(1);
+        const errorHeader = sentMetadata[0]!.get('x-oops-error-bin');
+        expect(errorHeader).toHaveLength(1);
+        const parsed = JSON.parse(Buffer.from(errorHeader[0] as Buffer).toString('utf-8')) as Record<string, unknown>;
+        expect(parsed).toMatchObject({
+          httpStatus: 422,
+          errorCode: '0x0101',
+          businessCode: 'VALIDATION_ERROR',
+          userMessage,
+          provider: 'test-provider',
+        });
+      }
+    });
+
+    it('I18N_EXCEPTION_ENABLED=true 時，ZodError 與 Oops.Block 400 VALIDATION_ERROR 原文未經改寫', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+
+      const zodHost = mockGrpcHost();
+      const zodError = new ZodError([
+        { code: 'custom', path: ['name'], message: '名称不能为空' },
+      ]);
+      try {
+        await firstValueFrom(filter.catch(zodError, zodHost.host));
+        expect.unreachable('expected ZodError to throw INVALID_ARGUMENT');
+      } catch (error: unknown) {
+        const grpcError = error as { code: number; details: string };
+        expect(grpcError.code).toBe(status.INVALID_ARGUMENT);
+        expect(JSON.parse(grpcError.details)).toMatchObject({
+          httpStatus: 400,
+          errorCode: '0x0101',
+          businessCode: 'VALIDATION_ERROR',
+          userMessage: '名称不能为空',
+          provider: 'test-provider',
+        });
+      }
+
+      const blockHost = mockGrpcHost();
+      const blockError = new Oops.Block({
+        httpStatus: 400,
+        errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+        oopsCode: 'VALIDATION_ERROR',
+        userMessage: 'Invalid payload',
+      });
+      try {
+        await firstValueFrom(filter.catch(blockError, blockHost.host));
+        expect.unreachable('expected Oops.Block to throw INVALID_ARGUMENT');
+      } catch (error: unknown) {
+        const grpcError = error as { code: number; details: string };
+        expect(grpcError.code).toBe(status.INVALID_ARGUMENT);
+        expect(JSON.parse(grpcError.details)).toMatchObject({
+          httpStatus: 400,
+          errorCode: '0x0101',
+          businessCode: 'VALIDATION_ERROR',
+          userMessage: 'Invalid payload',
+          provider: 'test-provider',
+        });
       }
     });
   });
