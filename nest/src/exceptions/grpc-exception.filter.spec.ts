@@ -1,15 +1,52 @@
-import { HttpException, HttpStatus, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import { RpcException } from '@nestjs/microservices';
+import {
+  Controller,
+  HttpException,
+  HttpStatus,
+  Module,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { MessagePattern, RpcException, Server } from '@nestjs/microservices';
 
+import { SysEnv } from '@app/env';
+
+import { connectGrpcMicroserviceWithBoundary } from '../boot/bootstrap';
 import { ErrorCodes } from './error-codes';
 import { GrpcExceptionFilter } from './grpc-exception.filter';
 import { Oops } from './oops';
 
 import { Metadata, status } from '@grpc/grpc-js';
-import { describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { firstValueFrom } from 'rxjs';
+import { ZodError } from 'zod';
 
+import type { II18nService } from '../common/i18n.interface';
 import type { ArgumentsHost } from '@nestjs/common';
+import type { CustomTransportStrategy } from '@nestjs/microservices';
+
+const ORIGINAL_I18N_EXCEPTION_ENABLED = SysEnv.I18N_EXCEPTION_ENABLED;
+const ORIGINAL_GRPC_SERVICE_TOKEN = process.env.GRPC_SERVICE_TOKEN;
+
+afterEach(() => {
+  SysEnv.I18N_EXCEPTION_ENABLED = ORIGINAL_I18N_EXCEPTION_ENABLED;
+  if (ORIGINAL_GRPC_SERVICE_TOKEN === undefined) delete process.env.GRPC_SERVICE_TOKEN;
+  else process.env.GRPC_SERVICE_TOKEN = ORIGINAL_GRPC_SERVICE_TOKEN;
+});
+
+class CapturingGrpcStrategy extends Server implements CustomTransportStrategy {
+  listen(callback: () => void): void {
+    callback();
+  }
+
+  close(): void {}
+
+  on(): void {}
+
+  unwrap<T>(): T {
+    throw new Error('Not implemented in test strategy');
+  }
+}
 
 // ==================== Test Helpers ====================
 
@@ -389,6 +426,171 @@ describe('GrpcExceptionFilter', () => {
           const parsed = JSON.parse(grpcError.details) as { httpStatus: number };
           expect(parsed.httpStatus).toBe(httpStatus);
         }
+      }
+    });
+  });
+
+  describe('T4: gRPC 協議隔離（不呼叫翻譯，契約鎖定文案與 x-oops-error-bin 原始位元組逐字節保留）', () => {
+    it('正式 connectGrpcMicroserviceWithBoundary 接線且容器已註冊 I18nService 時，Oops 422 VALIDATION_ERROR 零翻譯呼叫且 x-oops-error-bin 原始位元組精確相等', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+      process.env.GRPC_SERVICE_TOKEN = 't4-test-token';
+
+      const translateErrorMessage = mock(async () => 'should-never-be-called');
+      const i18nService: II18nService = {
+        getMessagesByLocale: async () => ({}),
+        translateErrorMessage,
+      };
+
+      @Controller()
+      class T4GrpcController {
+        @MessagePattern('t4.oops422')
+        oops422(data: { userMessage: string }) {
+          throw new Oops({
+            errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+            oopsCode: 'VALIDATION_ERROR',
+            userMessage: data.userMessage,
+          });
+        }
+
+        @MessagePattern('t4.block400')
+        block400(data: { userMessage: string }) {
+          throw new Oops.Block({
+            httpStatus: 400,
+            errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+            oopsCode: 'VALIDATION_ERROR',
+            userMessage: data.userMessage,
+          });
+        }
+      }
+
+      @Module({
+        controllers: [T4GrpcController],
+        providers: [{ provide: 'I18nService', useValue: i18nService }],
+      })
+      class T4GrpcModule {}
+
+      const strategy = new CapturingGrpcStrategy();
+      const app = await NestFactory.create(T4GrpcModule, { logger: false });
+      try {
+        const grpcMs = connectGrpcMicroserviceWithBoundary(app, { strategy }, 'api', 'test-provider', 'legacy');
+        await app.startAllMicroservices();
+
+        expect(app.get('I18nService')).toBe(i18nService);
+        const mountedFilters = (
+          grpcMs as unknown as { applicationConfig: { getGlobalFilters(): unknown[] } }
+        ).applicationConfig.getGlobalFilters();
+        const mountedFilter = mountedFilters.find((f) => f instanceof GrpcExceptionFilter);
+        expect(mountedFilter).toBeInstanceOf(GrpcExceptionFilter);
+
+        const oopsHandler = strategy.getHandlerByPattern('t4.oops422') as
+          | ((...args: unknown[]) => Promise<ReturnType<typeof filter.catch>>)
+          | undefined;
+        expect(oopsHandler).toBeDefined();
+
+        for (const userMessage of ['参数非法', 'Invalid input']) {
+          const sentMetadata: Metadata[] = [];
+          const requestMeta = new Metadata();
+          requestMeta.set('x-service-token', 't4-test-token');
+          const callObj = { sendMetadata: (m: Metadata) => sentMetadata.push(m) };
+
+          const result$ = await oopsHandler!({ userMessage }, requestMeta, callObj);
+          const response = await firstValueFrom(result$);
+          expect(response).toEqual({});
+          expect(sentMetadata).toHaveLength(1);
+          const errorHeader = sentMetadata[0]!.get('x-oops-error-bin');
+          expect(errorHeader).toHaveLength(1);
+
+          const expectedBytes = Buffer.from(
+            JSON.stringify({
+              httpStatus: 422,
+              errorCode: '0x0101',
+              businessCode: 'VALIDATION_ERROR',
+              userMessage,
+              provider: 'test-provider',
+            }),
+            'utf-8',
+          );
+          const actualBytes = Buffer.from(errorHeader[0] as Buffer);
+          expect(actualBytes.equals(expectedBytes)).toBe(true);
+          expect(actualBytes.toString('hex')).toBe(expectedBytes.toString('hex'));
+        }
+
+        const blockHandler = strategy.getHandlerByPattern('t4.block400') as
+          | ((...args: unknown[]) => Promise<ReturnType<typeof filter.catch>>)
+          | undefined;
+        expect(blockHandler).toBeDefined();
+        const blockMeta = new Metadata();
+        blockMeta.set('x-service-token', 't4-test-token');
+        try {
+          const blockResult$ = await blockHandler!({ userMessage: 'Invalid payload' }, blockMeta, {});
+          await firstValueFrom(blockResult$);
+          expect.unreachable('expected Oops.Block to throw INVALID_ARGUMENT');
+        } catch (error: unknown) {
+          const grpcError = error as { code: number; details: string };
+          expect(grpcError.code).toBe(status.INVALID_ARGUMENT);
+          expect(grpcError.details).toBe(
+            JSON.stringify({
+              httpStatus: 400,
+              errorCode: '0x0101',
+              businessCode: 'VALIDATION_ERROR',
+              userMessage: 'Invalid payload',
+              provider: 'test-provider',
+            }),
+          );
+        }
+
+        expect(translateErrorMessage).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('I18N_EXCEPTION_ENABLED=true 時，ZodError 與 Oops.Block 400 VALIDATION_ERROR details 字串逐字元精確相等', async () => {
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+
+      const zodHost = mockGrpcHost();
+      const zodIssues = [{ code: 'custom' as const, path: ['name'], message: '名称不能为空' }];
+      const zodError = new ZodError(zodIssues);
+      try {
+        await firstValueFrom(filter.catch(zodError, zodHost.host));
+        expect.unreachable('expected ZodError to throw INVALID_ARGUMENT');
+      } catch (error: unknown) {
+        const grpcError = error as { code: number; details: string };
+        expect(grpcError.code).toBe(status.INVALID_ARGUMENT);
+        expect(grpcError.details).toBe(
+          JSON.stringify({
+            httpStatus: 400,
+            errorCode: '0x0101',
+            businessCode: 'VALIDATION_ERROR',
+            userMessage: '名称不能为空',
+            internalDetails: JSON.stringify(zodIssues),
+            provider: 'test-provider',
+          }),
+        );
+      }
+
+      const blockHost = mockGrpcHost();
+      const blockError = new Oops.Block({
+        httpStatus: 400,
+        errorCode: ErrorCodes.CLIENT_INPUT_ERROR,
+        oopsCode: 'VALIDATION_ERROR',
+        userMessage: 'Invalid payload',
+      });
+      try {
+        await firstValueFrom(filter.catch(blockError, blockHost.host));
+        expect.unreachable('expected Oops.Block to throw INVALID_ARGUMENT');
+      } catch (error: unknown) {
+        const grpcError = error as { code: number; details: string };
+        expect(grpcError.code).toBe(status.INVALID_ARGUMENT);
+        expect(grpcError.details).toBe(
+          JSON.stringify({
+            httpStatus: 400,
+            errorCode: '0x0101',
+            businessCode: 'VALIDATION_ERROR',
+            userMessage: 'Invalid payload',
+            provider: 'test-provider',
+          }),
+        );
       }
     });
   });

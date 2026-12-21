@@ -1,7 +1,13 @@
 import { HttpStatus, NotFoundException } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { GqlExecutionContext } from '@nestjs/graphql';
 
 import { SysEnv } from '@app/env';
+import {
+  errorTranslationRequestSchema,
+  isCodeCacheableErrorKey,
+  UNKNOWN_ERROR_I18N_KEY,
+} from '@app/nest/common/i18n.interface';
 import { ApiRes } from '@app/nest/common/response';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { requestRouteForLog } from '@app/nest/interceptors/log-redaction';
@@ -227,11 +233,16 @@ export class AnyExceptionFilter implements ExceptionFilter {
       this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
-      throw new GraphQLError(UNKNOWN_ERROR_PUBLIC_MESSAGE, {
+      const publicMessage = await this.translatePublicErrorMessage(
+        UNKNOWN_ERROR_I18N_KEY,
+        UNKNOWN_ERROR_PUBLIC_MESSAGE,
+        request,
+      );
+      throw new GraphQLError(publicMessage, {
         extensions: {
           code: ErrorCodes.SYSTEM_INTERNAL_ERROR,
           httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-          userMessage: UNKNOWN_ERROR_PUBLIC_MESSAGE,
+          userMessage: publicMessage,
         },
       });
     }
@@ -312,8 +323,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // anything reaching this branch must fail closed as 500 even if a raw or
     // forged object happens to expose a numeric `status` field.
     const status = HttpStatus.INTERNAL_SERVER_ERROR;
+    const publicMessage = await this.translatePublicErrorMessage(
+      UNKNOWN_ERROR_I18N_KEY,
+      UNKNOWN_ERROR_PUBLIC_MESSAGE,
+      request,
+    );
 
-    this.respond(response, status, { statusCode: status, message: UNKNOWN_ERROR_PUBLIC_MESSAGE }, request);
+    this.respond(response, status, { statusCode: status, message: publicMessage }, request);
   }
 
   /**
@@ -508,11 +524,11 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * 延迟获取 I18nService
    *
    * 【设计意图】
-   * - NestJS 的 ExceptionsZone 会拦截异常传播，导致 try-catch 失效
-   * - app.get() 在服务不存在时会抛出 UnknownElementException，且无法被 try-catch 捕获
-   * - 在 GraphQL 上下文中，该异常会绕过异常处理器直接导致应用崩溃
-   * - 通过环境变量开关控制，默认禁用以避免崩溃风险
-   * - 异常翻译是辅助功能，失败时降级到原始消息
+   * - INestApplication.get() 經 NestJS ExceptionsZone 包裝，服務不存在時會拋 UnknownElementException
+   *   並觸發 process.exit(1)，外部 try/catch 無法接住。
+   * - 改經 Nest 內建 ModuleRef（永遠註冊）取得選用服務，讓缺席時的 UnknownElementException
+   *   能被 try/catch 安全接住並降級回 null，不影響既有 new AnyExceptionFilter(app) 簽名。
+   * - 仍保留輕量測試替身（無 ModuleRef）回退 app.get() 的兼容性。
    */
   private getI18nService(): II18nService | null {
     // Check live hot-synced switch before caching/returning so DB flips take effect in both directions.
@@ -533,7 +549,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     try {
       // 使用字符串 token 获取服务，因为我们不想直接导入具体类
       const I18nServiceToken = 'I18nService';
-      this.i18nService = this.app.get(I18nServiceToken, { strict: false });
+      this.i18nService = this.resolveOptionalI18nService(I18nServiceToken);
       this.logger.debug`#getI18nService I18nService已启用`;
       return this.i18nService;
     } catch (error) {
@@ -541,6 +557,21 @@ export class AnyExceptionFilter implements ExceptionFilter {
       this.logger.warning`#getI18nService 获取失败: ${errorMsg}`;
       return null;
     }
+  }
+
+  private resolveOptionalI18nService(token: string): II18nService {
+    let moduleRef: unknown;
+    try {
+      moduleRef = this.app?.get(ModuleRef);
+    } catch {
+      moduleRef = undefined;
+    }
+
+    if (moduleRef instanceof ModuleRef) {
+      return moduleRef.get<II18nService>(token, { strict: false });
+    }
+
+    return (this.app as INestApplication).get<II18nService>(token, { strict: false });
   }
 
   /**
@@ -552,24 +583,47 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * - 所有语言逻辑交给 i18nService.translateErrorMessage 统一处理
    */
   private async getTranslatedMessage(exception: OopsError, request?: LocaleRequestLike): Promise<string> {
+    return this.translatePublicErrorMessage(
+      `errors.${exception.getCombinedCode()}`,
+      exception.userMessage,
+      request,
+    );
+  }
+
+  private async translatePublicErrorMessage(
+    key: string,
+    sourceMessage: string,
+    request?: LocaleRequestLike,
+  ): Promise<string> {
+    const safeFallback = sourceMessage.trim().length > 0 ? sourceMessage : UNKNOWN_ERROR_PUBLIC_MESSAGE;
+    const parsed = errorTranslationRequestSchema.safeParse({
+      key,
+      sourceMessage,
+      targetLanguage: this.getLocaleFromRequest(request),
+      ...(isCodeCacheableErrorKey(key) ? {} : { cacheableByCode: false }),
+    });
+    if (!parsed.success) {
+      const reason = parsed.error.issues.map((issue) => `${issue.path.join('.') || 'root'}:${issue.message}`).join(', ');
+      this.logger.warning`#translatePublicErrorMessage 非法翻譯請求，回退安全文案 key=${key} reason=${reason}`;
+      return safeFallback;
+    }
+
     try {
       const i18nService = this.getI18nService();
       if (!i18nService) {
-        return exception.userMessage;
+        return parsed.data.sourceMessage;
       }
 
-      const locale = this.getLocaleFromRequest(request);
-
-      // 直接传给 i18nService，让它处理一切（语言解析、缓存、翻译、fallback）
-      return await i18nService.translateErrorMessage({
-        key: `errors.${exception.getCombinedCode()}`,
-        sourceMessage: exception.userMessage,
-        targetLanguage: locale, // null / 'zh-Hans' / 'en' / 任意格式
-      });
+      const translated = await i18nService.translateErrorMessage(parsed.data);
+      if (typeof translated !== 'string' || translated.trim().length === 0) {
+        this.logger.warning`#translatePublicErrorMessage 譯文為空或非法，回退原文 key=${parsed.data.key} reason=${translated === '' ? 'empty' : 'invalid_or_blank'}`;
+        return parsed.data.sourceMessage;
+      }
+      return translated;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.logger.warning`#getTranslatedMessage 翻译失败: ${reason}`;
-      return exception.userMessage;
+      this.logger.warning`#translatePublicErrorMessage 翻譯失敗，回退原文 key=${parsed.data.key} reason=${reason}`;
+      return parsed.data.sourceMessage;
     }
   }
 
@@ -589,14 +643,14 @@ export class AnyExceptionFilter implements ExceptionFilter {
       return null;
     }
 
-    const headers = request.headers ?? {};
-    const xLocale = headers['x-locale'];
+    // A locale is a single value. Preserve the identity fallback for repeated headers.
+    const xLocale = readHeader(request.headers, 'x-locale');
 
     if (typeof xLocale === 'string') {
       const trimmed = xLocale.trim();
 
       // 过滤空字符串和通配符
-      if (trimmed && trimmed !== '*') {
+      if (trimmed && trimmed !== '*' && !trimmed.includes(',')) {
         return trimmed; // 原样返回：'zh-Hans', 'zh-hans', 'en', 'zh', ...
       }
     }
