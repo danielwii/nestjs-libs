@@ -780,6 +780,34 @@ describe('AnyExceptionFilter', () => {
       }
     });
 
+    const expectExactUnknown500Http = (
+      response: ReturnType<typeof createMockResponse>,
+      expectedMessage: string,
+    ) => {
+      expect(response._statusCode).toBe(500);
+      expect(response.status).toHaveBeenCalledWith(500);
+      expect(response._body).toEqual({
+        statusCode: 500,
+        message: expectedMessage,
+      });
+    };
+
+    const expectExactUnknown500Graphql = async (promise: Promise<unknown>, expectedMessage: string) => {
+      try {
+        await promise;
+        expect.unreachable('expected GraphQLError to be thrown');
+      } catch (caught: unknown) {
+        expect(caught).toBeInstanceOf(GraphQLError);
+        const gqlErr = caught as GraphQLError;
+        expect(gqlErr.message).toBe(expectedMessage);
+        expect(gqlErr.extensions).toEqual({
+          code: '0x0405',
+          httpStatus: 500,
+          userMessage: expectedMessage,
+        });
+      }
+    };
+
     it('T2: 未知 500（HTTP / GraphQL）僅送固定翻譯鍵與兜底文案，失敗、空值或關閉開關皆回退安全文案且不改 wire 結構', async () => {
       SysEnv.I18N_EXCEPTION_ENABLED = true;
       expect(UNKNOWN_ERROR_I18N_KEY).toBe('errors.0x0405GN99');
@@ -798,11 +826,7 @@ describe('AnyExceptionFilter', () => {
 
       const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
       await localized.catch(secretError, http.host);
-      expect((http.response as { _statusCode: number })._statusCode).toBe(HttpStatus.INTERNAL_SERVER_ERROR);
-      expect((http.response as { _body: unknown })._body).toEqual({
-        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-        message: localizedFallback,
-      });
+      expectExactUnknown500Http(http.response, localizedFallback);
 
       const gql = new ExecutionContextHost([
         null,
@@ -811,14 +835,7 @@ describe('AnyExceptionFilter', () => {
         {},
       ]);
       gql.setType('graphql');
-      await expect(localized.catch(secretError, gql)).rejects.toMatchObject({
-        message: localizedFallback,
-        extensions: {
-          code: '0x0405',
-          httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-          userMessage: localizedFallback,
-        },
-      });
+      await expectExactUnknown500Graphql(localized.catch(secretError, gql) as Promise<unknown>, localizedFallback);
 
       expect(translateErrorMessage).toHaveBeenCalledTimes(2);
       for (const args of translateErrorMessage.mock.calls) {
@@ -844,10 +861,7 @@ describe('AnyExceptionFilter', () => {
         );
         const resHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
         await broken.catch(secretError, resHttp.host);
-        expect((resHttp.response as { _body: unknown })._body).toEqual({
-          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-          message: 'Internal server error',
-        });
+        expectExactUnknown500Http(resHttp.response, 'Internal server error');
 
         const resGql = new ExecutionContextHost([
           null,
@@ -856,24 +870,14 @@ describe('AnyExceptionFilter', () => {
           {},
         ]);
         resGql.setType('graphql');
-        await expect(broken.catch(secretError, resGql)).rejects.toMatchObject({
-          message: 'Internal server error',
-          extensions: {
-            code: '0x0405',
-            httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-            userMessage: 'Internal server error',
-          },
-        });
+        await expectExactUnknown500Graphql(broken.catch(secretError, resGql) as Promise<unknown>, 'Internal server error');
       }
 
       // 關閉翻譯開關 → HTTP 與 GraphQL 均不呼叫翻譯並回退固定安全文案（未註冊服務情境見下方真實 Nest 容器測試）
       SysEnv.I18N_EXCEPTION_ENABLED = false;
       const disabledHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
       await localized.catch(secretError, disabledHttp.host);
-      expect((disabledHttp.response as { _body: unknown })._body).toEqual({
-        statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-        message: 'Internal server error',
-      });
+      expectExactUnknown500Http(disabledHttp.response, 'Internal server error');
 
       const disabledGql = new ExecutionContextHost([
         null,
@@ -882,14 +886,10 @@ describe('AnyExceptionFilter', () => {
         {},
       ]);
       disabledGql.setType('graphql');
-      await expect(localized.catch(secretError, disabledGql)).rejects.toMatchObject({
-        message: 'Internal server error',
-        extensions: {
-          code: '0x0405',
-          httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-          userMessage: 'Internal server error',
-        },
-      });
+      await expectExactUnknown500Graphql(
+        localized.catch(secretError, disabledGql) as Promise<unknown>,
+        'Internal server error',
+      );
       expect(translateErrorMessage).toHaveBeenCalledTimes(2);
     });
 
@@ -906,11 +906,7 @@ describe('AnyExceptionFilter', () => {
 
         const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
         await realFilter.catch(secretError, http.host);
-        expect((http.response as { _statusCode: number })._statusCode).toBe(HttpStatus.INTERNAL_SERVER_ERROR);
-        expect((http.response as { _body: unknown })._body).toEqual({
-          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-          message: 'Internal server error',
-        });
+        expectExactUnknown500Http(http.response, 'Internal server error');
 
         const gql = new ExecutionContextHost([
           null,
@@ -919,14 +915,10 @@ describe('AnyExceptionFilter', () => {
           {},
         ]);
         gql.setType('graphql');
-        await expect(realFilter.catch(secretError, gql)).rejects.toMatchObject({
-          message: 'Internal server error',
-          extensions: {
-            code: '0x0405',
-            httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-            userMessage: 'Internal server error',
-          },
-        });
+        await expectExactUnknown500Graphql(
+          realFilter.catch(secretError, gql) as Promise<unknown>,
+          'Internal server error',
+        );
 
         const oopsHttp = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'en' } }) });
         await realFilter.catch(Oops.Panic.Database('db down'), oopsHttp.host);
@@ -953,11 +945,20 @@ describe('AnyExceptionFilter', () => {
         const wiredFilter = new AnyExceptionFilter(wiredApp);
         const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
         await wiredFilter.catch(new Error('boom-with-i18n'), http.host);
-        expect((http.response as { _body: unknown })._body).toEqual({
-          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-          message: '服务暂时不可用（Nest DI）',
-        });
-        expect(translateErrorMessage).toHaveBeenCalledTimes(1);
+        expectExactUnknown500Http(http.response, '服务暂时不可用（Nest DI）');
+
+        const gql = new ExecutionContextHost([
+          null,
+          {},
+          { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
+          {},
+        ]);
+        gql.setType('graphql');
+        await expectExactUnknown500Graphql(
+          wiredFilter.catch(new Error('boom-with-i18n'), gql) as Promise<unknown>,
+          '服务暂时不可用（Nest DI）',
+        );
+        expect(translateErrorMessage).toHaveBeenCalledTimes(2);
       } finally {
         await wiredApp.close();
       }
