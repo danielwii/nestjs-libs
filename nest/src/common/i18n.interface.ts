@@ -1,19 +1,73 @@
-/** AnyExceptionFilter 使用的翻译接口。目录存储及写入由翻译服务负责。 */
-export interface II18nService {
-  /** 服务错误文案的源语言，与默认显示语言、请求语言相互独立。旧实现可在内部声明。 */
-  readonly errorSourceLocale?: string;
+import { z } from 'zod';
 
+/**
+ * 私有不可變之「禁止按錯誤碼讀寫動態快取」鍵清單（不對外匯出可變 Set，消除雙頭權威）。
+ * 涵蓋同碼異文共用鍵：
+ * - errors.0x0101GN01 (Oops.Validation)
+ * - errors.0x0101GN02 (Oops.Block.NotFound)
+ * - errors.0x0101VALIDATION_ERROR (gRPC 歷史校驗碼)
+ * - errors.0x0305AI04 (oops.ts: length / content-filter / error 同碼異文)
+ */
+const NON_CODE_CACHEABLE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  'errors.0x0101GN01',
+  'errors.0x0101GN02',
+  'errors.0x0101VALIDATION_ERROR',
+  'errors.0x0305AI04',
+]);
+
+/**
+ * 單一權威純判斷函式：某錯誤鍵是否未被框架禁止按單一錯誤碼讀寫 L2/L3/L4 動態翻譯快取。
+ * 注意：
+ * 1) 本函式只判「框架是否禁止」，絕不授予表外未知鍵補譯資格（服務端仍必須先過 staticCatalogKeys.has(key)）。
+ * 2) 僅控制 L2/L3/L4 動態快取／併發合併／LLM 補譯與寫庫，絕不阻擋 L1 已核准靜態目錄查詢。
+ */
+export function isCodeCacheableErrorKey(key: string): boolean {
+  return !NON_CODE_CACHEABLE_ERROR_KEYS.has(key);
+}
+
+/**
+ * 系統未知 500 錯誤兜底之內部穩定翻譯鍵（對應 UNKNOWN_ERROR_PUBLIC_MESSAGE）。
+ * 僅作翻譯鍵使用，非新增 wire code（HTTP 保持 500 + { statusCode, message }，
+ * GraphQL 保持 code=0x0405 / httpStatus=500）。
+ */
+export const UNKNOWN_ERROR_I18N_KEY = 'errors.0x0405GN99';
+
+/** ErrorTranslationRequest 的執行期邊界校驗 Schema。 */
+export const errorTranslationRequestSchema = z.object({
+  key: z.string().min(1),
+  sourceMessage: z.string().min(1),
+  targetLanguage: z.string().nullish(),
+  cacheableByCode: z.boolean().optional(),
+});
+
+export interface ErrorTranslationRequest {
+  /** 穩定錯誤鍵，接受任意非空 `errors.<combinedCode>` 或 UNKNOWN_ERROR_I18N_KEY（不做 8 位長度拒收）。 */
+  key: string;
+  /** 呼叫點提供之可展示原文（不假設為中文或英文）。 */
+  sourceMessage: string;
+  /** 請求端語言標籤（原始 HTTP/GraphQL 標頭或 request.user.preferredLocale）。 */
+  targetLanguage?: string | null;
+  /**
+   * 可選的額外收緊提示，僅控制 L2/L3/L4 動態補譯快取（不擋 L1 核准靜態目錄）。
+   * 只能收緊為 false；缺省或顯式傳 true 絕不可推翻表外鍵拒絕或 isCodeCacheableErrorKey(key) === false。
+   */
+  cacheableByCode?: boolean;
+}
+
+/**
+ * AnyExceptionFilter 使用的翻譯接口。目錄儲存及寫入由翻譯服務負責。
+ * 遷移說明：已移除 Prisma delegate 要求（反向賦值 TS2741、讀 .prisma TS2339；五倉已核無讀者）。
+ */
+export interface II18nService {
+  /**
+   * 讀取指定目標語之訊息結構。
+   * 注意：不承諾所有既有舊實作皆為平面表（例：unee-server 回傳巢狀物件）。
+   */
   getMessagesByLocale(locale: string): Promise<Record<string, unknown>>;
 
   /**
-   * key 是稳定的错误键（如 errors.0x0401GN09），sourceMessage 是可直接展示的原文。
-   * 服务负责解析 targetLanguage（缺省时用默认显示语言）、查目录和翻译。
-   * 框架通用错误可能有不同语言的原文，存在产品目录时优先使用对应文案。
-   * 翻译失败则返回原文。
+   * 無源語假設、無直返捷徑之錯誤文案翻譯主入口。
+   * 任何異常（DB 斷線、LLM 失敗、逾時）皆 fail-soft 回傳 sourceMessage，絕不二次拋錯。
    */
-  translateErrorMessage(options: {
-    key: string;
-    sourceMessage: string;
-    targetLanguage?: string | null;
-  }): Promise<string>;
+  translateErrorMessage(options: ErrorTranslationRequest): Promise<string>;
 }

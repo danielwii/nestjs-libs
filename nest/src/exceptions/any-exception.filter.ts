@@ -2,6 +2,7 @@ import { HttpStatus, NotFoundException } from '@nestjs/common';
 import { GqlExecutionContext } from '@nestjs/graphql';
 
 import { SysEnv } from '@app/env';
+import { isCodeCacheableErrorKey, UNKNOWN_ERROR_I18N_KEY } from '@app/nest/common/i18n.interface';
 import { ApiRes } from '@app/nest/common/response';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { requestRouteForLog } from '@app/nest/interceptors/log-redaction';
@@ -20,7 +21,7 @@ import { throwError } from 'rxjs';
 
 import type { IdentityRequest } from '../types/identity.interface';
 import type { HttpErrorDescriptor } from './error-descriptor';
-import type { II18nService } from '@app/nest/common/i18n.interface';
+import type { ErrorTranslationRequest, II18nService } from '@app/nest/common/i18n.interface';
 import type { ArgumentsHost, ExceptionFilter, ExecutionContext, INestApplication } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Observable } from 'rxjs';
@@ -227,11 +228,16 @@ export class AnyExceptionFilter implements ExceptionFilter {
       this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
-      throw new GraphQLError(UNKNOWN_ERROR_PUBLIC_MESSAGE, {
+      const publicMessage = await this.translatePublicErrorMessage(
+        UNKNOWN_ERROR_I18N_KEY,
+        UNKNOWN_ERROR_PUBLIC_MESSAGE,
+        request,
+      );
+      throw new GraphQLError(publicMessage, {
         extensions: {
           code: ErrorCodes.SYSTEM_INTERNAL_ERROR,
           httpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
-          userMessage: UNKNOWN_ERROR_PUBLIC_MESSAGE,
+          userMessage: publicMessage,
         },
       });
     }
@@ -312,8 +318,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // anything reaching this branch must fail closed as 500 even if a raw or
     // forged object happens to expose a numeric `status` field.
     const status = HttpStatus.INTERNAL_SERVER_ERROR;
+    const publicMessage = await this.translatePublicErrorMessage(
+      UNKNOWN_ERROR_I18N_KEY,
+      UNKNOWN_ERROR_PUBLIC_MESSAGE,
+      request,
+    );
 
-    this.respond(response, status, { statusCode: status, message: UNKNOWN_ERROR_PUBLIC_MESSAGE }, request);
+    this.respond(response, status, { statusCode: status, message: publicMessage }, request);
   }
 
   /**
@@ -552,24 +563,42 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * - 所有语言逻辑交给 i18nService.translateErrorMessage 统一处理
    */
   private async getTranslatedMessage(exception: OopsError, request?: LocaleRequestLike): Promise<string> {
+    return this.translatePublicErrorMessage(
+      `errors.${exception.getCombinedCode()}`,
+      exception.userMessage,
+      request,
+    );
+  }
+
+  private async translatePublicErrorMessage(
+    key: string,
+    sourceMessage: string,
+    request?: LocaleRequestLike,
+  ): Promise<string> {
     try {
       const i18nService = this.getI18nService();
       if (!i18nService) {
-        return exception.userMessage;
+        return sourceMessage;
       }
 
       const locale = this.getLocaleFromRequest(request);
+      const options: ErrorTranslationRequest = {
+        key,
+        sourceMessage,
+        targetLanguage: locale,
+        ...(isCodeCacheableErrorKey(key) ? {} : { cacheableByCode: false }),
+      };
 
-      // 直接传给 i18nService，让它处理一切（语言解析、缓存、翻译、fallback）
-      return await i18nService.translateErrorMessage({
-        key: `errors.${exception.getCombinedCode()}`,
-        sourceMessage: exception.userMessage,
-        targetLanguage: locale, // null / 'zh-Hans' / 'en' / 任意格式
-      });
+      const translated = await i18nService.translateErrorMessage(options);
+      if (typeof translated !== 'string' || translated.trim().length === 0) {
+        this.logger.warning`#translatePublicErrorMessage 译文为空或非法，回退原文 key=${key}`;
+        return sourceMessage;
+      }
+      return translated;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.logger.warning`#getTranslatedMessage 翻译失败: ${reason}`;
-      return exception.userMessage;
+      this.logger.warning`#translatePublicErrorMessage 翻译失败: ${reason}`;
+      return sourceMessage;
     }
   }
 
