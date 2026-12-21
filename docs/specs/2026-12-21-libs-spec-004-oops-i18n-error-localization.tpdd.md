@@ -57,6 +57,30 @@ decisions:
     kind: cited
     source: "inbound:bb624cc3-a55a-47fb-993d-4d663691e7db + inbound:5ec38b6a-2496-4701-8681-693cdc025eaa (維持 libs 契約層與 modx 插件層分工，沿用 modx 收斂)"
     decided_by: Daniel
+  - id: "#0447c41f"
+    kind: cited
+    source: "card #0447c41f A / inbound:e6047e3b-e77b-4fa4-ba86-f33c21a2e425 (modx#28 R1：新增 isManualOverride 與全修)"
+    decided_by: Daniel
+  - id: "#38c68609"
+    kind: cited
+    source: "card #38c68609 A / inbound:fee7a81c-84dc-4bc8-9d83-a22c856cfef6 (modx#28 R2：同步規格＋fail-safe 回填 SQL＋setManualErrorOverride)"
+    decided_by: Daniel
+  - id: "#5d4f179f"
+    kind: cited
+    source: "card #5d4f179f A / inbound:97fb0564-2d8d-496d-8b9f-54017058349b (modx#28 R3：修 3 根因送 R4)"
+    decided_by: Daniel
+  - id: "#69450be7"
+    kind: cited
+    source: "card #69450be7 A / inbound:58099bc1-f543-4cc2-ae17-81c9d8174b4a (modx#28 R6：修 N1/N2/N10 送 R7)"
+    decided_by: Daniel
+  - id: "#c5ced143"
+    kind: cited
+    source: "card #c5ced143 B / inbound:45244594-cf12-413a-bbfc-82a80aa46e71 (modx#28 R7：修 3 小點豁免 R8)"
+    decided_by: Daniel
+  - id: "#1000135b"
+    kind: cited
+    source: "card #1000135b A / inbound:b2273bb3-adea-42e3-aae3-5025b6fd0935 (授權 squash merge modx#28 @ 965f57f 並進 P2 唯讀盤點)"
+    decided_by: Daniel
 
 problem:
   goal: "任何導入 nestjs-libs（Oops 錯誤架構）與 modx i18n 插件的服務，只需宣告沒傳語言時的預設目標語（defaultTargetLocale）與自己的靜態雙語錯誤表（staticCatalog 即為嚴格封閉有限集唯一權威），即可在 HTTP／GraphQL 出口將所有已登錄錯誤碼無源語假設地正確顯示為目標語；完全未登錄之未知鍵零 DB／零 LLM 原樣安全回退；內部錯誤照常打日誌與進 Sentry，gRPC 內部契約不受影響。"
@@ -588,8 +612,8 @@ slices:
     depends_on: []
     note: "承接並擴展 PR #156，保留 Fetch Headers、去除 Prisma 耦合、匯出 isCodeCacheableErrorKey 與 UNKNOWN_ERROR_I18N_KEY"
     tasks:
-      - { id: S1.1, text: "更新 II18nService、私有不可變清單＋isCodeCacheableErrorKey 與 UNKNOWN_ERROR_I18N_KEY（僅翻譯鍵）", requirements: [R1, R2, R5], points: 1, done: false }
-      - { id: S1.2, text: "更新 AnyExceptionFilter 與 #156 any-exception.filter.spec.ts:718-720,745-751，補齊 T1-T4 測試", requirements: [R4, R5, R6], points: 2, done: false }
+      - { id: S1.1, text: "更新 II18nService、私有不可變清單＋isCodeCacheableErrorKey 與 UNKNOWN_ERROR_I18N_KEY（僅翻譯鍵）", requirements: [R1, R2, R5], points: 1, done: true }
+      - { id: S1.2, text: "更新 AnyExceptionFilter 與 #156 any-exception.filter.spec.ts:718-720,745-751，補齊 T1-T4 測試", requirements: [R4, R5, R6], points: 2, done: true }
   - id: S2
     phase: P1
     kind: core
@@ -604,33 +628,36 @@ slices:
     depends_on: [S1]
     note: "承接並重構 modx PR #28（移除 error-source.ts 單一源語設計）；宣告最低相容 libs 版本與雙基線棘輪範本"
     tasks:
-      - { id: S2.1, text: "i18n.prisma 新增可空 source_hash 與 is_manual_override（含 fail-safe 回填 SQL）與 addon.config.ts 宣告依賴 + 最低 libs 版本 + 靜態目錄／可執行 AST 雙基線棘輪腳本", requirements: [R2, R3, R5], points: 2, done: false }
-      - { id: S2.2, text: "重寫 I18nService（L1 最先→staticCatalogKeys 封閉集→禁動態快取守衛→L2/L3/L4＋isManualOverride 保護與 setManualErrorOverride）與 T5-T9 測試", requirements: [R1, R3, R5, R6], points: 3, done: false }
+      - { id: S2.1, text: "i18n.prisma 新增可空 source_hash 與 is_manual_override（含 fail-safe 回填 SQL）與 addon.config.ts 宣告依賴 + 最低 libs 版本 + 靜態目錄／可執行 AST 雙基線棘輪腳本", requirements: [R2, R3, R5], points: 2, done: true }
+      - { id: S2.2, text: "重寫 I18nService（L1 最先→staticCatalogKeys 封閉集→禁動態快取守衛→L2/L3/L4＋isManualOverride 保護與 setManualErrorOverride）與 T5-T9 測試", requirements: [R1, R3, R5, R6], points: 3, done: true }
   - id: S3
     phase: P2
     kind: core
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
+      - prisma/schema/infra/i18n.prisma
       - src/infrastructure/i18n/
       - src/common/exceptions/calo-exception.filter.ts
-    condition: "待 S1+S2 準備就緒且與 calo/output-designer（CALO-SPEC-122 S0/Phase 2）對齊後開工；配套鎖版升級並需產品驗收"
+    condition: "已完成四庫唯讀盤點（ein/operations ec2a1250：infra.i18n_messages Prod 206/0、STG 245/35，兩庫皆缺 source_hash 與 is_manual_override）與 calo/output-designer 159f7225 核對（無 A2/A5/N5/download-messages 風險、#1178 正交、保留 ErrorMessageDef 與 translateTemplate）。由 calo:hygiene-dev 執行。"
     depends_on: [S1, S2]
-    note: "calo-server 配套鎖版補套 modx 插件、保留 translateTemplate 與 deprecated 存量長碼，驗證等價後移除舊 266 行自寫服務"
+    note: "因 schema 位於 calo-contract 與實作 calo-server 分屬兩倉，拆兩支 PR：PR1 calo-contract 新增欄位與 fail-safe 回填 SQL；PR2 calo-server 基於 dev 配套鎖版（libs@30009bec、modx@ed8088d）補套新版插件、保留 ErrorMessageDef（150 長碼標 deprecated）與工單 translateTemplate，移除舊 266 行自寫服務。"
     tasks:
-      - { id: S3.1, text: "calo-server 配套接入新版 libs＋modx 插件、遷移靜態 ERROR_MESSAGES（150 長碼標 deprecated）並驗證 T10", requirements: [R7], points: 3, done: false }
+      - { id: S3.1, text: "calo-contract 遷移 PR＋calo-server 配套接入新版 libs＋modx 插件、遷移靜態 ERROR_MESSAGES（150 長碼標 deprecated）、保留 translateTemplate 並驗證 T10", requirements: [R7], points: 3, done: false }
   - id: S4
     phase: P2
     kind: debt
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
+      - prisma/schema/infra/i18n.prisma
       - src/generic/i18n/
-    condition: "待 S1+S2 穩定並與 unee/developer 對齊配套升級窗口；不阻塞 P1 驗收"
+      - src/env.ts
+    condition: "已完成四庫唯讀盤點（ein/operations ec2a1250：public.i18n_messages Prod 32/32 errors 19/19、STG 30/32 errors 18/20，兩庫皆缺兩欄）與 unee/developer 59f047f0 核對（origin/dev@750eb686、libs@7b0aa103 差 1 commit、open PR=0、LocalOnlyGuard、A2 無衝突、A5 有落差、getAllMessages 僅 controller/service 讀）。由 unee:developer 執行。"
     depends_on: [S1, S2]
-    note: "unee-server 配套升級，保留巢狀 getMessagesByLocale 並評估遷移 AST 實掃 1 處 NotFound 與 8 處 Validation"
+    note: "因 schema 位於 unee-contract 與實作 unee-server 分屬兩倉，拆兩支 PR：PR1 unee-contract 新增欄位與 fail-safe 回填 SQL；PR2 unee-server 基於 origin/dev@750eb686 配套升級、對齊 A5（APP_I18N_DEFAULT_LOCALE 與 I18nLanguage.isEnabled）、保留巢狀 getMessagesByLocale、補登欲翻譯鍵，並評估遷移已定位之 1 處 NotFound（voiceprint.service.ts:230）與 8 處 Validation。"
     tasks:
-      - { id: S4.1, text: "unee-server 配套升級新版 libs＋modx 插件、補登欲翻譯鍵並驗證 T11（含 GN01/GN02 遷移評估）", requirements: [R7], points: 2, done: false }
+      - { id: S4.1, text: "unee-contract 遷移 PR＋unee-server 配套升級新版 libs＋modx 插件、對齊 A5、補登欲翻譯鍵並驗證 T11（含 9 處 GN01/GN02 遷移評估）", requirements: [R7], points: 2, done: false }
 
 destinations:
   - item: "modx PR #28 遠端 Actions run 50672627238 帳單／額度阻塞（需 Daniel 於 GitHub Billing & plans 處理）"
@@ -655,7 +682,7 @@ verdicts: []
 
 # LIBS-SPEC-004 · Oops 錯誤多語言兩層契約與 modx i18n 插件重構：無源語假設、有限錯誤碼集合、靜態目錄優先與內容指紋快取
 
-狀態：**Ready（`P1`：`S1`、`S2` 已就緒；`P2`：`S3`、`S4` 維持 `Design convergence`）**。已獲 `nestjs-libs/architect` 三輪設計把關通過（`5e011910` @ `b454c35`，見下方自檢紀錄；因對端回執採自然語句而非正式 `PASS` token，`verdicts:` 依 `judge_stage.py` 誠實保持空陣列），並獲 Daniel 於 `#d84ff4f6` 選 **A** 核准全案 13 點（P1 8＋P2 5，先做底座後接兩產品）。依 `ADR-0081 rule 1` 免額外規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。本文件不授權合併、發布或部署。
+狀態：**Ready（`P1`：`S1`、`S2` 已完成合併 `8/8`；`P2`：`S3`、`S4` 已完成四庫唯讀盤點並推進至 `Ready`）**。`P1` 已合入主幹（`nestjs-libs#156 @ 30009bec`、`modx#28 @ ed8088d`）；`P2`（5 點）已獲 Daniel `#d84ff4f6 A` 核准、完成 `ein/operations ec2a1250` 四庫唯讀盤點與兩倉核對（`calo/output-designer 159f7225`、`unee/developer 59f047f0`）。依 `ADR-0081 rule 1` 免額外規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。本文件不授權合併、發布或部署。
 
 ## 現狀事實
 
@@ -749,10 +776,10 @@ verdicts: []
 
 | Slice | Order | Stage | Impl Paths | Owner | PR & Merge Mode | Points |
 | --- | --- | --- | --- | --- | --- | --- |
-| S1 | 1 | Design convergence | `nest/src/common/i18n.interface.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/exceptions/any-exception.filter.spec.ts` | `nestjs-libs/modx-maintainer`（介面由 `nestjs-libs/architect` 把關） | 承接 `nestjs-libs#156`（`timing`） | 3 |
-| S2 | 2 | Design convergence | `registry/addons/i18n/addon.config.ts`, `registry/addons/i18n/files/prisma/schema/i18n.prisma`, `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts`, `registry/addons/i18n/files/src/common/i18n/` | `nestjs-libs/modx-maintainer` | 承接 `modx#28`（`timing`） | 5 |
-| S3 | 3 | Design convergence | `src/infrastructure/i18n/`, `src/common/exceptions/calo-exception.filter.ts` | `nestjs-libs/modx-maintainer`＋Calo 產品驗收 | 新 PR（`timing`） | 3 |
-| S4 | 4 | Design convergence | `src/generic/i18n/` | `nestjs-libs/modx-maintainer`＋`unee/developer` | 新 PR（`timing`） | 2 |
+| S1 | 1 | Done (`main@30009bec`) | `nest/src/common/i18n.interface.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/exceptions/any-exception.filter.spec.ts` | `nestjs-libs/modx-maintainer`（介面由 `nestjs-libs/architect` 把關） | `nestjs-libs#156`（已合入） | 3 |
+| S2 | 2 | Done (`main@ed8088d`) | `registry/addons/i18n/addon.config.ts`, `registry/addons/i18n/files/prisma/schema/i18n.prisma`, `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts`, `registry/addons/i18n/files/src/common/i18n/` | `nestjs-libs/modx-maintainer` | `modx#28`（已合入，R8 依 `#c5ced143 B` 豁免） | 5 |
+| S3 | 3 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:hygiene-dev`＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 3 |
+| S4 | 4 | Ready | `unee-contract:prisma/schema/infra/i18n.prisma`, `unee-server:src/generic/i18n/`, `unee-server:src/env.ts` | `unee:developer`＋`nestjs-libs/modx-maintainer` | 跨 2 倉 2 PR（`unee-contract` 先、`unee-server` 後，`timing`） | 2 |
 
 ### Surface-Landing Index
 
@@ -798,3 +825,8 @@ verdicts: []
   - **尚待補齊後才可送 `Ready`**：已於 2026-12-22 獲 `nestjs-libs/architect` R3 複核放行（`5e011910`）與 Daniel `#d84ff4f6 A` 核准全案 13 點，`P1`（`S1`、`S2`）已推進至 `Ready`；`S3`/`S4` 維持 `Design convergence` 待進入 `P2` 前完成線上 DB 歷史列唯讀盤點。
 - **2026-12-22（`Ready` 推進紀錄 · `#d84ff4f6 A`）**：依 `ADR-0081 rule 1` 與架構席三輪真實探針把關通過（`5e011910` @ `b454c35`，`S2` 啟動校驗非阻擋提醒已同步寫入 `i18nPluginConfigSchema`），推進 `P1`（`S1`、`S2`）至 `Ready`；免額外重跑規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。
 - **2026-12-22（S2 R1/R2 審查同步修訂 · `#0447c41f A` / `#38c68609 A`）**：依 `modx#28` R1（`#issuecomment-7923787726`）與 R2（`#issuecomment-7924433233`）及 Daniel 拍板，同步寫入 `i18n_messages.is_manual_override BOOLEAN NOT NULL DEFAULT false`、fail-safe 升級回填 SQL（`is_ai_generated=false AND source_hash IS NULL` → `is_manual_override=true`）與 `setManualErrorOverride` 顯式寫入口（不擴 13 點預算），並對齊目錄／請求單一 BCP-47 正規化、AST 雙基線防漏與基線防增門禁、及復用 `ts.sys.readDirectory`＋FormatJS `isStructurallySame`。
+- **2026-12-22（P1 合併完成 & P2 `Ready` 收斂紀錄 · `#1000135b A` / `ec2a1250`）**：
+  - `P1`（8 點）全數合入 `main`：`S1` `danielwii/nestjs-libs#156 @ 30009bec7a28d26a4bcbaf270fe04de75441a057`；`S2` `danielwii/modx#28 @ ed8088d771225c31c1d96a7fb7706a42af2ace12`（`965f57f` 經 `#c5ced143 B` 豁免 R8、經 `#1000135b A` 授權 squash merge，已通知 `nestjs-libs:architect` `599e1979`）。
+  - `P2` 四庫唯讀副本盤點完成（`ein/operations ec2a1250`，`2026-12-21T22:08:12-13Z`，`$0` 僅 `SELECT`）：四庫皆缺 `source_hash`、`is_manual_override`；Unee STG（`public`）`30/32`（`errors.%` `18/20`）、Unee Prod（`public`）`32/32`（`errors.%` `19/19`）、Calo STG（`infra`）`245/35`（`errors.%` `241/29`，`zh-Hant 4`）、Calo Prod（`infra`）`206/0`（`errors.%` `206/0`）。
+  - `calo/output-designer` `159f7225` 確認 `calo-server` 無 `A2`/`A5`/`N5`/`download-messages` 風險、`#1178` 與 `S3` 正交（`S3` 直接基於 `dev` 切入，保留 `ErrorMessageDef` 與 `translateTemplate`）；`unee/developer` `59f047f0` 確認 `unee-server origin/dev@750eb686`（`libs@7b0aa103`、open PR=0、`LocalOnlyGuard`、無 `A2` 碰撞、`A5` 有落差、`getAllMessages` 僅 controller/service 讀），另唯讀掃描確認 `unee` 1 處 `Oops.Block.NotFound`（`voiceprint.service.ts:230`）＋8 處 `Oops.Validation` 且無 `$$`/`$&` 錯誤原文。
+  - `S3`（`calo-contract`＋`calo-server` 2 PR，交 `calo:hygiene-dev`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
