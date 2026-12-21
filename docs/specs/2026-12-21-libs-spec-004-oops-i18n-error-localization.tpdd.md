@@ -70,7 +70,7 @@ problem:
   scope: |
     In-Scope:
       - S1（nestjs-libs）：保留 PR #156 的 Fetch Headers 讀取與去除 II18nService Prisma 耦合；私有化不可按碼動態快取清單（0x0101GN01、0x0101GN02、0x0101VALIDATION_ERROR、0x0305AI04）並僅匯出純判斷函式 `isCodeCacheableErrorKey(key)`（只判框架是否禁止，絕不授予表外鍵補譯資格）；新增 optional `cacheableByCode`（僅能額外收緊為 false、絕不可解禁黑名單或表外鍵）；新增 `UNKNOWN_ERROR_I18N_KEY = 'errors.0x0405GN99'`（僅作內部翻譯鍵，非 wire code）；維持 gRPC 不翻譯、內部細節照常進日誌與 Sentry。
-      - S2（modx registry/addons/i18n）：重構為無源語假設、無直返捷徑之新版 i18n 插件；執行順序為目標語正規化 → L1 靜態目錄命中即返 → **嚴格封閉有限集檢查 `staticCatalogKeys.has(req.key)`（未登錄鍵零 DB/零 singleflight/零 LLM 直接回退原文）** → 已登錄缺目標語才檢 `isCodeCacheableErrorKey(key) && cacheableByCode !== false` → L2 `async-cache-dedupe` → L3 Prisma `i18n_messages`（新增可空 `source_hash`）→ L4 Singleflight LLM 補譯與 fail-soft 保底；徹底移除 `detectLanguage` 與 `error-source.ts`；宣告最低相容 `nestjs-libs` 版本；附 CI 雙基線 8 位棘輪門禁範本。
+      - S2（modx registry/addons/i18n）：重構為無源語假設、無直返捷徑之新版 i18n 插件；執行順序為目標語正規化 → L1 靜態目錄命中即返 → **嚴格封閉有限集檢查 `staticCatalogKeys.has(req.key)`（未登錄鍵零 DB/零 singleflight/零 LLM 直接回退原文）** → 已登錄缺目標語才檢 `isCodeCacheableErrorKey(key) && cacheableByCode !== false` → L2 `async-cache-dedupe` → L3 Prisma `i18n_messages`（新增可空 `source_hash` 與 `is_manual_override`，預設 `false`＋升級 fail-safe 回填舊 `is_ai_generated=false AND source_hash IS NULL` 列為 `is_manual_override=true`）→ L4 Singleflight LLM 補譯與 fail-soft 保底；徹底移除 `detectLanguage` 與 `error-source.ts`；宣告最低相容 `nestjs-libs` 版本；附可執行 TS AST 雙基線 8 位棘輪門禁腳本（含基線防增）；復用 `zod`、`Intl.Locale`＋`@formatjs/intl-localematcher`、`@formatjs/icu-messageformat-parser` `isStructurallySame`、`ts.sys.readDirectory` 與 `LLM.safeGenerateText({ timeout })`。
       - S3（calo-server）：保留產品雙語靜態錯誤表（含 150 個標記 `deprecated: true` 之存量長碼、不改 wire code）、工單 `translateTemplate(work_order.result.*)` 與契約鎖定 gRPC 原文，配套鎖版補套新版 modx i18n 插件與 `nestjs-libs`，驗收功能等價後移除重複自寫翻譯服務（266 行）；對齊 CALO-SPEC-122 的 `@app/utils/locale`（Phase 1）與 `zh-Hant` 靜態目錄（Phase 2）。
       - S4（unee-server）：配套鎖版升級新版 libs 與 modx 插件，移除硬寫死中文直返與正則，保留巢狀 `getMessagesByLocale`，並評估遷移既有 AST 實掃之 1 處 `Oops.Block.NotFound`（0x0101GN02）與 8 處 `Oops.Validation`（0x0101GN01）。
     Out-of-Scope:
@@ -309,7 +309,7 @@ design: |
      - 先查 Prisma `i18nMessage.findUnique({ where: { key_languageCode: { key: req.key, languageCode: resolvedLocale } } })`
      - 僅當 `row.sourceHash === sourceHash && row.content` 時命中回傳（舊列 `sourceHash === null` 視為需重翻或回退 req.sourceMessage）
      - 未命中則呼叫 LLM 補譯（帶逾時上限，如 3000ms；失敗即 catch 記 warn 並回退 req.sourceMessage）
-     - 成功寫回 Prisma（upsert `i18nTranslationKey` + `i18nMessage` 並記錄 `sourceHash` 與 `isAIGenerated: true`，不覆蓋人工 `isAIGenerated: false` 列）
+     - 成功寫回 Prisma（upsert `i18nTranslationKey` + `i18nMessage` 並記錄 `sourceHash`、`isAIGenerated: true`、`isManualOverride: false`，永不覆蓋 `isManualOverride: true` 列；寫庫失敗時向外拋錯避免記憶體快取未落庫結果）
   ```
 
   ### 邊界 Schema / IDL（Zod 執行期邊界與 Prisma 儲存契約，`CFT-01`）
@@ -345,12 +345,20 @@ design: |
   // S2 實作啟動期亦須對 defaultTargetLocale 與 enabledLocales 複用既定語言正規化函式校驗（拒收 '!' 等非 BCP-47 值）。
   ```
   ```prisma
-  // modx: registry/addons/i18n/files/prisma/schema/i18n.prisma（僅新增可空欄位）
+  // modx: registry/addons/i18n/files/prisma/schema/i18n.prisma（依 Daniel #0447c41f A / #38c68609 A）
   model I18nMessage {
     // 既有欄位、外鍵與 @@unique([key, languageCode]) 保持不變
-    sourceHash String? @map("source_hash")
+    isAIGenerated    Boolean @default(false) @map("is_ai_generated")
+    isManualOverride Boolean @default(false) @map("is_manual_override")
+    sourceHash       String? @map("source_hash")
   }
   ```
+  - **Fail-safe 升級遷移與人工覆寫入口（`#38c68609 A`）**：
+    - 升級既有資料庫時，執行冪等回填 SQL（或呼叫 `backfillLegacyManualOverrides(prisma)`）：
+      `UPDATE "i18n_messages" SET "is_manual_override" = true WHERE "is_ai_generated" = false AND "source_hash" IS NULL AND "is_manual_override" = false;`
+      確保既有人工核准文案在未完成 `S3`/`S4` 盤點前絕不被 AI 靜默覆寫（L1 靜態目錄仍永遠最先命中）。
+    - 新增顯式寫入口 `I18nService.setManualErrorOverride(key, targetLanguage, content)`（寫入 `isAIGenerated: false, isManualOverride: true, sourceHash: null`）。
+    - `S3`/`S4` 上線前先唯讀盤點舊列，將確認屬舊版自動保存原文之列清理或解除 `is_manual_override`。
   - **gRPC 邊界（無 Proto 變更）**：不修改 `.proto` 與 `x-oops-error-bin` metadata IDL，維持原樣透傳。
 
   ### AI Context Engineering（L4 表內缺語 LLM 補譯 Prompt 契約）
@@ -369,7 +377,7 @@ design: |
   - **gRPC**：完全不經過錯誤翻譯，維持原 `GrpcExceptionFilter` 與 `x-oops-error-bin` 傳播契約。
   - **HTTP / GraphQL**：只替換對外展示 `message`（及 GraphQL `extensions.userMessage` 保持一致），不更動 HTTP 狀態碼／GraphQL `code`／`httpStatus`、`internalDetails` 與 Sentry 上報條件；保留 `toErrorDescriptor`、HTTP filter 自身失敗兜底、`ws` 與同步 RPC 分支。
   - **混跑風險誠實邊界**：舊版 `unee-server`（`i18n.service.ts:475-519`）與舊版 `modx@23ee41d`（`:492-524`）會忽略 `cacheableByCode` 提示；舊版 `calo-server`（`:173-190`）會先讀按碼 DB 才查排除表。因此**「新 `libs` filter ＋ 舊插件」僅能保證呼叫不崩潰，絕不可宣稱已防串句或已翻譯未知 500**；防串句由 **`S1 + S2` 配套鎖版清零**。
-  - **回滾方式**：線上緊急止血設 `I18N_EXCEPTION_ENABLED=false`；完整回滾須同步回退服務鎖定之 `libs` 與 `modx` 插件版本（可空 `source_hash` 欄位保留於 DB，無須破壞性 schema 回滾）。
+  - **回滾方式**：線上緊急止血設 `I18N_EXCEPTION_ENABLED=false`；完整回滾須同步回退服務鎖定之 `libs` 與 `modx` 插件版本（可空 `source_hash` 與帶預設值 `is_manual_override` 欄位保留於 DB，無須破壞性 schema 回滾）。
 
 architecture_review:
   readers_writers:
@@ -384,7 +392,7 @@ architecture_review:
       impact: "承接 #156@aa289b35 時移除 :718-720 errorSourceLocale（防 TS2353）並更新 :745-751 精準參數斷言"
     - target: "modx: registry/addons/i18n/files/prisma/schema/i18n.prisma"
       role: writer
-      impact: "i18n_messages 新增可空 source_hash 欄位（維持既有 @@unique([key, languageCode]) 與外鍵不變）"
+      impact: "i18n_messages 新增可空 source_hash 與帶預設值 is_manual_override 欄位（維持既有 @@unique([key, languageCode]) 與外鍵不變）；附 fail-safe 升級回填 SQL"
     - target: "modx: registry/addons/i18n/files/src/generic/i18n/i18n.service.ts"
       role: writer
       impact: "移除 detectLanguage 與直返捷徑；L1 最先 → staticCatalogKeys 封閉資格檢查 → 禁動態快取守衛 → L2 async-cache-dedupe → L3 DB sourceHash → L4 Singleflight LLM"
@@ -400,7 +408,7 @@ architecture_review:
   notes: |
     - CFT-01 / DEF-02：目標語在入境邊界正規化；完全未登錄於 staticCatalog 之鍵於服務端零 DB/LLM 拒絕補譯，消除用戶輸入外流面。
     - DEF-01 / DEF-09：L1 靜態目錄永遠最先查詢，保證掛庫／掛 AI 時 12 個單義內建碼、已核准通用文案之共用碼與 UNKNOWN_ERROR_I18N_KEY 仍輸出目標語。
-    - 既有 Prisma 唯一鍵 `@@unique([key, languageCode])` 保留不變：因不允許同碼異文進入動態快取，同碼改字時更新 `source_hash` 覆蓋舊 AI 譯文（保留人工 `isAIGenerated: false` 列權威）。
+    - 既有 Prisma 唯一鍵 `@@unique([key, languageCode])` 保留不變：因不允許同碼異文進入動態快取，同碼改字時更新 `source_hash` 覆蓋舊 AI 譯文（僅保留 `isManualOverride: true` 列權威；升級時先以 fail-safe 回填保護舊 `is_ai_generated=false AND source_hash IS NULL` 列）。
 
 phases:
   - id: P1
@@ -499,7 +507,7 @@ promises:
   - id: M4
     slice: S2
     title: 鎖版配套啟用、混合版本安全邊界與舊列相容性
-    statement: 新版 modx 宣告最低相容 libs 版本，i18n_messages 新增可空 source_hash 欄位，舊列 null 不崩潰且人工列（isAIGenerated=false）永不被 AI 覆蓋；防串句須由 libs＋新版插件配套鎖版啟用，且新版插件絕不讀取共用碼之舊污染快取列。
+    statement: 新版 modx 宣告最低相容 libs 版本，i18n_messages 新增可空 source_hash 與帶預設值 is_manual_override 欄位，舊列 null 不崩潰；升級以 fail-safe 回填保護既有 is_ai_generated=false AND source_hash IS NULL 列，僅 isManualOverride=true 永不被 AI 覆蓋（並提供 setManualErrorOverride 顯式寫入口）；防串句須由 libs＋新版插件配套鎖版啟用，且新版插件絕不讀取共用碼之舊污染快取列。
   - id: M5
     slice: S3
     title: calo-server 配套鎖版補套 modx 插件收斂重複引擎
@@ -596,8 +604,8 @@ slices:
     depends_on: [S1]
     note: "承接並重構 modx PR #28（移除 error-source.ts 單一源語設計）；宣告最低相容 libs 版本與雙基線棘輪範本"
     tasks:
-      - { id: S2.1, text: "i18n.prisma 新增可空 source_hash 與 addon.config.ts 宣告 async-cache-dedupe + 最低 libs 版本 + 靜態目錄／雙基線棘輪範本", requirements: [R2, R3, R5], points: 2, done: false }
-      - { id: S2.2, text: "重寫 I18nService（L1 最先→staticCatalogKeys 封閉集→禁動態快取守衛→L2/L3/L4＋舊列與人工列保護）與 T5-T9 測試", requirements: [R1, R3, R5, R6], points: 3, done: false }
+      - { id: S2.1, text: "i18n.prisma 新增可空 source_hash 與 is_manual_override（含 fail-safe 回填 SQL）與 addon.config.ts 宣告依賴 + 最低 libs 版本 + 靜態目錄／可執行 AST 雙基線棘輪腳本", requirements: [R2, R3, R5], points: 2, done: false }
+      - { id: S2.2, text: "重寫 I18nService（L1 最先→staticCatalogKeys 封閉集→禁動態快取守衛→L2/L3/L4＋isManualOverride 保護與 setManualErrorOverride）與 T5-T9 測試", requirements: [R1, R3, R5, R6], points: 3, done: false }
   - id: S3
     phase: P2
     kind: core
@@ -670,7 +678,7 @@ verdicts: []
 | --- | --- | --- | --- |
 | 假設（已查） | `@app/utils/locale` 的 `canonicalizeLocaleTag` 拒收裸 `'zh'`／`en_US` 並補齊 5 個中文區書寫體 | `calo:output-designer` 回覆 `4b82264a`（`CALO-SPEC-122 #1066 @13bca6e1`） | 若 `LIBS-SPEC-004` 早於 `S1b` 上線，呼叫端過渡層自行處理裸 `'zh'`，不假設函式自動轉 `'zh-Hans'` |
 | 假設（已查） | 五倉皆無讀 `II18nService.prisma` 之讀者；移除後舊三實作仍可賦給新介面 | `64da462b` 記憶體 TS strict 探針與五倉靜態掃描 | 反向賦值 `TS2741`、讀 `.prisma` `TS2339` 已列入遷移說明 |
-| 假設（未查） | Calo 與 Unee 線上資料庫既有 `i18n_messages` 歷史列總數、污染列數與人工覆寫比例 | 尚未查詢線上 DB（僅確認 schema） | S3/S4 遷移前先唯讀盤點；新版插件對表外鍵與共用碼不讀不寫 DB 且絕不覆蓋 `isAIGenerated: false` 列 |
+| 假設（未查） | Calo 與 Unee 線上資料庫既有 `i18n_messages` 歷史列總數、污染列數與人工覆寫比例 | 尚未查詢線上 DB（僅確認 schema） | S3/S4 遷移前先唯讀盤點；升級時先跑 fail-safe 回填 SQL 將 `is_ai_generated=false AND source_hash IS NULL` 舊列標為 `is_manual_override=true`（絕不靜默覆寫舊人工列），盤點後再清理確認屬舊自動保存之原文列 |
 | 假設（未查） | `calo-server#1178` 全部 412 個超長拋錯點（52 表內＋360 表外）對硬體端（`calo-device`/`calo-subscreen`）之引用分桶與線上觸發頻率 | 目前僅掃本地 51 條樣本對 `calo-ios`（40/11） | 列入 `NESTLIBS-TASK-41` 開工前全量補掃，不阻塞 `LIBS-SPEC-004` |
 
 ## 熵與債務表
@@ -768,7 +776,7 @@ verdicts: []
    - **真實執行期端到端驗證**：啟動本地真實 Nest HTTP + GraphQL Yoga（Fetch Headers）測試應用送出請求，實際觀測 HTTP JSON／GraphQL 回應內容：英文請求遇 `0x0401GN09` 回英文、中文請求遇未知 500 回中文（且 HTTP `500 + {statusCode,message}` 與 GraphQL `code=0x0405/httpStatus=500` 欄位不變）、gRPC 端點 `x-oops-error-bin` 位元組完全不變、且原 Sentry 上報事件與日誌紀錄仍正常產出。
 2. **S2（`modx`）完成判準**：
    - 本地建置 `modx` CLI 後對 5 個模板（`contract`、`monolith`、`nestjs-ddd`、`nestjs-full`、`grpc-service`）實際產生專案並跑通 `modx doctor`（零錯誤）。
-   - Prisma migration SQL diff 核對：僅新增可空 `source_hash` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常，且 `addon.config.ts` 已宣告最低相容 `nestjs-libs` 版本與雙基線棘輪範本。
+   - Prisma migration SQL diff 核對：僅新增可空 `source_hash` 欄與帶預設值 `is_manual_override BOOLEAN NOT NULL DEFAULT false` 欄，保留既有 `@@unique([key, languageCode])` 與外鍵，對既有 `source_hash = null` 舊列查詢零異常，附冪等 fail-safe 回填 SQL（`backfillLegacyManualOverrides`）與顯式 `setManualErrorOverride` 寫入口，且 `addon.config.ts` 已宣告最低相容 `nestjs-libs` 版本與可執行雙基線棘輪腳本。
    - 以實際請求探針驗證 `registered: false` 之表外鍵（如 `errors.0x0204LIST_ITEM_TAG_STALE` 含 `Tag "Trip"`）產出結構化告警且 DB 查詢計數 `0`、LLM 呼叫計數 `0`。
    - 遠端 GitHub Actions 恢復後（待 Daniel 處置帳單），重跑 `test-templates (*)` 5 項全綠。
 3. **S3（`calo-server`）與 S4（`unee-server`）完成判準**：
@@ -789,3 +797,4 @@ verdicts: []
   - **驗證邊界誠實聲明**：截至 R3，已執行架構席 `64da462b`/`e81e1c97` 之工廠實測、TS strict 探針、離線 Filter 探針與靜態 AST 掃描、本地樣本 `calo-ios` 掃描與 TPDD `Ready` 副本錨點驗證；**尚未執行**五倉整包建置、真實 DB/LLM 測試、線上頻率查詢或任何部署動作。
   - **尚待補齊後才可送 `Ready`**：已於 2026-12-22 獲 `nestjs-libs/architect` R3 複核放行（`5e011910`）與 Daniel `#d84ff4f6 A` 核准全案 13 點，`P1`（`S1`、`S2`）已推進至 `Ready`；`S3`/`S4` 維持 `Design convergence` 待進入 `P2` 前完成線上 DB 歷史列唯讀盤點。
 - **2026-12-22（`Ready` 推進紀錄 · `#d84ff4f6 A`）**：依 `ADR-0081 rule 1` 與架構席三輪真實探針把關通過（`5e011910` @ `b454c35`，`S2` 啟動校驗非阻擋提醒已同步寫入 `i18nPluginConfigSchema`），推進 `P1`（`S1`、`S2`）至 `Ready`；免額外重跑規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。
+- **2026-12-22（S2 R1/R2 審查同步修訂 · `#0447c41f A` / `#38c68609 A`）**：依 `modx#28` R1（`#issuecomment-7923787726`）與 R2（`#issuecomment-7924433233`）及 Daniel 拍板，同步寫入 `i18n_messages.is_manual_override BOOLEAN NOT NULL DEFAULT false`、fail-safe 升級回填 SQL（`is_ai_generated=false AND source_hash IS NULL` → `is_manual_override=true`）與 `setManualErrorOverride` 顯式寫入口（不擴 13 點預算），並對齊目錄／請求單一 BCP-47 正規化、AST 雙基線防漏與基線防增門禁、及復用 `ts.sys.readDirectory`＋FormatJS `isStructurallySame`。
