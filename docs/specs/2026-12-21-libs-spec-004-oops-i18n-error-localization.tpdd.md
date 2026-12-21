@@ -10,8 +10,8 @@ author:
   session: m3/s-3b04f07b-9133-4cd0-9841-585315cf3d0c
 mode: full
 current_step: null
-status: Proposal
-proposal_stage: Design convergence
+status: Ready
+proposal_stage: null
 serves: 所有基於 nestjs-libs（Oops 錯誤架構）與 modx i18n 插件建構的服務（Calo、Unee 與未來專案），消除跨倉源語種衝突、漏翻、掛庫漏原文與跨請求串句。
 priority:
   level: 1
@@ -44,6 +44,10 @@ decisions:
   - id: "#8b825692"
     kind: cited
     source: "card #8b825692 A / inbound:558efdad-7061-4a08-9771-99d7cf9148c2"
+    decided_by: Daniel
+  - id: "#d84ff4f6"
+    kind: cited
+    source: "card #d84ff4f6 A / inbound:b979ed5e-3488-4662-b742-a074ce8f4a69 (核准 13 點＝P1 8＋P2 5，先做底座後接兩產品)"
     decided_by: Daniel
   - id: "inbound:de666873"
     kind: cited
@@ -329,10 +333,16 @@ design: |
   export const i18nPluginConfigSchema = z.object({
     defaultTargetLocale: z.string().min(1),
     enabledLocales: z.array(z.string().min(1)).min(1),
-    staticCatalog: z.array(staticErrorCatalogEntrySchema).min(1),
+    staticCatalog: z.array(staticErrorCatalogEntrySchema.extend({
+      // 啟動校驗須拒收空表 messages: {}，避免空條目憑有鍵取得補譯資格；仍保留「有 en、缺已啟用 zh-Hant」合法案例（5e011910 #3）
+      messages: z.record(z.string().min(1), z.string().min(1)).refine((m) => Object.keys(m).length >= 1, {
+        message: 'staticCatalog entry messages must contain at least one locale',
+      }),
+    })).min(1),
   }).refine((c) => c.enabledLocales.includes(c.defaultTargetLocale), {
     message: 'defaultTargetLocale must be included in enabledLocales',
   });
+  // S2 實作啟動期亦須對 defaultTargetLocale 與 enabledLocales 複用既定語言正規化函式校驗（拒收 '!' 等非 BCP-47 值）。
   ```
   ```prisma
   // modx: registry/addons/i18n/files/prisma/schema/i18n.prisma（僅新增可空欄位）
@@ -560,7 +570,7 @@ slices:
   - id: S1
     phase: P1
     kind: core
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
       - nest/src/common/i18n.interface.ts
@@ -575,7 +585,7 @@ slices:
   - id: S2
     phase: P1
     kind: core
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
       - registry/addons/i18n/addon.config.ts
@@ -637,7 +647,7 @@ verdicts: []
 
 # LIBS-SPEC-004 · Oops 錯誤多語言兩層契約與 modx i18n 插件重構：無源語假設、有限錯誤碼集合、靜態目錄優先與內容指紋快取
 
-狀態：Proposal（`Design convergence` · **R3 修訂版**）。已吸收架構席 `64da462b`、`e81e1c97` 全數意見與 Daniel `#07647985 A`、`#8b825692 A`（嚴格封閉有限集、雙基線 8 位棘輪門禁、存量清債獨立歸 `NESTLIBS-TASK-41`），並補齊 `現狀事實` 錨點與初估點數（`P1 = 8`、`P2 = 5`）。待 `nestjs-libs/architect` 複核 R3 放行後，送 Daniel 核點數並進入 `Ready` 審查。本文件不授權合併、發布或部署。
+狀態：**Ready（`P1`：`S1`、`S2` 已就緒；`P2`：`S3`、`S4` 維持 `Design convergence`）**。已獲 `nestjs-libs/architect` 三輪設計把關通過（`5e011910` @ `b454c35`，見下方自檢紀錄；因對端回執採自然語句而非正式 `PASS` token，`verdicts:` 依 `judge_stage.py` 誠實保持空陣列），並獲 Daniel 於 `#d84ff4f6` 選 **A** 核准全案 13 點（P1 8＋P2 5，先做底座後接兩產品）。依 `ADR-0081 rule 1` 免額外規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。本文件不授權合併、發布或部署。
 
 ## 現狀事實
 
@@ -777,4 +787,5 @@ verdicts: []
   - **已關閉非架構 #1–#2**：`現狀事實` 全 10 列補齊可核對之 `path#keyword` / `repo:path#keyword` 錨點；更正 `14/15` 固定中文（`GN01` 取呼叫端訊息）；`T3` 例改 `errors.0x0401READ_UNAVAILABLE`；`T10` 改 `covers: [M5]` 並新增 `T11`（`covers: [M6]`/`S4`）；防串句改標 **`S1 + S2` 配套鎖版清零**；補齊單一透明初估點數（`P1 = 8`、`P2 = 5`，合計 `13` 點）與推導依據。
   - **Stop hook 自檢補強（`VER-01:Q1` / `CFT-01:Q1` / `VER-07:Q1`）**：已自檢並回饋先前缺口——補齊 Zod 執行期邊界 Schema 與 Prisma `I18nMessage` IDL 增量定義（`CFT-01`）；將 `驗收條件` 補強為超越單元測試／語言檢查的可觀測端到端完成判準（含實際 HTTP/GraphQL/gRPC 回應、DB/LLM 零呼叫計數、5 模板 `modx doctor` 與產品 UAT 簽收）；補齊各子項（`S1.1:1, S1.2:2, S2.1:2, S2.2:3, S3.1:3, S4.1:2`）對標基線與檔位選擇理由。
   - **驗證邊界誠實聲明**：截至 R3，已執行架構席 `64da462b`/`e81e1c97` 之工廠實測、TS strict 探針、離線 Filter 探針與靜態 AST 掃描、本地樣本 `calo-ios` 掃描與 TPDD `Ready` 副本錨點驗證；**尚未執行**五倉整包建置、真實 DB/LLM 測試、線上頻率查詢或任何部署動作。
-  - **尚待補齊後才可送 `Ready`**：`nestjs-libs/architect` 對 R3 之放行回執、Daniel 對 `P1=8 / P2=5` 初估點數之確認、以及 S3/S4 前線上 DB 歷史列唯讀盤點。
+  - **尚待補齊後才可送 `Ready`**：已於 2026-12-22 獲 `nestjs-libs/architect` R3 複核放行（`5e011910`）與 Daniel `#d84ff4f6 A` 核准全案 13 點，`P1`（`S1`、`S2`）已推進至 `Ready`；`S3`/`S4` 維持 `Design convergence` 待進入 `P2` 前完成線上 DB 歷史列唯讀盤點。
+- **2026-12-22（`Ready` 推進紀錄 · `#d84ff4f6 A`）**：依 `ADR-0081 rule 1` 與架構席三輪真實探針把關通過（`5e011910` @ `b454c35`，`S2` 啟動校驗非阻擋提醒已同步寫入 `i18nPluginConfigSchema`），推進 `P1`（`S1`、`S2`）至 `Ready`；免額外重跑規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。
