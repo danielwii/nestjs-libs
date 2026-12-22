@@ -1,5 +1,14 @@
 # Migrations
 
+## `PromptBuilder` names the configured language and asks for the matching script
+
+- **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,
+  `en` becomes `English`. Text that is not a valid tag (`中文`), and bare `zh`, are rendered as before. Tests or snapshots that contain
+  the raw tag have to be updated.
+- **The dialogue policy has one more sentence:** answer Traditional Chinese in Traditional and Simplified in Simplified. A product rule
+  that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
+- **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
+
 ## `AnyExceptionFilter` decides what a user may read before translating it
 
 Every HTTP and GraphQL error response now takes its text from `toPublicError` (`@app/nest/exceptions/public-error`):

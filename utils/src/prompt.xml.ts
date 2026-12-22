@@ -21,7 +21,7 @@
  *   objective: '分析用户情感',
  *   instructions: '识别主要情感',
  *   contexts: [{ title: 'user_input', content: msg }],
- *   language: 'zh-CN',
+ *   language: 'zh-Hans-CN',
  * });
  *
  * // 2a. 纯文本输出（直接传入 LLM.generateText 的 CompiledInstructions 边界）
@@ -50,6 +50,7 @@
 import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 
+import { formatPromptLanguageLabel } from './locale';
 import { formatLocalDateTime, TimeSensitivity } from './prompt';
 import { escapePromptStructure } from './prompt.safety';
 import { estimateTokens } from './tokenizer';
@@ -97,6 +98,7 @@ export interface PromptData {
   examples: Example[];
   sections: ContextSection[];
   output?: string;
+  /** A BCP-47 tag, rendered as its English name (`formatPromptLanguageLabel`); any other text is rendered as it is. */
   language?: string;
   languagePolicy?: PromptLanguagePolicy;
   /**
@@ -407,12 +409,14 @@ class XmlPrompt implements Prompt {
     const tonePart = this.data.tone ? `<tone>${this.data.tone}</tone>` : '';
     const audiencePart = this.data.audience ? `<audience>${this.data.audience}</audience>` : '';
     const outputPart = this.data.output ? `<output priority="high">${this.data.output}</output>` : '';
+    const languageLabel = this.data.language && formatPromptLanguageLabel(this.data.language);
+    const dominantLanguage = `dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Keep the writing script of that message as well: answer Traditional Chinese in Traditional and Simplified Chinese in Simplified. Honor explicit requests to use another language or script (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`;
     const languageInstruction =
       this.data.languagePolicy === 'system-output'
-        ? `System output language: "${this.data.language}". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.`
-        : this.data.language
-          ? `Preferred response language: "${this.data.language}". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`
-          : `Reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`;
+        ? `System output language: "${languageLabel}". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.`
+        : languageLabel
+          ? `Preferred response language: "${languageLabel}". Use it when the user's message gives no clear language signal. Otherwise reply in the ${dominantLanguage}`
+          : `Reply in the ${dominantLanguage}`;
     // standing 与 language 是独立两层: 任一层存在即渲染 <language> 块, 只组合存在的部分
     const standingPart =
       this.data.languageStanding && this.data.languagePolicy !== 'system-output'
