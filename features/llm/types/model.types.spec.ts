@@ -695,6 +695,11 @@ const openRouterCatalogAdditions = [
     reasoningRequired: true,
   },
   {
+    keys: ['openrouter:gemma-4-31b-it', 'openrouter:google/gemma-4-31b-it'],
+    modelId: 'google/gemma-4-31b-it',
+    reasoningRequired: false,
+  },
+  {
     keys: ['openrouter:gpt-5.6-terra', 'openrouter:openai/gpt-5.6-terra'],
     modelId: 'openai/gpt-5.6-terra',
     reasoningRequired: false,

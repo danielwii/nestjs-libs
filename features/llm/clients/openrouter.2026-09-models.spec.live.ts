@@ -30,6 +30,7 @@ const catalogModels: readonly CatalogModel[] = [
   { key: 'openrouter:claude-sonnet-5.6', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
   { key: 'openrouter:claude-opus-5.6', modelId: 'anthropic/claude-opus-5.6', reasoningRequired: true },
   { key: 'openrouter:gpt-6-luna', modelId: 'openai/gpt-6-luna', reasoningRequired: false },
+  { key: 'openrouter:gemma-4-31b-it', modelId: 'google/gemma-4-31b-it', reasoningRequired: false },
 ];
 
 function getReasoningTokens(usage: unknown): number {

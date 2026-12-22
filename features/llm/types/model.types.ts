@@ -419,6 +419,16 @@ export interface LLMModelRegistry {
   'openrouter:glm-5.3-flash': ModelConfig<'openrouter'>;
   'openrouter:z-ai/glm-5.3-flash': ModelConfig<'openrouter'>;
   /**
+   * Gemma 4 31B（Google 开源权重，多家供应商）— 2026-12-22 注册，calo-voice 已在直连使用。
+   *
+   * OpenRouter 目录（2026-12-22）：输入文本、图片、视频，context 262,144；最低价 $0.10/$0.34 per 1M，目录标价 $0.20/$0.40。
+   * reasoning 可关，默认关闭。各家上限不同（max completion 8,192～235,929，个别 context 65,536），长输出要自行指定供应商。
+   *
+   * @see https://openrouter.ai/google/gemma-4-31b-it
+   */
+  'openrouter:gemma-4-31b-it': ModelConfig<'openrouter'>;
+  'openrouter:google/gemma-4-31b-it': ModelConfig<'openrouter'>;
+  /**
    * MiniMax M2.5 - Programming #1, Technology #1
    *
    * 定价参考（2026.02）：Input $0.30/M, Output $1.10/M, Context 196K
@@ -1406,6 +1416,8 @@ const modelRegistry = new Map<string, ModelConfig>([
   // GLM 5.3 Flash — OpenRouter metadata 2026-09-16: reasoning mandatory
   ['openrouter:glm-5.3-flash', { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', reasoningRequired: true }],
   ['openrouter:z-ai/glm-5.3-flash', { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', reasoningRequired: true }],
+  ['openrouter:gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it' }],
+  ['openrouter:google/gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it' }],
   // MiniMax M2.5 — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   ['openrouter:minimax-m2.5', { provider: 'openrouter', modelId: 'minimax/minimax-m2.5', reasoningRequired: true }],
   [
