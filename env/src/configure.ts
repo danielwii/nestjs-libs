@@ -47,6 +47,8 @@ const configureLogger = getAppLogger('Configure');
 type HostSetVariables = {};
 
 const DatabaseFieldSymbol = Symbol('DatabaseField');
+/** Every decorated key of a class, inherited ones included. */
+const DatabaseFieldKeysSymbol = Symbol('DatabaseFieldKeys');
 const DatabaseFieldFormatSymbol = Symbol('DatabaseFieldFormat');
 const DatabaseFieldDescriptionSymbol = Symbol('DatabaseFieldDescription');
 const DatabaseFieldScopedSymbol = Symbol('DatabaseFieldScoped');
@@ -185,6 +187,8 @@ export const DatabaseField =
     const scoped = typeof descriptionOrOptions === 'object' ? descriptionOrOptions.scoped === true : false;
 
     Reflect.defineMetadata(DatabaseFieldSymbol, true, target, propertyKey);
+    const inherited = (Reflect.getMetadata(DatabaseFieldKeysSymbol, target) ?? []) as readonly string[];
+    Reflect.defineMetadata(DatabaseFieldKeysSymbol, [...inherited, propertyKey], target);
     Reflect.defineMetadata(DatabaseFieldFormatSymbol, format, target, propertyKey);
     if (description) {
       Reflect.defineMetadata(DatabaseFieldDescriptionSymbol, description, target, propertyKey);
@@ -808,6 +812,11 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
 
   private validate(): T {
     const instance = new this.EnvsClass();
+    // `@DatabaseField() FOO?: string;` creates no own property. Without this, only a process whose environment
+    // supplies FOO would manage it: the others deprecate its row and never read its database value.
+    for (const key of (Reflect.getMetadata(DatabaseFieldKeysSymbol, instance) ?? []) as readonly string[]) {
+      if (!(key in instance)) (instance as Record<string, unknown>)[key] = undefined;
+    }
     const config = process.env;
 
     const isEnvClass = instance instanceof AbstractEnvironmentVariables;
