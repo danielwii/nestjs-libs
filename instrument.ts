@@ -405,6 +405,10 @@ function bootstrapOtel(langfuseProcessor: unknown | null, otlpProcessor: unknown
     instrumentations: instrumentations as never[],
     autoDetectResources: false,
     resourceDetectors: [],
+    // Left out, NodeSDK exports metrics and logs to http://localhost:4318 as soon as anything records one, and
+    // `sdk.shutdown()` then retries against nothing for seconds. Off unless the standard variable asks for an exporter.
+    metricReaders: getStringFromEnv('OTEL_METRICS_EXPORTER') ? undefined : [],
+    logRecordProcessors: getStringFromEnv('OTEL_LOGS_EXPORTER') ? undefined : [],
   });
 
   try {

@@ -1,5 +1,15 @@
 # Migrations
 
+## Metrics and logs are no longer exported unless you ask for it
+
+`instrument.ts` left NodeSDK's metric and log exporters at their defaults, which send to `http://localhost:4318` (or to
+`OTEL_EXPORTER_OTLP_ENDPOINT`) as soon as any library records a metric or a log. With nothing listening there, `flushOtel()` retried for
+seconds at shutdown. Both are now off.
+
+- **To export them,** set the standard `OTEL_METRICS_EXPORTER` / `OTEL_LOGS_EXPORTER` (`otlp`, `console`, …).
+- **What can stop arriving:** a collector behind `OTEL_EXPORTER_OTLP_ENDPOINT` that received metrics or logs without either variable set.
+- Traces are unchanged.
+
 ## `@nestjs/graphql` must stay below 14.3.0
 
 14.3.0 (released 2026-12-22) changed the order in which type metadata is compiled. A class that extends `createSchemaInputType(...)` is then
