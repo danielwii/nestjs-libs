@@ -4,6 +4,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 import {
   applySettingStructure,
   applySettingUpdate,
+  declaredDefault,
   effectiveSetting,
   planSettingMetadata,
   settingFormatSchema,
@@ -36,7 +37,6 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
     onApplied?: () => void;
   },
 ): SchemaConfigSync {
-  const baseline = new Map(Object.entries(structuredClone(config.vars)));
   const active: Record<string, unknown> = config.vars;
   const baselineSources = new Map(config.envSourceMap);
   const logger = getAppLogger('SchemaConfig');
@@ -59,7 +59,7 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
           format: format.data,
           isScoped: spec.scoped,
           description: spec.description,
-          defaultValue: baseline.get(key),
+          defaultValue: declaredDefault(schema.shape[key] as unknown as z.ZodType),
         });
       }
 

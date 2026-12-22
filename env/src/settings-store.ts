@@ -22,6 +22,16 @@ interface SettingMetadata {
   deprecatedAt?: Date | null;
 }
 
+/**
+ * What a declaration yields with no environment input; undefined when it declares no default.
+ * This is the only source for a stored `defaultValue`: environment values differ between processes of one
+ * service and may be secrets, so they must never be written to the settings table.
+ */
+export function declaredDefault(schema: z.ZodType, initial?: unknown): unknown {
+  const parsed = schema.safeParse(initial);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export function settingWriteScope(field: Pick<ManagedSetting, 'isScoped'>, projectScope?: string): string {
   return field.isScoped && projectScope ? projectScope : 'shared';
 }

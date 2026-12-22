@@ -9,6 +9,7 @@ import { createSchemaConfigSync } from './schema-config-sync';
 import {
   applySettingStructure,
   applySettingUpdate,
+  declaredDefault,
   effectiveSetting,
   planSettingMetadata,
   settingFormatSchema,
@@ -715,7 +716,10 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
   }
 
   public readonly vars: T;
-  public readonly originalVars: T; // 添加原始副本
+  /** Startup snapshot, environment values included. Not a source of defaults: see `declaredDefaults`. */
+  public readonly originalVars: T;
+  /** What the class initializers and base schema declare, per key of `vars`; the source of stored `defaultValue`. */
+  private readonly declaredDefaults: Readonly<Record<string, unknown>>;
 
   /** sys 自动推断：EnvsClass === AbstractEnvironmentVariables 时为 SysEnv */
   private readonly sys: boolean;
@@ -788,6 +792,18 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
     this.envSourceMap = sourceMap;
     this.vars = this.validate();
     this.originalVars = structuredClone(this.vars); // 创建副本
+    this.declaredDefaults = this.collectDeclaredDefaults();
+  }
+
+  private collectDeclaredDefaults(): Record<string, unknown> {
+    const declared = new this.EnvsClass() as Record<string, unknown>;
+    const baseShape = baseEnvSchema.shape as Record<string, z.ZodType | undefined>;
+    return Object.fromEntries(
+      Object.getOwnPropertyNames(this.vars).map((key) => {
+        const baseSchema = baseShape[key];
+        return [key, baseSchema ? declaredDefault(baseSchema, declared[key]) : declared[key]];
+      }),
+    );
   }
 
   private validate(): T {
@@ -931,13 +947,14 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
       this.logger.debug`${'#sync skipped (noDB mode)'}`;
       return;
     }
-    await AppConfigure.syncFromDB(prisma, this.originalVars, this.vars, { scope: this.options.scope });
+    await AppConfigure.syncFromDB(prisma, this.declaredDefaults, this.vars, { scope: this.options.scope });
     syncBaseDatabaseFieldsToSysEnv(this.vars as unknown as Record<string, unknown>);
   }
 
   static async syncFromDB<T extends object>(
     prisma: ISysAppSettingClient,
-    originalEnvs: T,
+    /** Declared default per managed field; stored as `defaultValue`, so it must not carry environment values. */
+    declaredDefaults: object,
     activeEnvs: T,
     options?: { scope?: string },
   ) {
@@ -1001,14 +1018,14 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
         };
       }
     };
-    const fields = Object.getOwnPropertyNames(originalEnvs)
+    const fields = Object.getOwnPropertyNames(declaredDefaults)
       .filter((field) => Reflect.getMetadata(DatabaseFieldSymbol, activeEnvs, field))
       .map((field) => ({
         field,
         format: settingFormatSchema.parse(Reflect.getMetadata(DatabaseFieldFormatSymbol, activeEnvs, field)),
         description: Reflect.getMetadata(DatabaseFieldDescriptionSymbol, activeEnvs, field) as string | undefined,
         isScoped: Reflect.getMetadata(DatabaseFieldScopedSymbol, activeEnvs, field) === true,
-        defaultValue: (originalEnvs as Record<string, unknown>)[field],
+        defaultValue: (declaredDefaults as Record<string, unknown>)[field],
         value: (activeEnvs as Record<string, unknown>)[field],
       }));
     const logger = getAppLogger('AppConfigure');

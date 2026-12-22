@@ -1,5 +1,17 @@
 # Migrations
 
+## Settings sync stores the declared default in `default_value`, never an environment value
+
+`AppConfigure.sync()` and `createEnvConfig().sync()` used to write the value resolved at startup, environment included, into
+`sys_app_settings.default_value`. A secret injected through the environment reached the table in clear text, and two processes of one
+service with different environments rewrote each other's row on every sync. Both now write what the code declares (the class
+initializer, else the schema default); a field that declares none stores `NULL` when its row is created.
+
+- **No code change needed.** Runtime values (`vars`) and the precedence of database values are unchanged.
+- **First sync after upgrading** rewrites `default_value` once, for rows the service owns whose stored value is not the declared one.
+- **Not cleaned up:** a row whose field declares no default keeps the `default_value` an older version wrote. If that was a secret,
+  clear it in the database and rotate it.
+
 ## `@langfuse/otel` peer bumped to `^6.2.0` (requires Langfuse Server `>= v4.59.0`)
 
 `package.json` bumps `peerDependencies["@langfuse/otel"]` and `devDependencies["@langfuse/otel"]` from `4.6.1` to `^6.2.0` now that self-hosted Langfuse Server runs `v4.99.0`.
