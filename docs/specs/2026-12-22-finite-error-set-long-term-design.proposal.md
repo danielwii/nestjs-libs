@@ -1,9 +1,9 @@
-# 錯誤有限集：長期方案（Proposal，未核准）
+# 錯誤有限集：長期方案（完整版，待獨立審查）
 
 - 提出：nestjs-libs/modx-maintainer，2026-12-22
 - 依據：Daniel `inbound:ca3dca12`「这里能完善设计个长期方案吗？说白了本质就是我们自己的问题我们可以有限集处理外部的都是无限级的。」；`#49d712f1`「不应该把外部的暴露出去」；`inbound:6f1ea380`「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊」
 - 關係：`LIBS-SPEC-004` 的 P3 併成本方案第 1 階段；`NESTLIBS-TASK-41`（長碼清理）維持獨立，不併入
-- 狀態：nestjs-libs/architect 已審（`965dc398`：方向對，意見已納入），等 Daniel 定。本文不授權實作
+- 狀態：Daniel 於 `#a85b2a84` 定「先写方案，然后独立 claude plan review。」本文為完整方案，送獨立審查；審完再請他定。本文不授權實作
 
 ## 一句話
 
@@ -24,7 +24,7 @@
 | 事實 | 數字或位置 |
 | --- | --- |
 | calo-server 沒登記的自有錯誤碼 | 396 個（非外部類型 369、外部類型 27） |
-| NestJS 內建例外（`BadRequestException` 等）把文字原樣給用戶，不經 i18n | calo-server 716 處（字面 485、動態 228、沒文字 3），全是英文；unee-server 58 處；calo-agents 0。經 `nest/src/exceptions/error-descriptor.ts#toErrorDescriptor` 的 `message` 與 `errors` 兩個欄位外露。動態的會帶出內部資訊，例：calo-server `admin-service.guard.ts`「Caller IP … not in allowlist」。多少是後台專用未分 |
+| NestJS 內建例外（`BadRequestException` 等）把文字原樣給用戶，不經 i18n | calo-server 716 處（字面 485，去重後 334 句；動態 228；沒文字 3），全是英文；依檔名粗分 service 448、REST 212、GraphQL 35、guard／internal 15、admin 6；unee-server 58 處（去重 21 句）；unee-ai-persona、unee-marsgate-service、unee-thirdparty-service、calo-agents 為 0。經 `nest/src/exceptions/error-descriptor.ts#toErrorDescriptor` 的 `message` 與 `errors` 兩個欄位外露。動態的會帶出內部資訊，例：calo-server `admin-service.guard.ts`「Caller IP … not in allowlist」。多少是後台專用未分 |
 | calo-server 錯誤碼不是字面值 | 71 處（含具名常數，未逐一分辨） |
 | 供應商錯誤碼自動拼成我們的碼 | `unee-contract`、`calo-contract` 的 `exceptions/oops.ts#buildExternalOopsCode`、`#MarsgateError`（`MG${code}`） |
 | 供應商原話進 `userMessage` | `unee-marsgate-service:src/grpc/marsgate-error.interceptor.ts` 兩處（11:32Z 已於 `dev` 修正，`eff9886d`）；`unee-server:src/core/device/device-command.service.ts` 一處 |
@@ -134,13 +134,70 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 | 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；供應商碼移出 `oopsCode`，順序固定：先把 `unee-server` 用 `40001` 判斷離線的地方改讀我們的碼，再換 `providerError` 的輸出值 | 存量基準歸零 | 舊版 Unee iOS 靠 `0x0305` 前綴重試；Calo 三個客戶端比對既有碼（碼不改，所以不受影響） |
 | 4 拆舊 | 移除自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串、基準清單 | I1–I5 全由結構保證 | 無 |
 
-Unee #364 與 Calo 正式版只等第 1 階段。第 2 階段以後另外估、另外請 Daniel 定。
+Unee #364 與 Calo 正式版只等第 1 階段。
 
-第 1 階段工作量（預估，共約 17 點）：libs 6（型別與工廠 2、單一出口含內建例外 2、類型原文與空白訊息 1、約定與 MIGRATIONS 1）；modx 5（退路 3、CI 檢查 2）；兩個 contract 標 `mesh` 2；Calo 同步 2；Unee 同步與外露點 2。對照：上一版為 10 點，多出的是單一出口、內建例外與來源標記。
+## 各階段細節
+
+### 第 1 階段：堵住外露（約 17 點）
+
+| 倉 | 改哪裡 | 點數 |
+| --- | --- | --- |
+| nestjs-libs | 新增 `nest/src/exceptions/preset-error-source.ts`（每個 `ErrorCodes` 一句中文原文）與 `public-error.ts`（`toPublicError`）；`oops.ts` 對 `0x03xx` 只收 `FixedUserMessage`；`oops-error.ts` 加可選 `origin`；`any-exception.filter.ts`、`error-descriptor.ts` 改走 `toPublicError`；`common/i18n.interface.ts` 加可選 `sourceLocale` 並改約定；MIGRATIONS | 6 |
+| modx | `registry/addons/i18n`：`i18n.service.ts` 無譯文出口收成一個；`error-catalog.ts` 補類型譯文；`user-files/.../error-messages.ts` 可選 `ERROR_SOURCE_LOCALE`；`scripts/check-error-code-naming.ts` 加漢字檢查、非字面基準、類型譯文完整性；`addon.config.ts` 最低 libs 版本 | 5 |
+| unee-contract、calo-contract | `exceptions/grpc-error.ts`、`clients/oops-error-middleware.ts` 還原時標 `origin: 'mesh'`，連不上也標；`exceptions/oops.ts` 收變數的外部工廠套用 `FixedUserMessage`；calo 另有 `clients/browser-task/index.ts` | 2 |
+| calo-server | 同步範本；整理 29 處中文原文後宣告 `en`；`admin-service.guard.ts` 不再回呼叫者 IP；確認 `CaloExceptionFilter` 對 `errors` 的整理仍成立；清查直接輸出 `userMessage` 的地方 | 2 |
+| unee-server | `#364` 帶入新範本；`device-command.service.ts` 三處與 `device.service.ts` 一處改用 `toPublicError`；上 Prod 前宣告 `zh-Hans` | 2 |
+
+**沒有譯文時的規則**：先查登記過的譯文；沒有就看原文語言是否和用戶相同，相同回原文，不同就換成類型原文再走 i18n。NestJS 內建例外的文字視為我們自己寫的原文，照同一條規則。
+
+**這一階段堵不住的**：228 處動態拼接的內建例外，對同語言用戶仍會顯示拼進去的內容；只先修會露出 IP 的那一處，其餘在第 3 階段登記時處理。
+
+**上線順序**：libs → modx → 兩個 contract → unee-marsgate-service（含 Prod）→ calo-server、unee-server。每一步只依賴前一步；`origin`、`sourceLocale` 都是可選，舊版照常運作。
+
+**驗收**
+1. 外部字串測試：在供應商回應放一段可辨識的字，HTTP、GraphQL、`providerError`、送往模型的內容、翻譯資料表都找不到它，日誌找得到。
+2. 編譯測試：`0x03xx` 的 `userMessage` 接變數、樣板字串或 `raw || '固定句'`，型別檢查必須失敗。
+3. 語言矩陣：原文 en／zh-Hans × 用戶 en／zh-Hans／zh-Hant × 已登記／未登記／內建例外，沒有一格顯示別種語言。
+4. 來源：自家服務回錯與連不上，日誌與 Sentry 標 `mesh`；沒標的顯示「未標」。
+5. 相容：既有錯誤碼、HTTP 狀態、`extensions` 結構逐一和改動前相同。
+6. STG：依 `LIBS-SPEC-004` T12、T13 對帳。
+
+**怎麼退**：各服務退回上一版映像；沒有資料庫結構變更。
+
+### 第 2 階段：建登記表（粗估 17 點）
+
+| 倉 | 改哪裡 | 點數 |
+| --- | --- | --- |
+| nestjs-libs | `defineErrors` 與工廠型別、`external` 欄位、參數校驗；跨服務格式送出端加 `domain`、`params` | 6 |
+| 兩個 contract | 會跨服務傳的錯誤改用登記表並補原文（現有約 210 個碼，只搬實際有人拋的）；接收端讀 `domain`、`params`，轉拋保留最初的 `domain` | 6 |
+| modx | 由登記表產生原文那一欄；CI：新增的 `new Oops…`、內建例外、未登記碼一律紅，存量列基準，只減不增 | 5 |
+
+**驗收**：新增一個沒登記的錯誤，合併前檢查必須失敗；登記後缺譯文也失敗；新舊服務互傳四種組合（新對新、新對舊、舊對新、經過舊的中間服務）都不出現「{參數名}」，也不拒收。
+**怎麼退**：登記表與舊寫法並存，任何服務可單獨退版。
+
+### 第 3 階段：清存量（粗估 30 點，不確定性最大）
+
+| 批次 | 內容 | 點數 |
+| --- | --- | --- |
+| Calo 錯誤碼 | 396 個補登記與中英文案，先做用戶看得到的 29 個 | 8 |
+| Calo 內建例外 | 334 句固定文字與 228 處動態，按模組分批；純後台與服務間專用的可只登記原文 | 13 |
+| Unee | 58 處內建例外；`unee-server` 先把 `40001` 離線判斷改讀我們的碼，再換 `providerError` 輸出值 | 5 |
+| 其他服務 | 玩偶平台、第三方服務、ai-persona 的動態 `Oops.Validation`（21、30、20 處） | 4 |
+
+**驗收**：各倉基準歸零；六個 Calo 客戶端與三個 Unee 客戶端比對的既有碼逐一核對沒有改名；Hub 的已知清單已加新碼。
+**怎麼退**：每批一個 PR，單獨退。
+
+### 第 4 階段：拆舊寫法（粗估 8 點）
+
+移除可自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串與基準清單。前置：第 3 階段各倉基準都是零，且線上連續 14 天沒有「未登記」告警。這是不相容變更，libs 升主版本並寫 MIGRATIONS。
+**驗收**：全倉搜不到舊寫法；拋錯點自己寫句子會編譯失敗。
+**怎麼退**：退回上一個 libs 主版本。
+
+點數對照：libs 錯誤契約與過濾器改動約 3 點（`LIBS-SPEC-004` S1）、範本 service 重寫 3 點（S2.2）、產品同步 1–2 點（S3、S4）。第 2 到第 4 階段是粗估，開工前依盤點重估。
 
 ## 代價與限制
 
-- 第 3 階段工作量最大：Calo 要登記的約 1,100 處，產品要確認中英文案。
+- 第 3 階段工作量最大：Calo 要處理的約 1,100 處，產品要確認中英文案。
 - 第 1 階段後，內建例外的英文說明對其他語言的用戶會變成類型句，較籠統；後台人員若用中文介面也一樣。
 - 對照表列不全是正常的：不認得的會顯示預設錯誤，日誌保留對方原碼，之後再補。
 - 型別擋不住強制轉型；第 4 階段移除舊建構子後才沒有旁路。
