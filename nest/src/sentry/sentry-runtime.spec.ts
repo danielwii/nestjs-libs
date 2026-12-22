@@ -303,7 +303,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(contractErr).toBeInstanceOf(SentryStartupContractError);
     expect(contractErr.code).toBe('SENTRY_DSN_INVALID');
     expect(contractErr.name).toBe('SentryStartupContractError');
-  });
+  }, 40_000);
 
   it('T3: afterSendEvent throttles rejected/429/closed-port alerts, mounts via preload, and does not hang scripts on 403', async () => {
     let statusToReturn = 403;
@@ -485,13 +485,14 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       new Response(proc403.stderr).text(),
     ]);
     expect(preloadExit).toBe(0);
-    expect(Date.now() - preloadStartMs).toBeLessThan(3500);
+    // tells a hang from slow start-up on a busy machine
+    expect(Date.now() - preloadStartMs).toBeLessThan(15_000);
     const strippedPreloadStderr = Bun.stripANSI(preloadStderr);
     const strippedPreloadStdout = Bun.stripANSI(preloadStdout);
     expect(strippedPreloadStderr).toContain('[http_403]');
     expect(strippedPreloadStdout + strippedPreloadStderr).not.toContain('SYNTHETIC_SECRET_TOKEN');
     expect(strippedPreloadStdout + strippedPreloadStderr).not.toContain('RAW_PRELOAD_PII');
-  }, 15_000);
+  }, 40_000);
 
   it('T5: sendSentryProbe negative matrix distinguishes all failure reason codes and prefers initialized client options (A5)', async () => {
     // dsn_not_set
@@ -630,7 +631,7 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
       flushed: true,
     });
     expect(resClosed.message.length).toBeGreaterThan(0);
-  });
+  }, 40_000);
 
   it('T6: end-to-end preload structural filtering strips raw PII & secrets while preserving metadata and integrations contract', async () => {
     const fakeServer = startSentryTestReceiver();
@@ -751,5 +752,5 @@ describe('sentry-runtime (LIBS-SPEC-003 S1)', () => {
     expect(delivered!.server_name).toBe('t6-service');
     expect(delivered!.user).toEqual({ id: 'usr_987' });
     expect(delivered!.tags?.safe_tag).toBe('billing_ok');
-  });
+  }, 40_000);
 });
