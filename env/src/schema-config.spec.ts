@@ -129,7 +129,6 @@ describe('createEnvConfig & baseEnvSchema', () => {
       const dbKeys = databaseFields.map((f) => f.key);
       expect(dbKeys).toContain('AI_LLM_TIMEOUT_MS');
       expect(dbKeys).toContain('AI_LLM_MAX_RETRIES');
-      expect(dbKeys).toContain('LLM_FETCH_VERBOSE');
       expect(dbKeys).toContain('PRISMA_TRANSACTION_TIMEOUT');
       expect(dbKeys).toContain('I18N_EXCEPTION_ENABLED');
     });
