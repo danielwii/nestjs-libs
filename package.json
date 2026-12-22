@@ -20,7 +20,7 @@
   "lint-staged": {
     "*.ts": [
       "prettier --write",
-      "oxlint --type-aware --fix"
+      "oxlint --type-aware --fix --no-error-on-unmatched-pattern"
     ]
   },
   "dependencies": {
