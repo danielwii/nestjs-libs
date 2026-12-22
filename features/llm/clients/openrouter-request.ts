@@ -4,9 +4,20 @@
  */
 import { applyOpenRouterDeny } from '@app/utils/openrouter-deny';
 
-import { getModel, getModelId, isModelSpecValid, parseModelSpec, resolveThinkingForModel } from '../types/model.types';
+import {
+  findUnregisteredModel,
+  getModel,
+  getModelId,
+  parseModelSpec,
+  resolveThinkingForModel,
+} from '../types/model.types';
 
-import type { LLMModelKey, OpenRouterModelOptions, OpenRouterProviderRouting } from '../types/model.types';
+import type {
+  LLMModelKey,
+  LLMModelSpec,
+  OpenRouterModelOptions,
+  OpenRouterProviderRouting,
+} from '../types/model.types';
 
 // Same shape as the AI SDK's JSONObject, written here so that this file does not need the package even for types
 type JSONValue = null | string | number | boolean | JSONObject | JSONValue[];
@@ -108,7 +119,7 @@ export interface OpenRouterRequest {
   model: string;
   /** The primary model and its fallbacks, in order; absent without a fallback. */
   models?: string[];
-  reasoning?: { effort: 'none' | 'low' | 'medium' | 'high' };
+  reasoning: { effort: 'none' | 'low' | 'medium' | 'high' };
   provider: Record<string, unknown>;
 }
 
@@ -119,12 +130,13 @@ export interface OpenRouterRequest {
  * honoured in full (unknown model, fallback, reason or routing profile, or a fallback that rejects the reason) throws.
  *
  * @example
- * buildOpenRouterRequest('openrouter:gemma-4-31b-it?reason=none&openrouter.routing=latency')
+ * buildOpenRouterRequest('openrouter:gemma-4-31b-it?openrouter.routing=latency')
  * // { model: 'google/gemma-4-31b-it', reasoning: { effort: 'none' }, provider: { sort: 'latency', data_collection: 'deny' } }
  */
 export function buildOpenRouterRequest(spec: string): OpenRouterRequest {
-  if (!isModelSpecValid(spec)) throw new Error(`Model spec "${spec}" names a model that is not registered`);
-  const { key, thinking, invalidReason, fallbackModels, openrouter } = parseModelSpec(spec);
+  const unknown = findUnregisteredModel(spec);
+  if (unknown !== undefined) throw new Error(`Model "${unknown}" in "${spec}" is not registered`);
+  const { key, thinking, invalidReason, fallbackModels, openrouter } = parseModelSpec(spec as LLMModelSpec);
   if (invalidReason !== undefined) throw new Error(`Unknown reason "${invalidReason}" in "${spec}"`);
   const keys: LLMModelKey[] = [key, ...fallbackModels];
   const foreign = keys.find((candidate) => getModel(candidate).provider !== 'openrouter');
@@ -133,15 +145,15 @@ export function buildOpenRouterRequest(spec: string): OpenRouterRequest {
   const routing = resolveOpenRouterOptions(openrouter, (name) => {
     throw new Error(`Unknown OpenRouter routing profile "${name}" in "${spec}"`);
   });
-  // An omitted reason stays omitted: the model's own default applies
-  const effort = thinking && resolveThinkingForModel(key, thinking).thinking;
+  // As in LLM.*: an omitted reason means none, raised where the model cannot stop reasoning
+  const effort = resolveThinkingForModel(key, thinking ?? 'none').thinking;
   // One request carries one reasoning setting, so a fallback that rejects it would never answer
-  const unusable = effort && fallbackModels.find((k) => resolveThinkingForModel(k, effort).thinking !== effort);
+  const unusable = fallbackModels.find((k) => resolveThinkingForModel(k, effort).thinking !== effort);
   if (unusable) throw new Error(`Fallback "${unusable}" in "${spec}" does not accept reason=${effort}`);
   return applyOpenRouterDeny({
     model: getModelId(key),
     ...(fallbackModels.length > 0 ? { models: keys.map((candidate) => getModelId(candidate)) } : {}),
-    ...(effort ? { reasoning: { effort } } : {}),
+    reasoning: { effort },
     ...routing?.openrouter,
   });
 }

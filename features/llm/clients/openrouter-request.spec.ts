@@ -1,4 +1,6 @@
-import { validateModelKey, validateModelSpec } from '../types/model.types';
+import { LLMModelField } from '@app/env';
+
+import { validateLLMConfiguration, validateModelKey, validateModelSpec } from '../types/model.types';
 import { buildOpenRouterRequest } from './openrouter-request';
 
 import { describe, expect, it } from 'bun:test';
@@ -17,9 +19,10 @@ describe('buildOpenRouterRequest', () => {
     });
   });
 
-  it('sends only the model and the data policy for a bare key', () => {
+  it('reads an omitted reason as none, like LLM.*', () => {
     expect(buildOpenRouterRequest(GEMMA)).toEqual({
       model: 'google/gemma-4-31b-it',
+      reasoning: { effort: 'none' },
       provider: { data_collection: 'deny' },
     });
   });
@@ -34,12 +37,13 @@ describe('buildOpenRouterRequest', () => {
     [`${GEMMA}?fallback=google:gemini-2.5-flash`, 'not an OpenRouter model'],
     [`${GEMMA}?reason=none&fallback=openrouter:glm-5.3-flash`, 'does not accept reason=none'],
     [`${GEMMA}?reason=minimal`, 'Unknown reason'],
+    [`${GEMMA}?tier=flex`, 'has been removed'],
     [`${GEMMA}?openrouter.routing=no-such-profile`, 'Unknown OpenRouter routing profile'],
   ])('refuses %s', (spec, message) => {
     expect(() => buildOpenRouterRequest(spec)).toThrow(message);
   });
 
-  it('loads and type-checks without the AI SDK', async () => {
+  it('loads without the AI SDK, and imports none of its types', async () => {
     const entry = `${import.meta.dir}/openrouter-request.ts`;
     expect(await Bun.file(entry).text()).not.toMatch(/from '(ai|@ai-sdk\/|@openrouter\/)/);
     const built = await Bun.build({ entrypoints: [entry], packages: 'external', target: 'bun' });
@@ -62,5 +66,18 @@ describe('start-up validation of fallback models', () => {
       code: 'UNKNOWN_MODEL',
       message: expect.stringContaining('"openrouter:no-such-model" is not registered'),
     });
+  });
+
+  it('makes the start-up check fail for a configured field', () => {
+    const field = 'TEST_UNREGISTERED_FALLBACK_MODEL';
+    LLMModelField()({}, field);
+    process.env[field] = spec;
+    try {
+      const result = validateLLMConfiguration();
+      expect(result.valid).toBe(false);
+      expect(result.errors.join()).toContain(`[${field}] Model "openrouter:no-such-model" is not registered`);
+    } finally {
+      delete process.env[field]; // an unset field is skipped, so nothing is left behind for other tests
+    }
   });
 });

@@ -1126,7 +1126,7 @@ type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
  * - 调用方仍可通过显式参数覆盖
  *
  * 支持的参数：
- * - reason: thinking effort（none/low/medium/high）
+ * - reason: thinking effort（none/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高）
  *
  * @example
  * 'openrouter:grok-4.3?reason=low'  // Grok + low reasoning
@@ -2199,7 +2199,8 @@ export function isModelSpecValid(spec: string): spec is LLMModelSpec {
   return qIdx === -1 || findRemovedModelSpecParam(new URLSearchParams(spec.slice(qIdx + 1))) === undefined;
 }
 
-function findUnregisteredModel(spec: string): string | undefined {
+/** The first model a spec names, primary or fallback, that is not registered. */
+export function findUnregisteredModel(spec: string): string | undefined {
   const qIdx = spec.indexOf('?');
   const baseKey = qIdx === -1 ? spec : spec.slice(0, qIdx);
   const fallbacks = qIdx === -1 ? [] : (new URLSearchParams(spec.slice(qIdx + 1)).get('fallback') ?? '').split(',');
