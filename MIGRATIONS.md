@@ -1,5 +1,13 @@
 # Migrations
 
+## A model spec with an unregistered fallback no longer starts
+
+- **`isModelSpecValid`, `LLMModelSpecSchema`, `validateModelKey` and `validateModelSpec` now check every `fallback=` model.** An unknown
+  one was skipped with a warning, so the service ran without the fallback it asked for. `bootstrap()` now refuses to start and names it.
+  Before upgrading, check the model specs in code and in the config table. A call at run time still skips it.
+- **New `buildOpenRouterRequest(spec)`** (`@app/features/llm/clients/openrouter-request`) for a service that calls OpenRouter without the AI
+  SDK: it returns `model`, `models`, `reasoning` and `provider`, with `data_collection: 'deny'`. Delete hand-written equivalents.
+
 ## `PromptBuilder` names the configured language and asks for the matching script
 
 - **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,
@@ -14,12 +22,12 @@
 
 Every HTTP and GraphQL error response now takes its text from `toPublicError` (`@app/nest/exceptions/public-error`):
 
-| Error | Text a user gets |
-| --- | --- |
+| Error                                               | Text a user gets                                                                                |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | this service's `Oops` / `Oops.Block` / `Oops.Panic` | its `userMessage`, as before; blank becomes the category's preset (was `Internal server error`) |
-| Nest `HttpException` family | a preset chosen by HTTP status, unless the product lists the sentence (below) |
-| `ZodError`, Prisma, `FetchError` | the category's preset (was a fixed English sentence) |
-| anything else | `Internal server error`, as before |
+| Nest `HttpException` family                         | a preset chosen by HTTP status, unless the product lists the sentence (below)                   |
+| `ZodError`, Prisma, `FetchError`                    | the category's preset (was a fixed English sentence)                                            |
+| anything else                                       | `Internal server error`, as before                                                              |
 
 The error code, HTTP status, response shape and gRPC payloads are unchanged. In the `errors` field, shape, `path` and `code` are
 unchanged and each sentence becomes the one shown in `message`. The replaced text is still logged, now with `route=`.

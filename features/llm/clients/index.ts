@@ -45,13 +45,14 @@ export {
   vertexGlobal,
 } from './llm.clients';
 // 工厂函数与 OpenRouter 扩展点（需要自定义配置时使用）
+export { createOpenRouterClient, openrouterOptions } from './openrouter.client';
 export {
-  createOpenRouterClient,
+  buildOpenRouterRequest,
   getOpenRouterRoutingProfile,
-  openrouterOptions,
   registerOpenRouterRoutingProfile,
+  type OpenRouterRequest,
   type OpenRouterRoutingProfile,
-} from './openrouter.client';
+} from './openrouter-request';
 
 // Compiled instructions boundary helpers
 export {

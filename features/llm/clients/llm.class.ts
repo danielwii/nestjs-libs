@@ -67,7 +67,7 @@ import {
 } from './error-diagnostics';
 import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
-import { resolveOpenRouterOptions } from './openrouter.client';
+import { resolveOpenRouterOptions } from './openrouter-request';
 import { disableThinkingOptions, reasoningEffortOptions } from './options.helpers';
 import { createFallbackStreamModel, normalizeAbortReason } from './stream-fallback';
 import { createStreamLifecycle } from './stream-lifecycle';
