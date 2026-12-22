@@ -599,6 +599,16 @@ tests:
     slice: S4
     negative: false
     check: "unee-server 配套鎖版升級新版 libs＋modx 插件後，確認中文直返與正則已移除、巢狀 getMessagesByLocale（:696-727 / controller:66）契約不破壞、表外鍵零 LLM 外流，並完成 1 處 Oops.Block.NotFound 與 8 處 Oops.Validation 之盤點與遷移回歸。"
+  - id: T12
+    covers: [M5]
+    slice: S3
+    negative: false
+    check: "calo-server STG 上線驗收（非單元測試；唯讀查庫＋讀執行中 pod＋實際請求；防止「合併即上線但欄位、回填或開關與預期不符」）。全部符合才算過：(1) STG 執行的映像對應合併後 commit，pod 正常；(2) _prisma_migrations 中 20261221230000 這支 finished_at 非空、rolled_back_at 為空，且無其他失敗列；(3) infra.i18n_messages 遷移前既有列：is_ai_generated=false 者 is_manual_override=true 占 100%，is_ai_generated=true 者 is_manual_override=false 占 100%，列數對齊合併前重取的基線（12-21 盤點非 AI／AI 為 245／35），遷移後新增列另計；(4) 上線後 15 分鐘內 i18n 相關的欄位不存在錯誤為 0 次；(5) 讀執行中程序得到的 I18N_EXCEPTION_ENABLED 為 true（若為 false，錯誤翻譯未啟用，(6) 不得判過，先回報）；(6) 以英文語系實打 HTTP 與 GraphQL 各一個已登記錯誤碼，回傳英文；一個未登記錯誤碼，回傳原文且 DB 與 LLM 呼叫皆為 0；工單 translateTemplate 一例，結果與升級前相同；並取得 Calo 產品 UAT 簽收。任一不符即未通過：該切片維持 done: false，先退回上一版映像或回報，不以單元測試或 CI 綠代替。依據：Prisma migrate 的完成紀錄欄位、ein/operations ec2a1250 基線、migration.sql 回填條件。"
+  - id: T13
+    covers: [M6]
+    slice: S4
+    negative: false
+    check: "unee-server STG 上線驗收（非單元測試；唯讀查庫＋讀執行中 pod＋實際請求；防止「合併即上線但欄位、回填或開關與預期不符」）。全部符合才算過：(1) STG 執行的映像對應合併後 commit，pod 正常；(2) _prisma_migrations 中 20261221230000 這支 finished_at 非空、rolled_back_at 為空，且無其他失敗列；(3) public.i18n_messages 遷移前既有列：is_ai_generated=false 者 is_manual_override=true 占 100%，is_ai_generated=true 者 is_manual_override=false 占 100%，列數對齊合併前重取的基線（12-21 盤點非 AI／AI 為 30／32），遷移後新增列另計；(4) 上線後 15 分鐘內 i18n 相關的欄位不存在錯誤為 0 次；(5) 讀執行中程序得到的 I18N_EXCEPTION_ENABLED 為 true；(6) 以英文語系實打一個已登記錯誤碼，回傳英文；一個未登記錯誤碼（0x0302MG40001 或同類），回傳原文且 DB 與 LLM 呼叫皆為 0；GET /i18n/download-messages 不含 errors.*。任一不符即未通過：該切片維持 done: false，先退回上一版映像或回報，不以單元測試或 CI 綠代替。依據：Prisma migrate 的完成紀錄欄位、ein/operations ec2a1250 基線、migration.sql 回填條件。"
 
 slices:
   - id: S1
@@ -797,7 +807,7 @@ verdicts: []
 
 ## 驗收條件（單元測試以外之完成判準，`VER-01`）
 
-除 Test Plan A 的自動化測試（T1–T11）與靜態語言檢查外，各切片須通過以下可觀測端到端完成判準，方可判定完成：
+除 Test Plan A 的自動化測試（T1–T11）、STG 上線驗收（T12、T13，通過條件見該兩列）與靜態語言檢查外，各切片須通過以下可觀測端到端完成判準，方可判定完成：
 
 1. **S1（`nestjs-libs`）完成判準**：
    - `bun run typecheck`、`bun run typecheck:tsc` 與 lint 通過（零新增 `any`、零未授權破壞性型別變更，並附移除 `II18nService.prisma` 之 `TS2741`/`TS2339` 遷移說明）。
@@ -832,5 +842,5 @@ verdicts: []
   - `P2` 四庫唯讀副本盤點完成（`ein/operations ec2a1250`，`2026-12-21T22:08:12-13Z`，`$0` 僅 `SELECT`）：四庫皆缺 `source_hash`、`is_manual_override`；Unee STG（`public`）`30/32`（`errors.%` `18/20`）、Unee Prod（`public`）`32/32`（`errors.%` `19/19`）、Calo STG（`infra`）`245/35`（`errors.%` `241/29`，`zh-Hant 4`）、Calo Prod（`infra`）`206/0`（`errors.%` `206/0`）。
   - `calo/output-designer` `159f7225` 確認 `calo-server` 無 `A2`/`A5`/`N5`/`download-messages` 風險、`#1178` 與 `S3` 正交（`S3` 直接基於 `dev` 切入，保留 `ErrorMessageDef` 與 `translateTemplate`）；`unee/developer` `59f047f0` 確認 `unee-server origin/dev@750eb686`（`libs@7b0aa103`、open PR=0、`LocalOnlyGuard`、無 `A2` 碰撞、`A5` 有落差、`getAllMessages` 僅 controller/service 讀），另唯讀掃描確認 `unee` 1 處 `Oops.Block.NotFound`（`voiceprint.service.ts:230`）＋8 處 `Oops.Validation` 且無 `$$`/`$&` 錯誤原文。
   - `S3`（`calo-contract`＋`calo-server` 2 PR，經 `calo:designer` 跨塊審核並指派開發席；`calo:hygiene-dev` 已依拓撲邊界退回 `a0eaaba4`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
-  - **部署時序與開關更正（2026-12-22T10:22Z）**：原驗收把「合併」與「部署 STG」當成兩步，且先前裁決以「Unee Prod 開關為關」為前提，兩者都與實際不符；已更正「部署時序」「開關現況」「回滾方式」與驗收條件第 3 項。需求、切片、介面與點數不變。`calo-server#1191` 已合入 `dev @ 4bb49728`，STG 對帳與產品 UAT 未完成，故 `S3.1` 維持 `done: false`。
+  - **部署時序與開關更正（2026-12-22T10:22Z）**：原驗收把「合併」與「部署 STG」當成兩步，且先前裁決以「Unee Prod 開關為關」為前提，兩者都與實際不符；已更正「部署時序」「開關現況」「回滾方式」與驗收條件第 3 項。需求、切片、介面與點數不變。`calo-server#1191` 已合入 `dev @ 4bb49728`，STG 對帳與產品 UAT 未完成，故 `S3.1` 維持 `done: false`。同步新增 `T12`／`T13`，把 STG 上線的通過與不通過條件寫成測試計畫列；缺漏原因是 P2 標 Ready 前自檢未套用 `spec-review` 既有的「Done is a row」（安裝與上線也要成列並寫明通過條件），非規則缺失。
   - **P2 Ready 前 `spec-review` 自檢補強（回饋 `VER-01:Q1` / `VER-07:Q1`）**：① 已於 `驗收條件` 第 3 項補齊單元測試以外的可觀測完成判準（實庫 `prisma migrate diff` 與 STG 回填前後計數對齊 `ec2a1250`、`calo-admin-web` 寫入口核查、真實 HTTP/GraphQL/gRPC/`translateTemplate`/產品 UAT 簽收、Unee `A5` 設定與 `LocalOnlyGuard` 實測、Rendered Prompt 檢查），並納入後續 Ready 前自檢必查項「**是否明列單元測試以外之實庫／端到端／UAT 驗收依據**」；② 已於 `工作量估算與推導依據` 表將 `S3` 拆為 `1 + 2 = 3`（`calo-contract` 遷移＋`calo-server` 接入回歸）及 `S4` 拆為 `1 + 1 = 2`（`unee-contract` 遷移＋`unee-server` 升級回歸），逐項引用 `ec2a1250`、`159f7225`、`59f047f0` 盤點依據。
