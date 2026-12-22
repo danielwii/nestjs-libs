@@ -422,6 +422,65 @@ describe('schema configuration sync', () => {
   });
 });
 
+// Both entries must store what the code declares. A process's environment differs from its siblings' and may hold secrets.
+describe('stored defaultValue comes from the declaration, never from the environment', () => {
+  class LegacyEnvs extends AbstractEnvironmentVariables {
+    @DatabaseField('string') SAMPLE_CREDENTIAL?: string = undefined;
+    @DatabaseField('number') SAMPLE_RETRIES: number = 3;
+  }
+  const schemaEnvs = z.object({
+    SAMPLE_CREDENTIAL: asDatabaseField(z.string().optional(), { format: 'string' }),
+    SAMPLE_RETRIES: asDatabaseField(coerceNumber(z.number().default(3)), { format: 'number' }),
+    I18N_EXCEPTION_ENABLED: asDatabaseField(coerceBoolean(z.boolean().default(false)), { format: 'boolean' }),
+  });
+  const entries = {
+    'class entry': () => {
+      const config = new AppConfigure(LegacyEnvs, { scope: 'sample-app' });
+      return { vars: config.vars, sync: async (client: ISysAppSettingClient) => void (await config.sync(client)) };
+    },
+    'schema entry': () => {
+      const config = createEnvConfig(schemaEnvs, { loadDotEnv: false, scope: 'sample-app' });
+      return {
+        vars: config.vars,
+        sync: async (client: ISysAppSettingClient) => void (await config.sync(client))._unsafeUnwrap(),
+      };
+    },
+  };
+  const supplied = {
+    SAMPLE_CREDENTIAL: 'env-only-credential',
+    SAMPLE_RETRIES: '9',
+    I18N_EXCEPTION_ENABLED: 'true',
+  };
+
+  for (const [name, start] of Object.entries(entries)) {
+    test(`${name}: environment values stay in the process and out of every stored row`, async () => {
+      Object.assign(process.env, supplied);
+      const config = start();
+      const db = store([
+        row('SAMPLE_RETRIES', null, { scope: 'shared', defaultValue: '9', createdBy: 'sample-app' }), // written before the fix
+      ]);
+      await config.sync(db.client);
+
+      expect(config.vars).toMatchObject({ SAMPLE_CREDENTIAL: 'env-only-credential', SAMPLE_RETRIES: 9 });
+      expect(JSON.stringify(db.rows)).not.toContain('env-only-credential');
+      const stored = Object.fromEntries(db.rows.map((record) => [record.key, record.defaultValue]));
+      expect(stored).toMatchObject({ SAMPLE_CREDENTIAL: null, SAMPLE_RETRIES: '3', I18N_EXCEPTION_ENABLED: 'false' });
+    });
+
+    test(`${name}: two processes of one service with different environments stop writing after the first sync`, async () => {
+      Object.assign(process.env, supplied);
+      const api = start();
+      for (const key of Object.keys(supplied)) Reflect.deleteProperty(process.env, key);
+      const scheduler = start();
+      const db = store();
+      await api.sync(db.client);
+      db.writes.length = 0;
+      for (const process of [scheduler, api, scheduler]) await process.sync(db.client);
+      expect(db.writes).toEqual([]);
+    });
+  }
+});
+
 describe('configuration ingress', () => {
   test('number coercion accepts numeric text but does not turn booleans or containers into numbers', () => {
     const field = coerceNumber(z.number().default(4));

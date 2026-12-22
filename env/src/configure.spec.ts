@@ -605,7 +605,7 @@ describe('AppConfigure', () => {
         expect(staticSpy).toHaveBeenCalledTimes(1);
         const calls = staticSpy.mock.calls[0] as any[];
         expect(calls[0]).toBe(mockPrisma);
-        expect(calls[1]).toEqual(appConfig.originalVars);
+        expect(calls[1]).toMatchObject({ KEY: 'default' });
         expect(calls[2]).toBe(appConfig.vars);
       } finally {
         (AppConfigure as any).syncFromDB = originalSyncFromDB;
@@ -1494,8 +1494,8 @@ describe('AppConfigure', () => {
     });
 
     // 归属隔离止住了写循环，但它是静音的。shared 字段按定义应当全网一个默认值，
-    // 值不一致就是有人用错了（子类改了基类默认值，或部署 env 覆盖了它 ——
-    // 注意 defaultValue 取自 env 解析后的值）。只在值真的不同时才报。
+    // 值不一致就是有人用错了（子类改了基类默认值）。defaultValue 只取声明的默认值，
+    // 部署 env 不参与。只在值真的不同时才报。
     it('reports a conflict when another service stored a different default for a shared field', async () => {
       class Envs {
         @DatabaseField('boolean', 'verbose fetch log')
