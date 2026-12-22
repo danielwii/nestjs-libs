@@ -1,9 +1,9 @@
-# 錯誤有限集：長期方案（完整版，待獨立審查）
+# 錯誤有限集：長期方案（獨立審查通過，待 Daniel 定）
 
 - 提出：nestjs-libs/modx-maintainer，2026-12-22
 - 依據：Daniel `inbound:ca3dca12`「这里能完善设计个长期方案吗？说白了本质就是我们自己的问题我们可以有限集处理外部的都是无限级的。」；`#49d712f1`「不应该把外部的暴露出去」；`inbound:6f1ea380`「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊」
 - 關係：`LIBS-SPEC-004` 的 P3 併成本方案第 1 階段；`NESTLIBS-TASK-41`（長碼清理）維持獨立，不併入
-- 狀態：Daniel 於 `#a85b2a84` 定「先写方案，然后独立 claude plan review。」本文為完整方案，送獨立審查；審完再請他定。本文不授權實作
+- 狀態：Daniel 於 `#a85b2a84` 定「先写方案，然后独立 claude plan review。」本文為完整方案，獨立審查第 3 輪 PASS（見文末審查紀錄）。本文不授權實作
 
 ## 一句話
 
@@ -57,7 +57,7 @@
 
 | 不變量 | 型別 | 執行期出口 | CI |
 | --- | --- | --- | --- |
-| I1 自己的錯誤要登記 | 第 4 階段移除舊建構子後成立 | 沒登記的換成預設句；內建例外只放行清單裡的固定文字 | 新增未登記的擋下；清單由程式碼掃出，只減不增 |
+| I1 自己的錯誤要登記 | 第 4 階段移除舊建構子後成立 | 沒登記的：同語言回原文，其餘換成預設句；內建例外只放行清單裡的固定文字。第 4 階段後不再有沒登記的 | 新增未登記的擋下；清單由程式碼掃出，只減不增 |
 | I2 外部不外露 | 外部類型的句子只能寫死 | 清單外的內建例外、其他服務傳來的句子一律不輸出 | 掃描把 `getErrorMessage()`、`error.message`、`userMessage`、`stack` 放進回應或存庫欄位的地方 |
 | I3 外部必轉換 | `external` 是原話唯一能放的欄位 | — | 接外部服務的入口清單，新增沒列的擋下 |
 | I4 來源明確 | 還原跨服務錯誤只有一個入口，由它標 `mesh` | 沒標顯示「未標」 | — |
@@ -118,20 +118,23 @@ throw (DEVICE_ERRORS[raw.code] ?? errors.DEVICE_UNAVAILABLE)({ external: { provi
  * 單一出口的第一步（libs）：只依「錯誤從哪裡來」決定翻譯鍵與可公開的原文；永不回 Error.message。
  * 有沒有登記、語言相不相同，由 modx 的翻譯服務接著判斷，因為登記目錄在它那裡。
  */
-declare function toPublicError(error: unknown, policy: BuiltinMessagePolicy): {
+declare function toPublicError(error: unknown, policy: PublicMessagePolicy, route: { verbatim: boolean }): {
+  /** 查譯文用的鍵；`fixed` 清單的句子還沒登記，用 `errors.builtin.<原文雜湊>`，目錄裡不會有 */
   key: string;
+  /** 查不到譯文又不能用原文時改用的預設句：`errors.<類型>` 或 `errors.http.<狀態>` */
+  fallbackKey: string;
   source: string;
   /** 確知原文語言才有值；其他服務傳來的一律換成預設句，所以必有值 */
   sourceLocale?: string;
   params?: Record<string, string | number>;
-  /** 客戶端或裝置靠原字判斷，不翻譯、照原樣輸出；只來自 policy.verbatim */
+  /** 客戶端或裝置靠原字判斷，不翻譯、照原樣輸出；只來自 policy.verbatim 或裝置路由標記 */
   verbatim?: true;
 };
 
-interface BuiltinMessagePolicy {
+interface PublicMessagePolicy {
   /** 由程式碼掃出的固定文字，完全相符才放行；仍照語言規則 */
   fixed: ReadonlySet<string>;
-  /** 客戶端或裝置比對原字的句子（完全相符或指定開頭），每條寫明誰在讀、何時移除 */
+  /** 優先於 fixed，內建例外與 Oops 都適用。客戶端或裝置比對原字的句子（完全相符或指定開頭），每條寫明誰在讀、何時移除 */
   verbatim: readonly { match: string; kind: 'exact' | 'prefix'; reader: string; exit: string }[];
 }
 ```
@@ -170,27 +173,34 @@ interface BuiltinMessagePolicy {
 | 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；沒見過的供應商碼改用預設錯誤 | 存量基準歸零 | 舊版 Unee iOS 靠 `0x0305` 前綴重試；Calo 三個客戶端比對既有碼（碼不改，所以不受影響） |
 | 4 拆舊 | 移除自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串、基準清單 | I1–I5 依「各條靠什麼保證」表成立；CI 掃描長期保留 | 無 |
 
-Unee #364 與 Calo 正式版只等第 1 階段。
+Unee #364 只等 1a，Calo 正式版只等 1b。
 
 ## 各階段細節
 
-### 第 1 階段：堵住外露（約 25 點）
+### 第 1 階段：堵住外露（約 27 點，分兩段）
+
+| 段 | 內容 | 點數 | 誰在等 |
+| --- | --- | --- | --- |
+| 1a | libs、modx、兩個 contract、unee-marsgate-service、Unee | 20 | Unee #364 |
+| 1b | Calo 三個服務、`fixed` 清單、客戶端文字盤點 | 7 | Calo 正式版 |
+
+兩段共用的介面在 1a 就定好；Calo 的盤點只擋 1b。
 
 **出口規則**（分兩步：libs 決定可公開的原文，modx 決定顯示哪種語言）
 
-| 錯誤 | 可公開的原文（libs） |
+| 錯誤（由上往下，先符合先用） | 可公開的原文（libs） |
 | --- | --- |
+| 裝置路由，或文字在 `verbatim` 清單（`Oops` 與內建例外都算） | 原文字，不翻譯 |
 | 本服務自己拋的 `Oops` | 它的 `userMessage`（外部類型已由型別限制成寫死的句子；`errorCode` 是變數時也當外部類型限制） |
 | 其他服務傳來的 | 該類型的預設句。`businessCode` 等於 `errorCode` 的是對方的內建例外，改依 HTTP 狀態選句 |
-| 內建例外，文字在 `fixed` 清單 | 原文字，語言為產品宣告的語言 |
-| 內建例外，文字在 `verbatim` 清單 | 原文字，不翻譯 |
+| 內建例外，文字在 `fixed` 清單 | 原文字，語言為產品宣告的語言，帶自己的鍵與該狀態的 `fallbackKey` |
 | 其他內建例外（含所有動態文字） | 依 HTTP 狀態的預設句：400、401、403、404、409、413、422、429、其他 4xx、5xx，鍵為 `errors.http.<狀態>`；不看 `code`，因為 404 現在對到身分驗證 |
 | 其他任何例外 | 未知錯誤那句 |
 
 接著由 modx 決定顯示什麼：
 1. 鍵已登記（第 1 階段指「在產品靜態目錄裡」）→ 目錄譯文。
 2. 沒登記，但原文語言和用戶相同 → 原文。
-3. 其餘 → 該類型或該狀態的預設句，再轉成用戶語言。
+3. 其餘 → `fallbackKey` 的預設句，再轉成用戶語言。
 
 - **開關只管動態補譯**：`I18N_EXCEPTION_ENABLED` 關閉時，隨程式碼打包的靜態譯文照樣查，只停掉資料庫與模型。這樣止血時仍顯示正確語言。沒有安裝 i18n 的服務，預設句用 libs 的中文原文，和現在的工廠文案一致。
 - **補譯只用目錄或預設句當原文**：不把拋錯當下傳入的文字送模型或存庫。
@@ -198,48 +208,59 @@ Unee #364 與 Calo 正式版只等第 1 階段。
 - `toErrorDescriptor` 維持原樣給日誌與 gRPC 用，只在 HTTP 與 GraphQL 出口轉換，所以 gRPC 內容不變。
 - 對外的 `code`、HTTP 狀態、欄位結構都不變。第 1 階段不把內建例外改成 `Oops`，因為那會改掉 `code`。
 - libs 自己的固定英文句（如 `Invalid parameters`）改用登記鍵；`AI04` 的句子改成以固定原因為鍵。
-- 裝置端點整條路由列為 `verbatim`，機器代號照舊輸出。
+- 裝置端點用路由標記，由過濾器讀出後傳入，機器代號照舊輸出。
+- **原文照樣進日誌**，附請求路徑；客戶端回報「請求無法處理」時查得到。
+- **別的服務的話不能包成自己的**：calo-server 把 browser agent 的 `err.details` 放進 `userMessage`、類型又是內部的（`browser-agent-call.ts`），這種要標 `origin: 'mesh'`，出口就會換成預設句。不改 `userMessage` 本身，calo-agents 會讀它。
+- **還原入口只准兩個 contract 用**，由 CI 檢查；它可以收變數，別處用就等於繞過型別限制。
 
 | 倉 | 改哪裡 | 點數 |
 | --- | --- | --- |
 | nestjs-libs | 新增 `preset-error-source.ts`（類型句與 HTTP 狀態句的中文原文）、`public-error.ts`（`toPublicError`）、還原跨服務錯誤的專用入口（標 `mesh`，可收變數）；內建例外清單的介面與裝置路由標記；`oops.ts` 的 `FixedUserMessage` 與 `AI04`；`oops-error.ts` 可選 `origin`；`any-exception.filter.ts` 改走新出口；`i18n.interface.ts` 可選 `sourceLocale`；MIGRATIONS | 7 |
 | modx | `i18n.service.ts` 無譯文出口收成一個、開關改成只管動態補譯、補譯只用目錄原文、刪 `getExternalMessage`；產生 `fixed` 清單的掃描；`error-catalog.ts` 補預設句譯文；可選 `ERROR_SOURCE_LOCALE`；CI：漢字檢查、非字面基準、預設句完整性、外露掃描 | 6 |
 | 兩個 contract | 還原與連不上都改走 libs 的專用入口；外部工廠套 `FixedUserMessage`；`browser-task/index.ts` 的回傳型別收窄 | 3 |
-| Calo | calo-server 同步範本、整理 29 處中文原文、修出口清單查出的外露、更新 `AGENTS.md` 範例；產生 `fixed` 清單（約 334 句）並列出 `verbatim`；calo-agents、calo-voice 同步 contract，三個服務一致 STG 才會推進 | 5 |
+| Calo | calo-server 同步範本、整理 29 處中文原文、修出口清單查出的外露、更新 `AGENTS.md` 範例；產生 `fixed` 清單（約 334 句）並列出 `verbatim`；browser agent 的錯誤標 `mesh`；共用錯誤函式（語音、裝置配對、任務）配合型別收緊；人工看完非字面的 `userMessage`；把 calo-agents 會傳來的碼補進目錄，用 STG 的 `catalog_miss` 日誌對帳；calo-agents、calo-voice 同步 contract，三個服務一致 STG 才會推進 | 7 |
 | Unee | `#364` 帶入新範本；外露點由 Unee 先行單獨修（`29a4a86f`）；歷史 `ackPayload` 的 `message` 與 `providerError.message` 讀取時依錯誤碼重出文案；把會跨服務傳來的碼（含 7 個 `MG` 碼）補進目錄；上 Prod 前宣告 `zh-Hans` | 4 |
 
-**開工前置**：盤點 Calo 六個客戶端對 `message`、`userMessage` 的文字比對（Unee 三個客戶端已查，沒有比對文字），結果列成 `verbatim` 清單。
+**1b 前置**：盤點 Calo 六個客戶端對 `message`、`userMessage`、`errors[].message` 的文字比對，沒盤完 Calo 就不套用（Unee 三個客戶端已查，沒有比對文字），結果列成 `verbatim` 清單。
 
-**上線順序**：libs → modx → 兩個 contract → unee-marsgate-service（含 Prod）→ Calo 三個服務一起、unee-server 單獨。每一步只依賴前一步；新增欄位都是可選，舊版照常運作。
+**上線順序**
+1. libs 第一個 PR：還原入口、可選欄位、出口規則。都是新增，舊版照常運作。
+2. modx 範本、兩個 contract 改用新入口。
+3. libs 第二個 PR：外部類型的句子只收寫死的。放在 contract 之後，因為 `unee-contract` 的 CI 跟著 libs `main` 走，先收緊會讓它全部變紅。收緊前先掃各倉會編譯失敗的地方。
+4. unee-marsgate-service（含 Prod）、unee-thirdparty-service。
+5. unee-server；Calo 三個服務一起。
+
+每個服務的 libs 與 contract 必須同一次升級：只升 libs 的話，跨服務錯誤沒有標記，會被當成自己的句子放出去。
 
 **驗收**
 1. 外部字串：讓供應商回一段可辨識的字，HTTP、GraphQL、聊天串流、`ackMessage`、`ackPayload`、`rawMessage`、正常 gRPC 回應、送模型的內容、翻譯資料表都找不到；日誌找得到。翻譯開關開、關各跑一次。另測一句動態內建例外（帶 ID 與函式庫錯誤文字），都不出現。
 2. 還原：模擬還沒升級的服務傳來 `0x0305` 與供應商中文原話，中文用戶看到預設句。
 3. 編譯：外部類型接變數、樣板字串或 `raw || '固定句'`，型別檢查必須失敗；還原入口照常可編譯。
-4. 語言矩陣：原文 en／zh-Hans × 用戶 en／zh-Hans／zh-Hant × 已登記／未登記／內建例外（清單內、清單外）／libs 固定句／跨服務（含對方的內建例外）× 開關開／關，沒有一格顯示別種語言；404 顯示「找不到」類的句子，422 有句子。`verbatim` 清單不在此限。
+4. 語言矩陣：原文 en／zh-Hans × 用戶 en／zh-Hans／zh-Hant × 已登記／未登記／內建例外（清單內、清單外）／libs 固定句／跨服務（含對方的內建例外）× 開關開／關，沒有一格顯示別種語言；404 顯示「找不到」類的句子，422 有句子。`verbatim` 清單不在此限。`fixed` 清單的句子對同語言用戶逐字不變。
 5. 相容：既有錯誤碼、HTTP 狀態、`extensions` 與 `errors` 結構、gRPC 內容、裝置端點回應、`verbatim` 清單的文字，逐一和改動前相同。
 6. 來源：自家服務回錯與連不上都標 `mesh`；沒標的顯示「未標」。
 7. STG：依 `LIBS-SPEC-004` T12、T13 對帳。
 
 **怎麼退**：各服務退回上一版映像；沒有資料庫結構變更。
 
-### 第 2 階段：建登記表（粗估 17 點）
+### 第 2 階段：建登記表（粗估 18 點）
 
 | 倉 | 改哪裡 | 點數 |
 | --- | --- | --- |
 | nestjs-libs | `defineErrors` 與工廠型別、`external` 欄位、參數校驗；跨服務格式送出端加 `domain`、`params` | 6 |
 | 兩個 contract | 會跨服務傳的錯誤改用登記表並補原文（現有約 210 個碼，只搬實際有人拋的；一碼多句的逐碼決定）；接收端讀 `domain`、`params`，轉拋保留最初的 `domain` | 6 |
-| modx | 由登記表產生原文那一欄；CI：新增的 `new Oops…`、內建例外、未登記碼一律紅，存量列基準，只減不增；加裝 `intl-messageformat` | 5 |
+| modx | 由登記表產生原文那一欄；CI：新增的 `new Oops…`、內建例外、未登記碼一律紅，存量列基準，只減不增；建立「接外部服務的入口清單」，新增沒列的紅；加裝 `intl-messageformat` | 6 |
 
 **驗收**：新增一個沒登記的錯誤，合併前檢查必須失敗；登記後缺譯文也失敗；新舊服務互傳四種組合（新對新、新對舊、舊對新、經過舊的中間服務）都不出現「{參數名}」，也不拒收。
 **怎麼退**：登記表與舊寫法並存，任何服務可單獨退版。
 
-### 第 3 階段：清存量（粗估 29 點，不確定性最大）
+### 第 3 階段：清存量（粗估 33 點，不確定性最大）
 
 | 批次 | 內容 | 點數 |
 | --- | --- | --- |
 | Calo 錯誤碼 | 396 個補登記與中英文案，先做用戶看得到的 29 個 | 8 |
 | Calo 內建例外 | 334 句固定文字與 228 處動態，按模組分批改成登記過的錯誤。這會改掉對外的 `code`，屬對外變更：逐條確認沒有客戶端比對舊碼，Hub 清單先加；`verbatim` 的等客戶端改按錯誤碼判斷後再換 | 13 |
+| Calo 外部服務 | 27 個外部類型的未登記碼與各接入點改用對照表 | 4 |
 | Unee | 15 處給人看的內建例外改登記；43 處裝置代號改成專用的機器錯誤型別；接外部服務改用對照表 | 4 |
 | 其他服務 | 玩偶平台、第三方服務、ai-persona 的動態 `Oops.Validation`（21、30、20 處） | 4 |
 
@@ -284,3 +305,6 @@ Unee #364 與 Calo 正式版只等第 1 階段。
   - BLOCKER：有客戶端靠英文句子走流程 → 固定文字列清單放行，客戶端比對的句子原樣輸出。
   - BLOCKER：翻譯開關關閉時英文用戶會看到中文 → 開關只管動態補譯，靜態譯文永遠查。審查引用的「正式環境開關是關的」是過時註解，實際為開，但設計問題成立。
   - 其餘：登記與語言判斷留在 modx；補 422 與跨服務 404；登記會改對外碼，移到第 3 階段；CI 掃描長期保留。
+- **第 3 輪獨立審查**（同日，第三個全新的 Claude Opus 5.6，審 `902189e9`）：**PASS，沒有 BLOCKER**；6 條應改、1 條可延後，全部採納：`fixed` 句子有自己的鍵與 `fallbackKey`；`verbatim` 優先且涵蓋 `Oops`；別的服務的話包成內部類型時標 `mesh`；libs 分兩個 PR；第 2、3 階段補外部入口清單與 Calo 對照表；第 1 階段拆成 1a、1b；Calo 補跨服務的碼。
+- **nestjs-libs/architect**（`059961aa`）：同意三處結論變更，附四個條件，已納入（libs 與 contract 同一次升級、還原入口只准 contract 用、原文進日誌附路徑、Calo 沒盤完不套用）。
+- 第 3 輪之後的修改沒有再送審。
