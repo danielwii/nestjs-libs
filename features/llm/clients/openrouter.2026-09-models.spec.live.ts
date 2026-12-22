@@ -27,6 +27,8 @@ interface CatalogModel {
 const catalogModels: readonly CatalogModel[] = [
   { key: 'openrouter:gemini-3.8-flash', modelId: 'google/gemini-3.8-flash', reasoningRequired: true },
   { key: 'openrouter:claude-sonnet-5.5', modelId: 'anthropic/claude-sonnet-5.5', reasoningRequired: true },
+  { key: 'openrouter:claude-sonnet-5.6', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
+  { key: 'openrouter:claude-opus-5.6', modelId: 'anthropic/claude-opus-5.6', reasoningRequired: true },
   { key: 'openrouter:gpt-6-luna', modelId: 'openai/gpt-6-luna', reasoningRequired: false },
 ];
 
@@ -149,6 +151,22 @@ describeOpenRouterLive('OpenRouter 2026-09 model catalog (live)', () => {
     expect(status).toBe(200);
     expect(toolNames(body)).toEqual(['record_city']);
   }, 60_000);
+
+  for (const modelId of ['anthropic/claude-sonnet-5.6', 'anthropic/claude-opus-5.6']) {
+    it(`${modelId} (mandatory reasoning) rejects tool_choice required`, async () => {
+      const { status, body } = await toolChoiceProbe(modelId, 'required');
+      console.log(`[openrouter-catalog-live] model=${modelId} tool_choice=required status=${status}`);
+      expect(status).toBe(400);
+      expect(body).toMatch(/forced tool use|tool_choice/i);
+    }, 60_000);
+
+    it(`${modelId} answers a tool call to tool_choice auto with one tool`, async () => {
+      const { status, body } = await toolChoiceProbe(modelId, 'auto');
+      console.log(`[openrouter-catalog-live] model=${modelId} tool_choice=auto status=${status}`);
+      expect(status).toBe(200);
+      expect(toolNames(body)).toEqual(['record_city']);
+    }, 60_000);
+  }
 
   it('anthropic/claude-sonnet-5 (reasoning optional) accepts tool_choice required', async () => {
     const { status, body } = await toolChoiceProbe('anthropic/claude-sonnet-5', 'required');

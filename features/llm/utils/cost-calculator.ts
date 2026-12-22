@@ -146,7 +146,9 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'anthropic/claude-sonnet-4.6': { input: 3.0, output: 15.0 },
   'anthropic/claude-sonnet-5': { input: 2.0, output: 10.0 },
   'anthropic/claude-sonnet-5.5': { input: 2.0, output: 10.0 },
+  'anthropic/claude-sonnet-5.6': { input: 2.0, output: 10.0 },
   'anthropic/claude-opus-5.5': { input: 4.0, output: 20.0 },
+  'anthropic/claude-opus-5.6': { input: 4.0, output: 20.0 },
   // 'anthropic/claude-opus-4.6': { input: 5.0, output: 25.0 }, // 停用于 2026-09-05
   // 'anthropic/claude-opus-4.7': { input: 5.0, output: 25.0 }, // 停用于 2026-09-05
   // 'anthropic/claude-opus-4.8': { input: 5.0, output: 25.0 }, // 停用于 2026-09-05

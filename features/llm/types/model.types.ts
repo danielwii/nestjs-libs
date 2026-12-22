@@ -618,6 +618,18 @@ export interface LLMModelRegistry {
   'openrouter:claude-sonnet-5.5': ModelConfig<'openrouter'>;
   'openrouter:anthropic/claude-sonnet-5.5': ModelConfig<'openrouter'>;
   /**
+   * Claude Sonnet 5.6 - 1M context / mandatory reasoning
+   *
+   * OpenRouter standard: Input $2/M, Output $10/M（与 Sonnet 5.5 同价）。
+   * Live 探测（2026-12-22）：raw `reasoning:{enabled:false}` → 400 "Reasoning is mandatory"，故 reasoningRequired: true；
+   * `tool_choice:"required"` → 400 "does not support forced tool use"，与 supportsForcedToolChoice 的推导一致
+   * （见 openrouter.2026-09-models.spec.live.ts）。
+   *
+   * @see https://openrouter.ai/anthropic/claude-sonnet-5.6
+   */
+  'openrouter:claude-sonnet-5.6': ModelConfig<'openrouter'>;
+  'openrouter:anthropic/claude-sonnet-5.6': ModelConfig<'openrouter'>;
+  /**
    * Claude Opus 4.6 — 停用于 2026-09-05（input ≥ $5/M）
    *
    * 定价参考（2026.05）：Input $5/M, Output $25/M, Context 1M
@@ -661,6 +673,17 @@ export interface LLMModelRegistry {
    */
   'openrouter:claude-opus-5.5': ModelConfig<'openrouter'>;
   'openrouter:anthropic/claude-opus-5.5': ModelConfig<'openrouter'>;
+  /**
+   * Claude Opus 5.6 - 1M context / frontier reasoning & agentic
+   *
+   * OpenRouter standard: Input $4/M, Output $20/M, Context 1M（与 Opus 5.5 同价）。
+   * Live 探测（2026-12-22）：raw `reasoning:{enabled:false}` → 400 "Reasoning is mandatory"，故 reasoningRequired: true
+   * （缺省 fallback 至 low）；`tool_choice:"required"` → 400 "does not support forced tool use"。
+   *
+   * @see https://openrouter.ai/anthropic/claude-opus-5.6
+   */
+  'openrouter:claude-opus-5.6': ModelConfig<'openrouter'>;
+  'openrouter:anthropic/claude-opus-5.6': ModelConfig<'openrouter'>;
 
   // ---- OpenAI GPT-5 ----
   /**
@@ -1533,6 +1556,15 @@ const modelRegistry = new Map<string, ModelConfig>([
     'openrouter:anthropic/claude-sonnet-5.5',
     { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.5', reasoningRequired: true },
   ],
+  // Claude Sonnet 5.6 — live (2026-12-22): reasoning cannot be disabled; forced tool_choice rejected
+  [
+    'openrouter:claude-sonnet-5.6',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
+  ],
+  [
+    'openrouter:anthropic/claude-sonnet-5.6',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
+  ],
   // Claude Opus 4.6
   // 停用于 2026-09-05（input ≥ $5/M）
   // ['openrouter:claude-opus-4.6', { provider: 'openrouter', modelId: 'anthropic/claude-opus-4.6' }],
@@ -1562,6 +1594,25 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'anthropic/claude-opus-5.5',
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
+  ],
+  // Claude Opus 5.6 — live (2026-12-22): reasoning cannot be disabled; forced tool_choice rejected
+  [
+    'openrouter:claude-opus-5.6',
+    {
+      provider: 'openrouter',
+      modelId: 'anthropic/claude-opus-5.6',
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
+  ],
+  [
+    'openrouter:anthropic/claude-opus-5.6',
+    {
+      provider: 'openrouter',
+      modelId: 'anthropic/claude-opus-5.6',
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
