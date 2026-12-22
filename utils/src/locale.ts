@@ -22,6 +22,7 @@ const CHINESE_SCRIPT_BY_REGION: Readonly<Record<string, string>> = {
 
 /**
  * The canonical BCP-47 form of a language tag, keeping script and region, or `null` when it names no real language.
+ * Settings a device may append (`-u-ca-roc`, a calendar) are dropped: they do not change the language.
  * Chinese must say which script: `zh-TW` becomes `zh-Hant-TW`, while bare `zh` and `zh-US` are `null`, not a guess.
  */
 export function canonicalizeLocaleTag(raw: string | null | undefined): string | null {
@@ -31,7 +32,7 @@ export function canonicalizeLocaleTag(raw: string | null | undefined): string | 
   if (NOT_A_LANGUAGE.test(language) || !languageNames.of(language)) return null;
   if (script && (NOT_A_SCRIPT.test(script) || !scriptNames.of(script))) return null;
   if (region && (NOT_A_REGION.test(region) || !regionNames.of(region))) return null;
-  if (language !== 'zh' || script) return locale.toString();
+  if (language !== 'zh' || script) return locale.baseName;
 
   const impliedScript = region && CHINESE_SCRIPT_BY_REGION[region];
   return impliedScript ? `zh-${impliedScript}-${region}` : null;

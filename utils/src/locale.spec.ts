@@ -24,13 +24,14 @@ describe('canonicalizeLocaleTag', () => {
     ['zh-Hant-CN', 'zh-Hant-CN'],
     ['zh-Hans', 'zh-Hans'],
     ['zh-Hant', 'zh-Hant'],
+    ['zh-Hant-TW-u-ca-roc', 'zh-Hant-TW'],
   ])('%p is %p', (raw, expected) => {
     expect(canonicalizeLocaleTag(raw)).toBe(expected);
   });
 
   it.each([
     ['Chinese without a script', ['zh', 'zh-US']],
-    ['no real region', ['zh-ZZ', 'en-ZZ', 'en-XA', 'en-XB', 'en-QM', 'en-QZ', 'en-AA']],
+    ['no real region', ['zh-ZZ', 'en-ZZ', 'en-XA', 'en-XB', 'en-QM', 'en-QZ', 'en-AA', 'en-AB']],
     ['no real script', ['en-Zzzz-US', 'en-Zyyy-US', 'en-Zinh-US', 'en-Zxxx-US', 'en-Xxxx-US', 'en-Qaaa-US']],
     ['no real language', ['xxx', 'xxx-US', 'und', 'mul', 'zxx', 'mis', 'qaa']],
     ['not BCP-47', ['en_US', 'x-foo', 'i-navajo', '', '   ', null, undefined]],
