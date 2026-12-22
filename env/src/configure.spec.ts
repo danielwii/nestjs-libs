@@ -1673,7 +1673,6 @@ describe('AppConfigure', () => {
         API_KEY: SysEnv.API_KEY,
         AI_LLM_TIMEOUT_MS: SysEnv.AI_LLM_TIMEOUT_MS,
         AI_LLM_MAX_RETRIES: SysEnv.AI_LLM_MAX_RETRIES,
-        LLM_FETCH_VERBOSE: SysEnv.LLM_FETCH_VERBOSE,
         PRISMA_TRANSACTION_TIMEOUT: SysEnv.PRISMA_TRANSACTION_TIMEOUT,
         I18N_EXCEPTION_ENABLED: SysEnv.I18N_EXCEPTION_ENABLED,
       };
@@ -1716,13 +1715,12 @@ describe('AppConfigure', () => {
       };
     }
 
-    it('AppConfigure.sync propagates all 6 base @DatabaseField values to both vars and SysEnv and supports bidirectional toggles', async () => {
+    it('AppConfigure.sync propagates all 5 base @DatabaseField values to both vars and SysEnv and supports bidirectional toggles', async () => {
       const savedSysEnv = snapshotSysEnvDbFields();
       const savedKeys = [
         'API_KEY',
         'AI_LLM_TIMEOUT_MS',
         'AI_LLM_MAX_RETRIES',
-        'LLM_FETCH_VERBOSE',
         'PRISMA_TRANSACTION_TIMEOUT',
         'I18N_EXCEPTION_ENABLED',
       ] as const;
@@ -1761,6 +1759,7 @@ describe('AppConfigure', () => {
             deprecatedAt: null,
             createdBy: 'calo-server',
           },
+          // Left behind by a version that still had this setting: ignored, never applied.
           {
             key: 'LLM_FETCH_VERBOSE',
             scope: 'shared',
@@ -1793,14 +1792,13 @@ describe('AppConfigure', () => {
         expect(appConfig.vars.API_KEY).toBe('db-api-key');
         expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(45_000);
         expect(appConfig.vars.AI_LLM_MAX_RETRIES).toBe(5);
-        expect(appConfig.vars.LLM_FETCH_VERBOSE).toBe(true);
         expect(appConfig.vars.PRISMA_TRANSACTION_TIMEOUT).toBe(18_000);
         expect(appConfig.vars.I18N_EXCEPTION_ENABLED).toBe(true);
+        expect(appConfig.vars).not.toHaveProperty('LLM_FETCH_VERBOSE');
 
         expect(SysEnv.API_KEY).toBe('db-api-key');
         expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(45_000);
         expect(SysEnv.AI_LLM_MAX_RETRIES).toBe(5);
-        expect(SysEnv.LLM_FETCH_VERBOSE).toBe(true);
         expect(SysEnv.PRISMA_TRANSACTION_TIMEOUT).toBe(18_000);
         expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
 
@@ -1829,7 +1827,6 @@ describe('AppConfigure', () => {
         'API_KEY',
         'AI_LLM_TIMEOUT_MS',
         'AI_LLM_MAX_RETRIES',
-        'LLM_FETCH_VERBOSE',
         'PRISMA_TRANSACTION_TIMEOUT',
         'I18N_EXCEPTION_ENABLED',
       ] as const;
@@ -1865,14 +1862,6 @@ describe('AppConfigure', () => {
             createdBy: 'calo-schema-app',
           },
           {
-            key: 'LLM_FETCH_VERBOSE',
-            scope: 'shared',
-            value: 'true',
-            format: 'boolean',
-            deprecatedAt: null,
-            createdBy: 'calo-schema-app',
-          },
-          {
             key: 'PRISMA_TRANSACTION_TIMEOUT',
             scope: 'shared',
             value: '22000',
@@ -1896,7 +1885,6 @@ describe('AppConfigure', () => {
         expect(SysEnv.API_KEY).toBe('schema-db-key');
         expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(60_000);
         expect(SysEnv.AI_LLM_MAX_RETRIES).toBe(3);
-        expect(SysEnv.LLM_FETCH_VERBOSE).toBe(true);
         expect(SysEnv.PRISMA_TRANSACTION_TIMEOUT).toBe(22_000);
         expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
 

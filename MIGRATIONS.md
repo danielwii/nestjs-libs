@@ -1,5 +1,19 @@
 # Migrations
 
+## `LLM_FETCH_VERBOSE` is removed: it printed API keys to stderr
+
+With `LLM_FETCH_VERBOSE` on, `ApiFetcher.fetch` turned on Bun's verbose fetch output, which writes `x-goog-api-key`, `api-key`,
+`x-api-key`, the query string and `set-cookie` to stderr in clear text (only `Authorization: Bearer` is masked). The setting is gone
+and `ApiFetcher.fetch` always passes `verbose: false`, so neither a caller nor `BUN_CONFIG_VERBOSE_FETCH` can turn that output on.
+
+- **Before upgrading, on every environment where it was ever on:** turn it off, check that the output stopped, then rotate the provider
+  keys that process used. The keys stay in the log store until its retention ends.
+- **Leftovers are harmless:** an `LLM_FETCH_VERBOSE` environment variable or `sys_app_settings` row is ignored. Remove the name from
+  specs that list the base settings.
+- **Diagnosing a provider connection:** each call logs `#fetch done` (debug) with status and duration, or `#fetch failed` (info)
+  with the error class and code. Neither holds headers or the query string.
+- `BUN_CONFIG_VERBOSE_FETCH` still affects requests that do not go through `ApiFetcher`. Do not set it in a deployed environment.
+
 ## A `@DatabaseField` without an initializer is managed in every process
 
 `@DatabaseField() FOO?: string;` on an `AbstractEnvironmentVariables` subclass was managed only in a process whose environment supplied

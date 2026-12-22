@@ -427,8 +427,8 @@ describe('stored defaultValue comes from the declaration, never from the environ
   class LegacyEnvs extends AbstractEnvironmentVariables {
     @DatabaseField('string') SAMPLE_CREDENTIAL?: string; // no initializer: managed all the same
     @DatabaseField('number') SAMPLE_RETRIES: number = 3;
-    // Differs from the base schema default (false), so a lost class initializer shows.
-    @DatabaseField('boolean') override LLM_FETCH_VERBOSE: boolean = true;
+    // Differs from the base schema default, so a lost class initializer shows.
+    @DatabaseField('number') override AI_LLM_MAX_RETRIES: number = 7;
   }
   const schemaEnvs = z.object({
     SAMPLE_CREDENTIAL: asDatabaseField(z.string().optional(), { format: 'string' }),
@@ -467,7 +467,7 @@ describe('stored defaultValue comes from the declaration, never from the environ
       expect(JSON.stringify(db.rows)).not.toContain('env-only-credential');
       const stored = Object.fromEntries(db.rows.map((record) => [record.key, record.defaultValue]));
       expect(stored).toMatchObject({ SAMPLE_CREDENTIAL: null, SAMPLE_RETRIES: '3', I18N_EXCEPTION_ENABLED: 'false' });
-      if (name === 'class entry') expect(stored).toMatchObject({ LLM_FETCH_VERBOSE: 'true' });
+      if (name === 'class entry') expect(stored).toMatchObject({ AI_LLM_MAX_RETRIES: '7' });
     });
 
     test(`${name}: two processes of one service with different environments stop writing after the first sync`, async () => {

@@ -1,5 +1,6 @@
 import { SysEnv } from '@app/env';
 import { getAppLogger } from '@app/utils/app-logger';
+import { describeError } from '@app/utils/describe-error';
 import { openRouterDeniedInit } from '@app/utils/openrouter-deny';
 
 // 代理配置：启动时读取一次，与 SysEnv 保持单一来源
@@ -47,12 +48,24 @@ export class ApiFetcher {
     ApiFetcher.logger
       .debug`#fetch url=${urlForLog(urlStr)} method=${method} bodyLen=${bodyLength} contentType=${contentType} hasAuth=${hasAuth} proxy=${!!proxyUrl}`;
 
-    const response = await fetch(url, {
-      ...options,
-      ...(proxyUrl ? { proxy: proxyUrl } : {}),
-      // Bun-specific: verbose 每次调用时读 SysEnv，支持 DB 热切换
-      ...(SysEnv.LLM_FETCH_VERBOSE ? { verbose: true } : {}),
-    });
+    const startedAt = performance.now();
+    const took = () => Math.round(performance.now() - startedAt);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        ...options,
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
+        // Bun's verbose output prints request and response headers and the full URL as they are, API keys included.
+        // Set here so that neither the caller nor BUN_CONFIG_VERBOSE_FETCH can turn it on.
+        verbose: false,
+      });
+    } catch (error) {
+      ApiFetcher.logger
+        .info`#fetch failed url=${urlForLog(urlStr)} method=${method} took=${took()}ms error=${describeError(error)}`;
+      throw error;
+    }
+    ApiFetcher.logger
+      .debug`#fetch done url=${urlForLog(urlStr)} method=${method} status=${response.status} took=${took()}ms`;
 
     // OpenRouter Grok: 过滤 reasoning.encrypted（加密 reasoning blob 无用且浪费 tokens）
     // 仅对 Grok 模型 + 非流式 JSON 响应生效，避免影响其他模型和流式调用

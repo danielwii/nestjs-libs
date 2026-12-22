@@ -304,10 +304,6 @@ export class AbstractEnvironmentVariables implements HostSetVariables {
   @DatabaseField('number', '默认 LLM 最大重试次数')
   AI_LLM_MAX_RETRIES: number = 2;
 
-  /** LLM fetch 详细日志（Bun verbose=true，打印 HTTP headers + TLS 到 stderr），用于诊断 provider 断连 */
-  @DatabaseField('boolean', 'LLM fetch 详细日志（Bun verbose，打印 HTTP headers + TLS 到 stderr）')
-  LLM_FETCH_VERBOSE: boolean = false;
-
   /**
    * 请求入口日志（LoggerInterceptor）是否写出 HTTP body / RPC payload 的值（凭据键已脱敏、长字符串已截断）。
    * 默认 false：只写顶层键个数与 payload 总长度。
@@ -646,10 +642,6 @@ export const baseEnvSchema = z.object({
   AI_LLM_MAX_RETRIES: asDatabaseField(coerceNumber(z.number().min(0).default(2)), {
     format: 'number',
     description: '默认 LLM 最大重试次数',
-  }),
-  LLM_FETCH_VERBOSE: asDatabaseField(coerceBoolean(z.boolean().default(false)), {
-    format: 'boolean',
-    description: 'LLM fetch 详细日志（Bun verbose，打印 HTTP headers + TLS 到 stderr）',
   }),
   // 不是 database field：打开会让请求内容进日志，只能由部署配置决定
   LOG_REQUEST_PAYLOADS: coerceBoolean(z.boolean().default(false)),
