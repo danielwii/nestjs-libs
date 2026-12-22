@@ -30,7 +30,7 @@
 | 供應商原話進 `userMessage` | `unee-marsgate-service:src/grpc/marsgate-error.interceptor.ts` 兩處（11:32Z 已於 `dev` 修正，`eff9886d`）；`unee-server:src/core/device/device-command.service.ts` 一處 |
 | 不經共用出口直接給用戶（`unee-server`） | AI 供應商錯誤原文寫進聊天串流：`group10-chat-stream.app-service.ts`、`group11-chat-stream.app-service.ts`；指令回執含錯誤原文與 **stack**：`device-command.service.ts` 的 `ackPayload`（GraphQL 有 `ackMessage`、`ackPayload`）；`device-tts.service.ts` 的 `ackPayload`；`provider-error.view.ts` 的 `rawMessage`；`device.service.ts` 的 `stateQueryWarning`；`reach-out.grpc.controller.ts` 的正常回應 |
 | 不經共用出口（calo-server） | 初掃 7 處候選，未逐一確認；倉內已有客戶端出口清單 `src/contract-ownership/client-exit-census.table.ts` 可當起點；它盤點的是提案內容，錯誤文字要另外搜 |
-| 客戶端靠英文句子走流程（calo-server） | `auth.service.ts` 註解：App 比對「Email already registered」（四處拋出）；同檔測試要求「not registered」可辨識；`CALENDAR_ACCOUNT_LIMIT_REACHED` 只存在於動態句子裡（`calendar-sync.controller.ts`、`mutation.resolver.ts`）。六個客戶端的文字比對還沒盤點 |
+| 客戶端靠英文句子走流程（calo-server） | `auth.service.ts` 註解：App 比對「Email already registered」（四處拋出）；同檔測試要求「not registered」可辨識；`CALENDAR_ACCOUNT_LIMIT_REACHED` 只存在於動態句子裡（`calendar-sync.controller.ts`、`mutation.resolver.ts`）。六個客戶端現行分支盤點（`42fa6361`）：都沒有比對這三句；只有 `calo-device` 四處比對文字——配對滿員的「device limit」（舊伺服器沒給錯誤碼時才用），其餘三處比對 GraphQL 引擎自己的校驗訊息，不經錯誤過濾器。已安裝的舊版 App 是否比對，查不到 |
 | 翻譯開關 | `I18N_EXCEPTION_ENABLED` 程式預設 `false`；Calo、Unee 的 STG 與 Prod 執行中實際都是 `true`（Ein 2026-12-22 直讀）。關閉時過濾器直接回原文，不查任何譯文 |
 | 內建例外的類型碼不準 | `error-descriptor.ts`：`NotFoundException` 對到 `0x0103`（身分驗證），一般 403 對到 `0x0101`。calo-server 的 `NotFoundException` 有 147 處 |
 | 給裝置看的機器代號 | `unee-server` 58 處內建例外中 43 處是韌體錯誤契約（`SESSION_EXPIRED`、`BATCH_GAP_<清單>` 等；`resource-ota-*.service.ts`、`firmware.controller.ts`），不是給人看的 |
@@ -182,9 +182,9 @@ Unee #364 只等 1a，Calo 正式版只等 1b。
 | 段 | 內容 | 點數 | 誰在等 |
 | --- | --- | --- | --- |
 | 1a | libs、modx、兩個 contract、unee-marsgate-service、Unee | 20 | Unee #364 |
-| 1b | Calo 三個服務、`fixed` 清單、客戶端文字盤點 | 7 | Calo 正式版 |
+| 1b | Calo 三個服務、`fixed` 清單 | 7 | Calo 正式版 |
 
-兩段共用的介面在 1a 就定好；Calo 的盤點只擋 1b。
+兩段共用的介面在 1a 就定好。
 
 **出口規則**（分兩步：libs 決定可公開的原文，modx 決定顯示哪種語言）
 
@@ -221,7 +221,7 @@ Unee #364 只等 1a，Calo 正式版只等 1b。
 | Calo | calo-server 同步範本、整理 29 處中文原文、修出口清單查出的外露、更新 `AGENTS.md` 範例；產生 `fixed` 清單（約 334 句）並列出 `verbatim`；browser agent 的錯誤標 `mesh`；共用錯誤函式（語音、裝置配對、任務）配合型別收緊；人工看完非字面的 `userMessage`；把 calo-agents 會傳來的碼補進目錄，用 STG 的 `catalog_miss` 日誌對帳；calo-agents、calo-voice 同步 contract，三個服務一致 STG 才會推進 | 7 |
 | Unee | `#364` 帶入新範本；外露點由 Unee 先行單獨修（`29a4a86f`）；歷史 `ackPayload` 的 `message` 與 `providerError.message` 讀取時依錯誤碼重出文案；把會跨服務傳來的碼（含 7 個 `MG` 碼）補進目錄；上 Prod 前宣告 `zh-Hans` | 4 |
 
-**1b 前置**：盤點 Calo 六個客戶端對 `message`、`userMessage`、`errors[].message` 的文字比對，沒盤完 Calo 就不套用（Unee 三個客戶端已查，沒有比對文字），結果列成 `verbatim` 清單。
+**`verbatim` 清單初稿**（客戶端盤點已完成，1b 前置解除）：「Email already registered」（舊版 App 可能比對）、「device limit」（Hub 舊伺服器相容）。GraphQL 引擎的校驗訊息（`Cannot query field …`、`clientSubmissionId`）不經錯誤過濾器，維持原樣，並加一條測試防止誤改。
 
 **上線順序**
 1. libs 第一個 PR：還原入口、可選欄位、出口規則。都是新增，舊版照常運作。
@@ -289,7 +289,6 @@ Unee #364 只等 1a，Calo 正式版只等 1b。
 - Unee 玩偶韌體（沒有原始碼）；已發布的舊版 App 是否與盤點的分支一致。
 - calo-agents、calo-voice、unee-ai-persona 用工廠拋的錯誤有幾種。
 - 各倉接外部服務的入口總數。
-- Calo 六個客戶端對錯誤文字的比對（第 1 階段開工前置）。
 - 韌體是否讀取 OTA 端點的 `message`。
 - Unee `ackPayload` 查詢給哪些角色用。
 - 716 處內建例外中，多少是後台或服務間專用，用戶根本看不到。
