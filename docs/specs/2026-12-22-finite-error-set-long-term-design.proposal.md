@@ -45,8 +45,7 @@
 2. **I2 外部不外露**：外部的原話、對方的錯誤碼只存在 `external` 欄位，只進日誌與 Sentry；出口函式拿不到它。
 3. **I3 外部必轉換**：每個接外部服務的地方都有一張對照表，認得的對方碼轉成我們的錯誤；不認得的一律轉成該外部服務的預設錯誤。對照表可以不完整，結果仍然是有限集。
 4. **I4 來源明確**：每個錯誤帶 `origin`（`internal`／`mesh`／`external`）與 `domain`（最初出錯的服務，固定清單；中途轉拋不改）。來源由接入的程式標，不從錯誤碼或文字猜；沒標就是「未標」，不當成 `internal`，免得告警指錯人。
-5. **I5 能不能重試要明說**：錯誤帶 `retryable`，由登記表決定；客戶端不再從錯誤碼前綴猜。舊 App 還在用前綴，所以既有碼的前 6 位在它們退場前不改，即使分類不準。
-6. **I6 單一出口**：給用戶的文字只由一個函式產生，再由 i18n 轉譯。所有輸出（HTTP、GraphQL、NestJS 內建例外的 `message` 與 `errors`、正常回應裡夾帶的錯誤、即時訊息）都用它。
+5. **I5 單一出口**：給用戶的文字只由一個函式產生，再由 i18n 轉譯。所有輸出（HTTP、GraphQL、NestJS 內建例外的 `message` 與 `errors`、正常回應裡夾帶的錯誤、即時訊息）都用它。
 
 ## 流向
 
@@ -85,8 +84,6 @@ interface ErrorDef<P extends z.ZodType> {
   code: `0x${string}`;
   /** 422 為業務拒絕、4xx 為攔截、5xx 為故障；類別由它推得，不另設欄位 */
   httpStatus: number;
-  /** 同樣的請求稍後再送有沒有機會成功；客戶端據此決定重試 */
-  retryable: boolean;
   /** 原文，ICU 格式，語言為登記表的 sourceLocale；變動內容只能用具名參數 */
   source: string;
   params?: P;
@@ -107,12 +104,12 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 
 - **登記表放哪裡**：會跨服務傳的錯誤放 contract（現有 `OopsCode` 補上原文），只在本服務用的放本服務。
 - **原文只有一份**：原文用該產品的語言（libs `zh-Hans`、Calo `en`），只寫在登記表；modx 目錄裡該語言那一欄由登記表產生，目錄只手寫其他語言。第 1 階段的 `ERROR_SOURCE_LOCALE` 之後直接沿用 `sourceLocale`。
-- **跨服務格式**：錯誤描述新增可選 `domain`、`params`、`retryable`，舊欄位保留；`origin` 不上 wire，由接收端標。送出端一份手寫的 `GrpcError` 與接收端兩處（`grpc-error.ts`、`oops-error-middleware.ts`）要一起改；舊版接收端的 schema 會忽略新欄位，不會拒收。中間的舊服務轉拋時會丟掉新欄位：收到登記過的碼但缺參數，就改用類型原文，不顯示「{seconds}」。
+- **跨服務格式**：錯誤描述新增可選 `domain`、`params`，舊欄位保留；`origin` 不上 wire，由接收端標。送出端一份手寫的 `GrpcError` 與接收端兩處（`grpc-error.ts`、`oops-error-middleware.ts`）要一起改；舊版接收端的 schema 會忽略新欄位，不會拒收。中間的舊服務轉拋時會丟掉新欄位：收到登記過的碼但缺參數，就改用類型原文，不顯示「{seconds}」。
 - **來源與類型分開**：`0x0305` 混了供應商、自家服務與鎖失敗，但 iOS 靠它重試，所以不改碼，只用 `origin`、`domain` 標來源。
 - **`providerError` 欄位**：保留欄位與非空，值換成我們自己的碼；供應商碼只留在日誌。
 - **對方比較新、出口服務不認得這個碼**：改用該類型的原文再轉譯。這是退路唯一還需要的場合，另一個是完全沒預料到的例外。
 - **帶數字的句子**：用具名參數登記，例如「请等待 {seconds} 秒后重试」，`NESTLIBS-TASK-42` 記的缺口一併解決。
-- **既有錯誤碼一律不改**：它們同時是客戶端與後端的控制流程，Calo Android 以完整碼比對。用錯類型的（Redis 鎖、聊天回合）也先留著。
+- **既有錯誤碼一律不改**：它們同時是客戶端與後端的控制流程，Calo Android 以完整碼比對；舊版 Unee iOS 靠 `0x0305` 開頭決定重試，所以這個前綴不動。用錯類型的（Redis 鎖、聊天回合）也先留著。
 - **新增錯誤碼要先告知 Hub**：內建例外登記後會帶新的 `businessCode`，Hub 的已知清單沒加就會上報 Sentry；登記時同步加清單，或讓 Hub 不把新碼當異常。
 
 ## 比過的做法
@@ -132,10 +129,10 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 
 | 階段 | 做什麼 | 結束時成立 | 還在讀舊做法的 |
 | --- | --- | --- | --- |
-| 1 堵住外露 | 外部類型的 `userMessage` 只收寫死的句子（型別，過渡用）；`toPublicError`，NestJS 內建例外也走它；沒登記的錯誤語言不符時改用類型原文走 i18n；還原跨服務錯誤與連不上自家服務時標 `mesh`；修 `unee-server` 的外露點（玩偶平台兩處已由 `unee-marsgate-service#45` 合進 `dev`，Prod 未上） | I2、I6 對已知路徑成立；告警分得出「自家其他服務」 | 自由填寫的 `userMessage`、內建例外、拼接的供應商碼 |
-| 2 建有限集 | `defineErrors`；contract 錯誤補原文；接外部的地方改用對照表；新錯誤只能用登記表（CI 擋新增，內建例外也計入） | I1、I3、I4、I5 對新程式成立 | 存量拋錯點 |
-| 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；供應商碼移出 `oopsCode`，後端離線判斷改用我們的碼；iOS 改讀 `retryable` | 存量基準歸零 | 舊版 Unee iOS 靠 `0x0305` 前綴重試；Calo 三個客戶端比對既有碼（碼不改，所以不受影響） |
-| 4 拆舊 | 移除自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串、基準清單 | I1–I6 全由結構保證 | 無 |
+| 1 堵住外露 | 外部類型的 `userMessage` 只收寫死的句子（型別，過渡用）；`toPublicError`，NestJS 內建例外也走它；沒登記的錯誤語言不符時改用類型原文走 i18n；還原跨服務錯誤與連不上自家服務時標 `mesh`；修 `unee-server` 的外露點（玩偶平台兩處已由 `unee-marsgate-service#45` 合進 `dev`，Prod 未上） | I2、I5 對已知路徑成立，且 `unee-marsgate-service` 已上 Prod；告警分得出「自家其他服務」 | 自由填寫的 `userMessage`、內建例外、拼接的供應商碼 |
+| 2 建有限集 | `defineErrors`；contract 錯誤補原文；接外部的地方改用對照表；新錯誤只能用登記表（CI 擋新增，內建例外也計入） | I1、I3、I4 對新程式成立 | 存量拋錯點 |
+| 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；供應商碼移出 `oopsCode`，順序固定：先把 `unee-server` 用 `40001` 判斷離線的地方改讀我們的碼，再換 `providerError` 的輸出值 | 存量基準歸零 | 舊版 Unee iOS 靠 `0x0305` 前綴重試；Calo 三個客戶端比對既有碼（碼不改，所以不受影響） |
+| 4 拆舊 | 移除自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串、基準清單 | I1–I5 全由結構保證 | 無 |
 
 Unee #364 與 Calo 正式版只等第 1 階段。第 2 階段以後另外估、另外請 Daniel 定。
 
@@ -147,6 +144,10 @@ Unee #364 與 Calo 正式版只等第 1 階段。第 2 階段以後另外估、�
 - 第 1 階段後，內建例外的英文說明對其他語言的用戶會變成類型句，較籠統；後台人員若用中文介面也一樣。
 - 對照表列不全是正常的：不認得的會顯示預設錯誤，日誌保留對方原碼，之後再補。
 - 型別擋不住強制轉型；第 4 階段移除舊建構子後才沒有旁路。
+
+## 以後再說
+
+- **明說能不能重試（`retryable`）**：這次不加。前綴已決定不改，現在沒有人需要它；而且錯誤本身不知道請求能不能安全重送，Calo `TURN_OUTCOME_UNKNOWN` 是 `0x0305` 開頭但因可能已寫入而標 `retryable: false`。真要做時先定三件：只表示暫時性，自動重送只給可重複執行的操作；不知道就不給值；和 Calo 現有的 `data.retryable` 合成一個。
 
 ## 還沒查
 
