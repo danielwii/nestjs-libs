@@ -139,7 +139,7 @@ describe('Prompt', () => {
         <section name="conversation_history" purpose="用于参考">对话历史</section>
         <section name="empty_context"><empty /></section>
       </context>
-      <language priority="critical">Preferred response language: "中文". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
+      <language priority="critical">Preferred response language: "中文". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Keep the writing script of that message as well: answer Traditional Chinese in Traditional and Simplified Chinese in Simplified. Honor explicit requests to use another language or script (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language and script of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
       ------
       When responding, always consider all context items, and always prioritize higher-priority items first: critical > high > medium > low.
       Now:2024-01-15 Monday 10:30 in the morning (UTC)
@@ -186,7 +186,7 @@ describe('PromptBuilder', () => {
       <context>
         <section name="section" priority="critical">内容</section>
       </context>
-      <language priority="critical">Preferred response language: "zh-Hans". Use it when the user's message gives no clear language signal. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Honor explicit requests to use another language (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
+      <language priority="critical">Preferred response language: "Simplified Chinese". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here. Otherwise reply in the dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Keep the writing script of that message as well: answer Traditional Chinese in Traditional and Simplified Chinese in Simplified. Honor explicit requests to use another language or script (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language and script of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.</language>
       ------
       When responding, always consider all context items, and always prioritize higher-priority items first: critical > high > medium > low.
       Now:2024-01-15 Monday 10:30 in the morning (UTC)
@@ -208,7 +208,7 @@ describe('PromptBuilder', () => {
     const passage = 'The user explicitly asked you to speak English with them — treat this as a standing request.';
     const withStanding = PromptBuilder.from({ ...base, languageStanding: passage }).compile({ timezone: 'UTC' }).text;
     expect(withStanding).toContain(
-      `Standing language request (it takes precedence over the dominant language of the current message and over the configured fallback above, and stays in effect until the user makes a new explicit request): ${passage}`,
+      `Standing language request (it takes precedence over the dominant language and script of the current message and over the configured fallback above, and stays in effect until the user makes a new explicit request): ${passage}`,
     );
     // "configured fallback above" 必须真的在前文: 指令先于 standing 渲染
     expect(withStanding.indexOf('Preferred response language')).toBeLessThan(
@@ -227,7 +227,7 @@ describe('PromptBuilder', () => {
     }).compile({ timezone: 'UTC' }).text;
     expect(rendered).toContain('<language priority="critical">');
     expect(rendered).toContain(
-      `Standing language request (it takes precedence over the dominant language of the current message, and stays in effect until the user makes a new explicit request): ${passage}`,
+      `Standing language request (it takes precedence over the dominant language and script of the current message, and stays in effect until the user makes a new explicit request): ${passage}`,
     );
     expect(rendered).toContain('Reply in the dominant language of the user');
     expect(rendered).not.toContain('Preferred response language');
@@ -245,7 +245,7 @@ describe('PromptBuilder', () => {
       languagePolicy: 'system-output',
       languageStanding: passage,
     }).compile({ timezone: 'UTC' }).text;
-    expect(rendered).toContain('System output language: "en"');
+    expect(rendered).toContain('System output language: "English"');
     expect(rendered).not.toContain(passage);
     expect(rendered).not.toContain('Standing language request');
   });
@@ -288,6 +288,19 @@ describe('PromptBuilder', () => {
       objective: 'Classify',
     }).compile({ timezone: 'UTC' }).text;
     expect(omittedAll).not.toContain('<language');
+  });
+
+  it('names the configured language so Simplified and Traditional cannot be confused', () => {
+    const render = (language: string, languagePolicy: 'dialogue' | 'system-output') =>
+      PromptBuilder.from({ id: 'label', version: '1', role: 'r', objective: 'o', language, languagePolicy }).compile({
+        timezone: 'UTC',
+      }).text;
+    expect(render('zh-TW', 'dialogue')).toContain('Preferred response language: "Traditional Chinese (zh-Hant-TW)".');
+    expect(render('zh-Hans-CN', 'system-output')).toContain(
+      'System output language: "Simplified Chinese (zh-Hans-CN)".',
+    );
+    expect(render('en', 'dialogue')).toContain('answer Traditional Chinese in Traditional');
+    expect(render('en', 'system-output')).not.toContain('answer Traditional Chinese in Traditional');
   });
 
   it('renderStandingLanguagePreference 产出 canonical passage', () => {
@@ -368,7 +381,7 @@ describe('PromptBuilder', () => {
       languagePolicy: 'system-output',
     }).compile({ now: '2024-01-15T02:30:00Z', timezone: 'UTC' }).text;
 
-    expect(rendered).toContain('System output language: "zh-Hans"');
+    expect(rendered).toContain('System output language: "Simplified Chinese"');
     expect(rendered).toContain('content intended for storage, cards, or other UI output');
     expect(rendered).not.toContain("Match the user's current message language");
   });
