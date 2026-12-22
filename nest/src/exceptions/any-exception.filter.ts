@@ -82,17 +82,24 @@ export function clientAddr(req?: { ip?: string; headers?: unknown }): string {
 const routeForLog = (request: IdentityRequest | undefined): string => (request ? requestRouteForLog(request) : '');
 
 /**
- * What each field failed on. The response replaces these texts, so the log is the only place left that names the field.
- * Capped, because a caller decides how many items are invalid.
+ * What each field failed on, nested issues included. The response replaces these texts (`toPublicErrors`), so the log is
+ * the only place left that has them. Capped, because a caller decides how many items are invalid.
  */
 function validationDetailsForLog(errors: unknown): string[] {
   if (!Array.isArray(errors) || errors.length === 0) return [];
-  const details = errors.slice(0, 10).map((item: unknown) => {
-    if (typeof item !== 'object' || item === null) return String(item);
-    const { path, message } = item as { path?: unknown; message?: unknown };
-    return `${Array.isArray(path) ? path.map(String).join('.') : ''}: ${String(message)}`;
-  });
-  return [`${details.join('; ')}${errors.length > 10 ? ` (+${errors.length - 10})` : ''}`];
+  const details = flattenIssues(errors, []);
+  return [`${details.slice(0, 10).join('; ')}${details.length > 10 ? ` (+${details.length - 10})` : ''}`];
+}
+
+function flattenIssues(value: unknown, parentPath: readonly unknown[]): string[] {
+  if (Array.isArray(value)) return value.flatMap((item: unknown) => flattenIssues(item, parentPath));
+  if (typeof value !== 'object' || value === null) return [String(value)];
+  // Its fields may hold the rejected input, so only their names are logged
+  if (!('message' in value)) return [`{${Object.keys(value).join(', ')}}`];
+  const { path, message, errors, issues } = value as Record<string, unknown>;
+  const fullPath = [...parentPath, ...(Array.isArray(path) ? (path as unknown[]) : [])];
+  const nested = [errors, issues].filter(Array.isArray).flatMap((inner) => flattenIssues(inner, fullPath));
+  return [`${fullPath.map(String).join('.')}: ${String(message)}`, ...nested];
 }
 
 /**

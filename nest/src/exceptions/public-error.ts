@@ -16,6 +16,8 @@ import {
 
 import { createHash } from 'node:crypto';
 
+import { ZodError } from 'zod';
+
 import type { ErrorCodeValue } from './error-codes';
 import type { HttpErrorDescriptor } from './error-descriptor';
 import type { PublicMessagePolicy } from '@app/nest/common/i18n.interface';
@@ -74,7 +76,9 @@ export function toPublicError(
   const preset = isValidErrorCode(descriptor.code)
     ? presetByCode(descriptor.code)
     : presetByStatus(descriptor.httpStatus);
-  return route.verbatim ? { ...preset, source: descriptor.message, verbatim: true } : preset;
+  return route.verbatim && error instanceof ZodError
+    ? { ...preset, source: descriptor.message, verbatim: true }
+    : preset;
 }
 
 function fromOops(error: OopsError, policy: PublicMessagePolicy, verbatimRoute: boolean): PublicError {
@@ -122,12 +126,14 @@ function isVerbatim(text: string, policy: PublicMessagePolicy): boolean {
 /**
  * The `errors` field repeats the exception's text (`errors: 'Event not found'`, `[{ path, message }]`). Its shape and
  * paths are contract; every sentence in it becomes the one the user is shown. Zod nests the issues of a union under
- * `errors` and those of a record key or map entry under `issues`.
+ * `errors` and those of a record key or map entry under `issues`. An object without a `message` is not an issue this
+ * function understands (class-validator's `ValidationError` carries sentences and the rejected value), so it is not sent.
  */
 export function toPublicErrors(errors: unknown, publicMessage: string): unknown {
   if (typeof errors === 'string') return publicMessage;
   if (Array.isArray(errors)) return errors.map((item: unknown) => toPublicErrors(item, publicMessage));
   if (typeof errors !== 'object' || errors === null) return errors;
+  if (!('message' in errors)) return { message: publicMessage };
   return Object.fromEntries(
     Object.entries(errors).map(([key, value]) => {
       if (key === 'message') return [key, publicMessage];

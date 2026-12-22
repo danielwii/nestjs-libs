@@ -130,6 +130,20 @@ describe('toPublicError (T15)', () => {
     expect(toPublicError(new BadRequestException('not LIMIT_REACHED: 3'), policy).verbatim).toBeUndefined();
   });
 
+  it('on a device route sends Zod texts as thrown, but no database, fetch or unknown error', () => {
+    const device = { verbatim: true };
+    expect(toPublicError(new ZodError([]), policy, device)).toMatchObject({
+      source: 'Invalid parameters',
+      verbatim: true,
+    });
+    const fetchError = Object.assign(new Error(SECRET), { name: 'FetchError' });
+    for (const error of [fetchError, new Error(SECRET)]) {
+      const result = toPublicError(error, policy, device);
+      expect(result.verbatim).toBeUndefined();
+      expect(result.source).not.toContain('req_9f3');
+    }
+  });
+
   it('uses the category for errors this library words itself', () => {
     expect(toPublicError(new ZodError([]))).toMatchObject({ key: 'errors.0x0102' });
     expect(toPublicError(Object.assign(new Error(SECRET), { name: 'FetchError' }))).toMatchObject({
@@ -149,6 +163,12 @@ describe('toPublicErrors', () => {
     expect(toPublicErrors(undefined, 'P')).toBeUndefined();
   });
 
+  it('does not send an object it does not understand', () => {
+    const validationError = { property: 'email', value: 'user@example.com', constraints: { isEmail: SECRET } };
+    expect(toPublicErrors([validationError], 'P')).toEqual([{ message: 'P' }]);
+    expect(toPublicErrors({ formErrors: [], fieldErrors: { email: [SECRET] } }, 'P')).toEqual({ message: 'P' });
+  });
+
   it('replaces the sentences Zod nests inside a union or a record key', () => {
     const schema = z.object({
       union: z.union([z.string(SECRET), z.object({ a: z.number(SECRET) })]),
@@ -159,7 +179,12 @@ describe('toPublicErrors', () => {
     const shown = toPublicErrors(issues, 'P');
     expect(JSON.stringify(shown)).not.toContain('req_9f3');
     expect(shown).toMatchObject([
-      { code: 'invalid_union', path: ['union'], message: 'P' },
+      {
+        code: 'invalid_union',
+        path: ['union'],
+        message: 'P',
+        errors: [[{ path: [], message: 'P' }], [{ path: ['a'], message: 'P' }]],
+      },
       { code: 'invalid_key', path: ['record', 'b'], message: 'P', issues: [{ code: 'invalid_format', message: 'P' }] },
     ]);
   });
@@ -211,7 +236,12 @@ describe('AnyExceptionFilter exits (T16)', () => {
   }
 
   async function graphql(filter: AnyExceptionFilter, error: unknown) {
-    const host = new ExecutionContextHost([null, {}, { req: { headers: { 'x-locale': 'en' } } }, {}]);
+    const host = new ExecutionContextHost([
+      null,
+      {},
+      { req: { headers: { 'x-locale': 'en' }, method: 'POST', url: '/graphql?token=t' } },
+      {},
+    ]);
     host.setType('graphql');
     const thrown = await Promise.resolve(filter.catch(error, host) as Promise<unknown>).catch((e: unknown) => e);
     return thrown as GraphQLError;
@@ -309,6 +339,11 @@ describe('AnyExceptionFilter exits (T16)', () => {
       await http(new AnyExceptionFilter(), Oops.Validation('oops text'));
       await http(new AnyExceptionFilter(), Oops.Panic.Database('panic text'));
       await http(new AnyExceptionFilter(), new Error('unknown text'));
+      await graphql(new AnyExceptionFilter(), Oops.Validation('graphql oops text'));
+      await graphql(new AnyExceptionFilter(), new Error('graphql unknown text'));
+      const gift = z.object({ gift: z.union([z.string(), z.object({ amount: z.number('amount is required') })]) });
+      await http(new AnyExceptionFilter(), gift.safeParse({ gift: {} }).error);
+      await http(new AnyExceptionFilter(), new BadRequestException([{ property: 'email', value: 'user@example.com' }]));
     } finally {
       await resetLogTape();
     }
@@ -319,12 +354,19 @@ describe('AnyExceptionFilter exits (T16)', () => {
     for (const text of ['oops text', 'panic text', 'unknown text']) {
       expect(lines.find((entry) => entry.includes(text))).toContain('route=/api/things/42');
     }
+    for (const text of ['graphql oops text', 'graphql unknown text']) {
+      expect(lines.find((entry) => entry.includes(text))).toContain('route=/graphql');
+    }
+    expect(lines.join('')).not.toContain('token=t');
     const long = lines.find((entry) => entry.includes('bad field 9.'));
     expect(long).toContain('(+2)');
     expect(long).not.toContain('bad field 10.');
     // Which field failed is no longer in the response, so it has to be here
     expect(lines.some((entry) => entry.includes('name must be a string; age must be an integer'))).toBe(true);
     expect(lines.some((entry) => entry.includes('items.0: Invalid input'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('gift.amount: amount is required'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('{property, value}'))).toBe(true);
+    expect(lines.join('')).not.toContain('user@example.com');
   });
 
   it('does not leak framework text without any translation service', async () => {
