@@ -33,6 +33,7 @@
 | 來源欄位 `provider` | 自由字串；供應商、自家服務、內部模組混用 |
 | 錯誤碼清單 | 兩個 contract 各有一份 `OopsCode`，約 210 個，沒有原文與譯文 |
 | 客戶端看得到供應商碼 | `unee-server:src/interface/shared/provider-error.view.ts` 輸出 `providerCode`、`businessCode`（例：`MG40001`）；iOS、Android、管理後台都沒有拿它比對（`628b6f0c`） |
+| Calo 客戶端大量比對長碼 | 六個客戶端倉盤點（`dbfe9014`）：沒有比對 `MG*` 供應商碼（iOS 有一處比對 `AZURE_STT`）；Android 多為完整碼全等；iOS 多比對後綴；Hub 比對 `extensions.businessCode`，不認得的碼會當成契約漂移上報 Sentry |
 | Unee iOS 靠前綴決定重試 | `unee-ios:UascentTokenPolicy.swift#serverTransientCodePrefix`：`0x0305` 開頭就等 1 秒重試一次，含 `0x0305LK01`（鎖）與 `0x0305GRPC_TRANSPORT_ERROR`；`0x0405…`、`0x0401GN09` 不重試 |
 | Unee iOS 查詢固定選 `providerError` | `ToggleDeviceSleepMode`、`UpdateDeviceModeSchedule`；`businessCode` 為非空字串，欄位與非空都不能拿掉 |
 | 後端比對供應商碼 | `unee-server` 用 `40001` 判斷玩偶離線並標記狀態 |
@@ -111,7 +112,8 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 - **`providerError` 欄位**：保留欄位與非空，值換成我們自己的碼；供應商碼只留在日誌。
 - **對方比較新、出口服務不認得這個碼**：改用該類型的原文再轉譯。這是退路唯一還需要的場合，另一個是完全沒預料到的例外。
 - **帶數字的句子**：用具名參數登記，例如「请等待 {seconds} 秒后重试」，`NESTLIBS-TASK-42` 記的缺口一併解決。
-- **既有錯誤碼一律不改**：它們同時是客戶端與後端的控制流程。用錯類型的（Redis 鎖、聊天回合）也先留著。
+- **既有錯誤碼一律不改**：它們同時是客戶端與後端的控制流程，Calo Android 以完整碼比對。用錯類型的（Redis 鎖、聊天回合）也先留著。
+- **新增錯誤碼要先告知 Hub**：內建例外登記後會帶新的 `businessCode`，Hub 的已知清單沒加就會上報 Sentry；登記時同步加清單，或讓 Hub 不把新碼當異常。
 
 ## 比過的做法
 
@@ -132,7 +134,7 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 | --- | --- | --- | --- |
 | 1 堵住外露 | 外部類型的 `userMessage` 只收寫死的句子（型別，過渡用）；`toPublicError`，NestJS 內建例外也走它；沒登記的錯誤語言不符時改用類型原文走 i18n；還原跨服務錯誤與連不上自家服務時標 `mesh`；修 `unee-server` 的外露點（玩偶平台兩處已由 `unee-marsgate-service#45` 合進 `dev`，Prod 未上） | I2、I6 對已知路徑成立；告警分得出「自家其他服務」 | 自由填寫的 `userMessage`、內建例外、拼接的供應商碼 |
 | 2 建有限集 | `defineErrors`；contract 錯誤補原文；接外部的地方改用對照表；新錯誤只能用登記表（CI 擋新增，內建例外也計入） | I1、I3、I4、I5 對新程式成立 | 存量拋錯點 |
-| 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；供應商碼移出 `oopsCode`，後端離線判斷改用我們的碼；iOS 改讀 `retryable` | 存量基準歸零 | 舊版 iOS 靠 `0x0305` 前綴重試；Calo 客戶端待查 |
+| 3 清存量 | Calo 約 396 個錯誤碼與 716 處內建例外、Unee 58 處內建例外，逐批登記；供應商碼移出 `oopsCode`，後端離線判斷改用我們的碼；iOS 改讀 `retryable` | 存量基準歸零 | 舊版 Unee iOS 靠 `0x0305` 前綴重試；Calo 三個客戶端比對既有碼（碼不改，所以不受影響） |
 | 4 拆舊 | 移除自由填寫的建構子、`FixedUserMessage`、`buildExternalOopsCode`、`provider` 自由字串、基準清單 | I1–I6 全由結構保證 | 無 |
 
 Unee #364 與 Calo 正式版只等第 1 階段。第 2 階段以後另外估、另外請 Daniel 定。
@@ -148,7 +150,7 @@ Unee #364 與 Calo 正式版只等第 1 階段。第 2 階段以後另外估、�
 
 ## 還沒查
 
-- Calo 的 App、Hub 與裝置端比對哪些錯誤碼（已請 calo:designer 盤點）；Unee 玩偶韌體（沒有原始碼）；已發布的舊版 Unee App 是否與目前分支一致。
+- Unee 玩偶韌體（沒有原始碼）；已發布的舊版 App 是否與盤點的分支一致。
 - calo-agents、calo-voice、unee-ai-persona 用工廠拋的錯誤有幾種。
 - 各倉接外部服務的入口總數。
 - 716 處內建例外中，多少是後台或服務間專用，用戶根本看不到。
