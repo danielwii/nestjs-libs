@@ -1,5 +1,17 @@
 # Migrations
 
+## A model spec with an unregistered fallback no longer starts
+
+- **`isModelSpecValid`, `LLMModelSpecSchema`, `validateModelKey` and `validateModelSpec` now check every `fallback=` model.** An unknown
+  one was skipped with a warning, so the service ran without the fallback it asked for. In api mode `bootstrap()` now refuses to start and
+  names it; grpc and scheduler modes do not run this check, as before. Before upgrading, check the model specs in code and in the
+  config table. A call at run time still skips it.
+- **New `buildOpenRouterRequest(spec)`** (`@app/features/llm/clients/openrouter-request`) for a service that calls OpenRouter without the AI
+  SDK: it returns `model`, `models`, `reasoning` and `provider`, with `data_collection: 'deny'`. As in `LLM.*`, an omitted `reason` means
+  `none`. Delete hand-written equivalents.
+- **The routing-profile functions moved** from `clients/openrouter.client` to `clients/openrouter-request`. Imports from `@app/features/llm`
+  are unaffected.
+
 ## `PromptBuilder` names the configured language and asks for the matching script
 
 - **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,

@@ -1126,7 +1126,7 @@ type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
  * - 调用方仍可通过显式参数覆盖
  *
  * 支持的参数：
- * - reason: thinking effort（none/low/medium/high）
+ * - reason: thinking effort（none/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高）
  *
  * @example
  * 'openrouter:grok-4.3?reason=low'  // Grok + low reasoning
@@ -2190,14 +2190,21 @@ export function isModelRegistered(key: string): key is LLMModelKey {
 }
 
 /**
- * 检查 Model Spec 是否有效（支持 `provider:model?param=value` 格式）
+ * 检查 Model Spec 是否有效（支持 `provider:model?param=value` 格式）：主模型和每个 fallback 都已注册，且没有已移除的参数。
+ * 启动校验和配置 schema 都走这里；运行时 parseModelSpec 仍会跳过未注册的 fallback，不中断调用。
  */
 export function isModelSpecValid(spec: string): spec is LLMModelSpec {
+  if (findUnregisteredModel(spec) !== undefined) return false;
+  const qIdx = spec.indexOf('?');
+  return qIdx === -1 || findRemovedModelSpecParam(new URLSearchParams(spec.slice(qIdx + 1))) === undefined;
+}
+
+/** The first model a spec names, primary or fallback, that is not registered. */
+export function findUnregisteredModel(spec: string): string | undefined {
   const qIdx = spec.indexOf('?');
   const baseKey = qIdx === -1 ? spec : spec.slice(0, qIdx);
-  if (!modelRegistry.has(baseKey)) return false;
-  if (qIdx === -1) return true;
-  return findRemovedModelSpecParam(new URLSearchParams(spec.slice(qIdx + 1))) === undefined;
+  const fallbacks = qIdx === -1 ? [] : (new URLSearchParams(spec.slice(qIdx + 1)).get('fallback') ?? '').split(',');
+  return [baseKey, ...fallbacks.map((key) => key.trim()).filter(Boolean)].find((key) => !modelRegistry.has(key));
 }
 
 /**
@@ -2303,7 +2310,7 @@ export function validateModelKey(modelKey: string): { valid: boolean; error?: st
   if (!isModelSpecValid(modelKey)) {
     return {
       valid: false,
-      error: `Model "${modelKey}" is not registered. Available: ${getRegisteredModels().join(', ')}`,
+      error: `Model "${findUnregisteredModel(modelKey) ?? modelKey}" is not registered. Available: ${getRegisteredModels().join(', ')}`,
     };
   }
 
@@ -2430,7 +2437,7 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
       issues: [
         {
           code: 'UNKNOWN_MODEL',
-          message: `Model "${spec}" is not registered. Available: ${getRegisteredModels().join(', ')}`,
+          message: `Model "${findUnregisteredModel(spec) ?? spec}" is not registered. Available: ${getRegisteredModels().join(', ')}`,
         },
       ],
     };

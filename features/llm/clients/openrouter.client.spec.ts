@@ -4,7 +4,8 @@ import {
   getOpenRouterRoutingProfile as getPublicOpenRouterRoutingProfile,
   registerOpenRouterRoutingProfile as registerPublicOpenRouterRoutingProfile,
 } from '../index';
-import { openrouterOptions, registerOpenRouterRoutingProfile, resolveOpenRouterOptions } from './openrouter.client';
+import { registerOpenRouterRoutingProfile, resolveOpenRouterOptions } from './openrouter-request';
+import { openrouterOptions } from './openrouter.client';
 
 import { describe, expect, it } from 'bun:test';
 
