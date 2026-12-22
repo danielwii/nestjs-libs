@@ -130,7 +130,7 @@ requirements:
     scenario: "有人把供應商回傳的 message 接進 0x0305 錯誤的 userMessage。"
     why: "寫錯就編譯不過，不靠人記得。"
   - id: R2
-    text: "每個錯誤帶可選 origin（internal／mesh／external）；還原跨服務錯誤與連不上自家服務時由專用入口標 mesh；沒標顯示為未標，不當成 internal。標為 mesh 且沒登記的錯誤，不採用對方的 userMessage（出口規則見 LIBS-SPEC-004 R8 ②）。把其他服務的話包成內部類型的地方也要標。每個服務的 libs 與 contract 同一次升級。"
+    text: "每個錯誤帶可選 origin（internal／mesh／external）；還原跨服務錯誤與連不上自家服務時由專用入口標 mesh；沒標顯示為未標，不當成 internal。標為 mesh 且沒登記的錯誤，不採用對方的 userMessage，改用類型預設句；對方是內建例外（businessCode 等於 errorCode）時改用狀態預設句。這條加進 LIBS-SPEC-004 R8，排在 ① 之後。把其他服務的話包成內部類型的地方也要標。每個服務的 libs 與 contract 同一次升級。"
     level: Must
     state: phase
     phase: P1
@@ -472,7 +472,7 @@ throw (DEVICE_ERRORS[raw.code] ?? errors.DEVICE_UNAVAILABLE)({ external: { provi
 | ID | 需求 | Level | State／Phase | Revisit／Reason | 出處 | 誰做 | 場景 | 為什麼 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | R1 | 外部服務的原話與對方錯誤碼只能放 external／internalDetails，只進日誌與 Sentry。errorCode 為 0x0301–0x0305 時，Oops、Oops.Block、Oops.Panic 的 userMessage 只收字面值或常數；errorCode 是變數時同樣受限。例外只有跨服務還原的專用入口，且只准兩個 contract 呼叫。 | Must | phase P1 | — | Daniel #49d712f1；型別做法 architect 324a13e8、2a519d61；專用入口 獨立審查 7 + architect 059961aa | code | 有人把供應商回傳的 message 接進 0x0305 錯誤的 userMessage。 | 寫錯就編譯不過，不靠人記得。 |
-| R2 | 每個錯誤帶可選 origin（internal／mesh／external）；還原跨服務錯誤與連不上自家服務時由專用入口標 mesh；沒標顯示為未標，不當成 internal。標為 mesh 且沒登記的錯誤，不採用對方的 userMessage（出口規則見 LIBS-SPEC-004 R8 ②）。把其他服務的話包成內部類型的地方也要標。每個服務的 libs 與 contract 同一次升級。 | Must | phase P1 | — | Daniel #311549aa；獨立審查 2、R3-3；architect 059961aa | code | 還沒升級的服務傳來 0x0305 與供應商中文原話；出 500 告警時要知道找供應商還是自家哪個服務。 | 型別管不到別的服務；0x0305 混了供應商、連線失敗與 Redis 鎖，不能靠錯誤碼判斷。 |
+| R2 | 每個錯誤帶可選 origin（internal／mesh／external）；還原跨服務錯誤與連不上自家服務時由專用入口標 mesh；沒標顯示為未標，不當成 internal。標為 mesh 且沒登記的錯誤，不採用對方的 userMessage，改用類型預設句；對方是內建例外（businessCode 等於 errorCode）時改用狀態預設句。這條加進 LIBS-SPEC-004 R8，排在 ① 之後。把其他服務的話包成內部類型的地方也要標。每個服務的 libs 與 contract 同一次升級。 | Must | phase P1 | — | Daniel #311549aa；獨立審查 2、R3-3；architect 059961aa | code | 還沒升級的服務傳來 0x0305 與供應商中文原話；出 500 告警時要知道找供應商還是自家哪個服務。 | 型別管不到別的服務；0x0305 混了供應商、連線失敗與 Redis 鎖，不能靠錯誤碼判斷。 |
 | R3 | CI 掃描把 getErrorMessage()、error.message、userMessage、stack 放進回應、串流、回執或存庫欄位的地方；存量列基準，只減不增。這項掃描長期保留。 | Must | phase P1 | — | 獨立審查 3、12、R2-6 | code | 新增一個串流端點，出錯時直接寫出 error.message。 | 不經共用出口的輸出沒有型別能擋。 |
 | R4 | 拋錯只能選登記過的錯誤：原文、狀態碼由登記表提供，變動內容用具名參數；原文只寫一份，用產品的語言。接外部服務用對照表，不認得的用必填的預設錯誤。跨服務格式新增可選 domain（最初出錯的服務，轉拋不改）與 params，舊欄位保留。新增未登記的錯誤、內建例外或未列的外部入口，CI 擋下。 | Must | phase P2 | — | Daniel inbound:ca3dca12；architect 965dc398；AIP-193 | code | 供應商回了一個沒見過的錯誤碼。 | 有限集由結構保證，對照表可以不完整。 |
 | R5 | 既有錯誤碼一律不改；一碼多句的舊碼（GN01、GN02、AI04、SMSSendLimit）保留為通用句，需要具體文案的拋錯點改用新碼；已登記的 7 個 MG 碼保留，禁止把沒見過的供應商碼自動拼成新碼。新增 businessCode 前先加進 Hub 已知清單。 | Must | phase P2 | — | 客戶端盤點 628b6f0c、dbfe9014；獨立審查 10、11 | code | Android 以完整碼比對；Hub 遇到不認得的碼會上報 Sentry。 | 錯誤碼同時是控制流程。 |
