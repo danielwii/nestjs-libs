@@ -11,7 +11,8 @@ and `ApiFetcher.fetch` always passes `verbose: false`, so neither a caller nor `
 - **Leftovers are harmless:** an `LLM_FETCH_VERBOSE` environment variable or `sys_app_settings` row is ignored. Remove the name from
   specs that list the base settings.
 - **Diagnosing a provider connection:** each call logs `#fetch done` (debug) with status and duration, or `#fetch failed` (info)
-  with the error class and code. Neither holds headers or the query string.
+  with the error class and code. These lines and the existing `#fetch` line name the host only: `url=` became `host=` and
+  `contentType=` is gone, because a path or a caller-supplied header can carry a credential.
 - `BUN_CONFIG_VERBOSE_FETCH` still affects requests that do not go through `ApiFetcher`. Do not set it in a deployed environment.
 
 ## A `@DatabaseField` without an initializer is managed in every process

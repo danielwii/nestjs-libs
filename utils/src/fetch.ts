@@ -20,6 +20,11 @@ export function urlForLog(url: string): string {
   }
 }
 
+/** Host and port only; `-` when the URL cannot be parsed, so that no part of it is echoed. */
+function hostForLog(url: string): string {
+  return URL.canParse(url) ? new URL(url).host : '-';
+}
+
 /**
  * 支持代理的 fetch 包装
  *
@@ -42,11 +47,12 @@ export class ApiFetcher {
       : 0;
 
     const headers = options?.headers as Record<string, string> | undefined;
-    const contentType = headers?.['content-type'] ?? headers?.['Content-Type'] ?? '-';
+    // Only the host is logged: a path can carry a credential (`/bot<token>/getMe`), and so can any text the caller supplies.
+    const host = hostForLog(urlStr);
     const hasAuth = !!(headers?.['authorization'] ?? headers?.['Authorization']);
 
     ApiFetcher.logger
-      .debug`#fetch url=${urlForLog(urlStr)} method=${method} bodyLen=${bodyLength} contentType=${contentType} hasAuth=${hasAuth} proxy=${!!proxyUrl}`;
+      .debug`#fetch host=${host} method=${method} bodyLen=${bodyLength} hasAuth=${hasAuth} proxy=${!!proxyUrl}`;
 
     const startedAt = performance.now();
     const took = () => Math.round(performance.now() - startedAt);
@@ -61,11 +67,10 @@ export class ApiFetcher {
       });
     } catch (error) {
       ApiFetcher.logger
-        .info`#fetch failed url=${urlForLog(urlStr)} method=${method} took=${took()}ms error=${describeError(error)}`;
+        .info`#fetch failed host=${host} method=${method} took=${took()}ms error=${describeError(error)}`;
       throw error;
     }
-    ApiFetcher.logger
-      .debug`#fetch done url=${urlForLog(urlStr)} method=${method} status=${response.status} took=${took()}ms`;
+    ApiFetcher.logger.debug`#fetch done host=${host} method=${method} status=${response.status} took=${took()}ms`;
 
     // OpenRouter Grok: 过滤 reasoning.encrypted（加密 reasoning blob 无用且浪费 tokens）
     // 仅对 Grok 模型 + 非流式 JSON 响应生效，避免影响其他模型和流式调用

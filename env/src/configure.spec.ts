@@ -1718,6 +1718,7 @@ describe('AppConfigure', () => {
     it('AppConfigure.sync propagates all 5 base @DatabaseField values to both vars and SysEnv and supports bidirectional toggles', async () => {
       const savedSysEnv = snapshotSysEnvDbFields();
       const savedKeys = [
+        'LLM_FETCH_VERBOSE', // removed setting: a leftover environment value must not decide what this test sees
         'API_KEY',
         'AI_LLM_TIMEOUT_MS',
         'AI_LLM_MAX_RETRIES',
