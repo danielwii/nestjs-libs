@@ -23,7 +23,7 @@ priority:
   revisit: null
 efforts:
   open: false
-  note: "單一透明初估（Fibonacci）：P1 = 8 點（S1 = 3 [S1.1:1, S1.2:2]；S2 = 5 [S2.1:2, S2.2:3]），P2 = 5 點（S3 = 3 [S3.1:3]；S4 = 2 [S4.1:2]），原核准合計 13 點；2026-12-22 依 Daniel #ba54ec28／#17de3872 新增 P3 = 7 點（S5 = 2 [S5.1:1, S5.2:1]；S6 = 5 [S6.1:3, S6.2:2]）與 P2 增補 3 點（S3.2:2, S4.2:1），現合計 23 點。對標 nestjs-libs#156（Fetch Headers＋測試約 2 點）與 modx#28（i18n addon 改版約 3–5 點）；最大不確定性為 S3/S4 線上 DB 歷史列與 Unee 巢狀回傳遷移；待架構席 e81e1c97 缺口複核放行後連同推導依據正式報 Daniel 確認。"
+  note: "單一透明初估（Fibonacci）：P1 = 8 點（S1 = 3 [S1.1:1, S1.2:2]；S2 = 5 [S2.1:2, S2.2:3]），P2 = 5 點（S3 = 3 [S3.1:3]；S4 = 2 [S4.1:2]），原核准合計 13 點；2026-12-22 依 Daniel #ba54ec28／#17de3872 新增 P3 = 10 點（S5 = 4 [S5.1:1, S5.2:3]；S6 = 6 [S6.1:3, S6.2:3]）與 P2 增補 8 點（S3.2:5, S4.2:3），現合計 31 點；依獨立審查三輪後的範圍重估。對標 nestjs-libs#156（Fetch Headers＋測試約 2 點）與 modx#28（i18n addon 改版約 3–5 點）；最大不確定性為 S3/S4 線上 DB 歷史列與 Unee 巢狀回傳遷移；待架構席 e81e1c97 缺口複核放行後連同推導依據正式報 Daniel 確認。"
 depends_on:
   - ref: CALO-SPEC-122
     scope: "S0 (@app/utils/locale)"
@@ -60,6 +60,10 @@ decisions:
   - id: "#49d712f1"
     kind: cited
     source: "card #49d712f1 自由回覆「错了， 不是外部错误没有信息没有译文，而是不应该把外部的暴露出去。」/ inbound:30cc4a56-15de-4ef2-9392-493b5831cf3e"
+    decided_by: Daniel
+  - id: "#643d6bdd"
+    kind: cited
+    source: "card #643d6bdd 自由回覆「方案定了就沉淀到spec吧，然后我想了下还是 i18n 优先做。」/ inbound:bd72954e-c6c2-4722-ad75-ab9eb5b78d28；本席讀法：先做 i18n（本規格 P3），錯誤有限集其餘部分移到 LIBS-SPEC-005（12:20Z 已回 Daniel）"
     decided_by: Daniel
   - id: "#d84ff4f6"
     kind: cited
@@ -112,10 +116,11 @@ problem:
       - S1（nestjs-libs）：保留 PR #156 的 Fetch Headers 讀取與去除 II18nService Prisma 耦合；私有化不可按碼動態快取清單（0x0101GN01、0x0101GN02、0x0101VALIDATION_ERROR、0x0305AI04）並僅匯出純判斷函式 `isCodeCacheableErrorKey(key)`（只判框架是否禁止，絕不授予表外鍵補譯資格）；新增 optional `cacheableByCode`（僅能額外收緊為 false、絕不可解禁黑名單或表外鍵）；新增 `UNKNOWN_ERROR_I18N_KEY = 'errors.0x0405GN99'`（僅作內部翻譯鍵，非 wire code）；維持 gRPC 不翻譯、內部細節照常進日誌與 Sentry。
       - S2（modx registry/addons/i18n）：重構為無源語假設、無直返捷徑之新版 i18n 插件；執行順序為目標語正規化 → L1 靜態目錄命中即返 → **嚴格封閉有限集檢查 `staticCatalogKeys.has(req.key)`（未登錄鍵零 DB/零 singleflight/零 LLM，走 R8 退路）** → 已登錄缺目標語才檢 `isCodeCacheableErrorKey(key) && cacheableByCode !== false` → L2 `async-cache-dedupe` → L3 Prisma `i18n_messages`（新增可空 `source_hash` 與 `is_manual_override`，預設 `false`＋升級 fail-safe 回填舊 `is_ai_generated=false AND source_hash IS NULL` 列為 `is_manual_override=true`）→ L4 Singleflight LLM 補譯與 fail-soft 保底；徹底移除 `detectLanguage` 與 `error-source.ts`；宣告最低相容 `nestjs-libs` 版本；附可執行 TS AST 雙基線 8 位棘輪門禁腳本（含基線防增）；復用 `zod`、`Intl.Locale`＋`@formatjs/intl-localematcher`、`@formatjs/icu-messageformat-parser` `isStructurallySame`、`ts.sys.readDirectory` 與 `LLM.safeGenerateText({ timeout })`。
       - S3（calo-server）：保留產品雙語靜態錯誤表（含 150 個標記 `deprecated: true` 之存量長碼、不改 wire code）、工單 `translateTemplate(work_order.result.*)` 與契約鎖定 gRPC 原文，配套鎖版補套新版 modx i18n 插件與 `nestjs-libs`，驗收功能等價後移除重複自寫翻譯服務（266 行）；對齊 CALO-SPEC-122 的 `@app/utils/locale`（Phase 1）與 `zh-Hant` 靜態目錄（Phase 2）。
-      - S5（nestjs-libs）：每個錯誤類型一句中文原文（`PRESET_ERROR_SOURCE`），libs 只放原文、不放譯文；`AnyExceptionFilter` 的空白原文改用類型原文；`ErrorTranslationRequest` 新增可選 `sourceLocale`；更新 `translateErrorMessage` 約定與 MIGRATIONS。
-      - S6（modx registry/addons/i18n）：類型原文的 en／zh-Hans 譯文放預設目錄；沒登錄的錯誤依 R8 決定，外部類型一律換成類型原文再轉譯；產品可選填原文語言；CI 檢查外部類型的 userMessage 必須是字面值、漢字檢查與非字面值基準。
+      - S5（nestjs-libs）：每個錯誤類型與 HTTP 狀態各一句中文原文，libs 只放原文；`toPublicError` 依錯誤來源決定可公開的原文，`AnyExceptionFilter` 改走它；`ErrorTranslationRequest` 新增可選 `sourceLocale`、`fallbackKey`。
+      - S6（modx registry/addons/i18n）：沒登錄時的顯示規則、預設句譯文、開關只管動態補譯、刪 `getExternalMessage`、`fixed` 清單掃描與 CI 檢查。
       - S4（unee-server）：配套鎖版升級新版 libs 與 modx 插件，移除硬寫死中文直返與正則，保留巢狀 `getMessagesByLocale`，並評估遷移既有 AST 實掃之 1 處 `Oops.Block.NotFound`（0x0101GN02）與 8 處 `Oops.Validation`（0x0101GN01）。
     Out-of-Scope:
+      - 編譯期擋外部原話、跨服務來源標記、錯誤登記表與存量清理（見 LIBS-SPEC-005）。
       - 每則錯誤自帶語言標記（要動 Oops 與 gRPC 錯誤描述，牽涉五倉；重開條件：預設文案過多、用戶看不懂發生什麼）。
       - 帶變數句子的登記（例：0x0105PH12「请等待 N 秒」），見 NESTLIBS-TASK-42。
       - 內部服務間 gRPC 錯誤訊息翻譯（如 calo-server `proposal-refusal.ts` 8 處受契約鎖定字串）。
@@ -247,17 +252,26 @@ design: |
     /**
      * 呼叫點提供之可展示原文（不假設為中文或英文）。
      * source: OopsError.userMessage 或 UNKNOWN_ERROR_PUBLIC_MESSAGE
-     * consumer: L3 source_hash 計算、L4 LLM 補譯輸入（僅限表內缺語且通過守衛者）、R8 退路 ③ 的回傳值
+     * consumer: L3 source_hash 計算、L4 LLM 補譯輸入（僅限表內缺語且通過守衛者）、原文語言與用戶相同時的回傳值
      * degrade: 永不回傳空字串；空白原文由 filter 先填該類型原文（R9）
      */
     sourceMessage: string;
     /**
      * 這一句原文的語言；只有呼叫端確知時才帶，不偵測、不猜。
      * source: AnyExceptionFilter 在自己填句子時帶（空白原文填的類型原文帶 'zh-Hans'；UNKNOWN_ERROR_PUBLIC_MESSAGE 帶 'en'）
-     * consumer: modx R8 退路 ③，優先於產品宣告的 ERROR_SOURCE_LOCALE
-     * degrade: 缺省時改看 ERROR_SOURCE_LOCALE；兩者都沒有就不回原文；外部類型（0x03xx）不看此欄，未登錄時一律不回原文
+     * consumer: modx 依 R8 判斷能否顯示原文，優先於產品宣告的 ERROR_SOURCE_LOCALE
+     * degrade: 缺省時改看 ERROR_SOURCE_LOCALE；兩者都沒有就不回原文
      */
     sourceLocale?: string;
+    /**
+     * 查不到譯文又不能用原文時改用的預設句鍵：`errors.<errorCode>` 或 `errors.http.<狀態>`。
+     * source: libs toPublicError
+     * consumer: modx R8 最後一步
+     * degrade: 舊版 filter 沒帶時，由 key 的前 6 位推出 `errors.<errorCode>`
+     */
+    fallbackKey?: string;
+    /** 客戶端或裝置比對原字：不翻譯、照原樣輸出。只來自 verbatim 清單或裝置路由標記。 */
+    verbatim?: true;
     /**
      * 請求端語言標籤（原始 HTTP/GraphQL 標頭或 request.user.preferredLocale）。
      * source: AnyExceptionFilter.getLocaleFromRequest（含 Fetch Headers 支援）
@@ -339,15 +353,16 @@ design: |
   1. resolveTargetLocale(req.targetLanguage):
      - 若為裸 'zh'（過渡期相容 CALO-SPEC-122 S1b 前之存量）：顯式依服務過渡策略處理並記告警；其餘走 @app/utils/locale canonicalizeLocaleTag。
      - 投影至 enabledLocales（複用 calo-contract resolveDisplayLocale 或 modx 閉集投影）；未命中則退回 defaultTargetLocale。
-     - 【關鍵不變量】：L1 之前絕不執行 `if (resolvedLocale === sourceLocale) return sourceMessage` 直返捷徑；原文只能在 R8 退路 ③ 回傳，且外部類型永遠不回。
-     - fallback(req, resolvedLocale)（R8 退路，下列各步共用的唯一出口）：
+     - 【關鍵不變量】：L1 之前絕不執行 `if (resolvedLocale === sourceLocale) return sourceMessage` 直返捷徑；原文只能由 fallback 回傳。
+     - 若 req.verbatim：return req.sourceMessage（最先判斷，不查任何譯文）
+     - fallback(req, resolvedLocale)（下列各步共用的唯一出口）：
          sameLang = 目錄中 req.key 語言部分與 resolvedLocale 相同的文案（如 zh-Hant 用 zh-Hans）；有則 return sameLang
-         errorCode = errorCodeOf(req.key) ?? '0x0405'
-         if errorCode 不屬 0x03xx（外部類型）：
-           src = req.sourceLocale ?? ERROR_SOURCE_LOCALE；src 存在且與 resolvedLocale 語言部分相同則 return req.sourceMessage
-         return translatePreset(errorCode, resolvedLocale)
-     - translatePreset(errorCode, resolvedLocale)：key = `errors.${errorCode}`、原文 = PRESET_ERROR_SOURCE[errorCode]（固定句，不含用戶或外部內容）
-         依步驟 2、5–8 走同一套 i18n（L1 目錄 → L2／L3 → L4 補譯並存庫）；補譯失敗回同語言、defaultTargetLocale、en 的目錄譯文，依此順序；不再進 fallback，無遞迴
+         src = req.sourceLocale ?? ERROR_SOURCE_LOCALE；src 存在、鍵未登錄、且與 resolvedLocale 語言部分相同則 return req.sourceMessage
+         return translatePreset(req.fallbackKey, resolvedLocale)
+     - translatePreset(fallbackKey, resolvedLocale)：原文取 libs 的 PRESET_ERROR_SOURCE／PRESET_HTTP_SOURCE（固定句，不含用戶或外部內容）
+         依步驟 2、5–8 走同一套 i18n；補譯失敗依同語言、defaultTargetLocale、en 的順序回目錄譯文；不再進 fallback，無遞迴
+     - 開關關閉：步驟 2 與 fallback 照跑，跳過步驟 5–8（資料庫與模型）
+     - 步驟 7–8 的補譯原文只取目錄或預設句，不用 req.sourceMessage；已登錄但缺目標語時，取目錄中產品原文語言那一欄
   2. L1 記憶體靜態目錄查詢（永遠最先查！0 DB、0 模型、掛庫亦生效）：
      hit = staticMap.get(resolvedLocale)?.get(req.key)
      if hit: return hit
@@ -362,7 +377,7 @@ design: |
        return fallback(req, resolvedLocale)  // 禁止進 L2/L3 DB、singleflight、L4 LLM 或寫庫（即使 DB 已有舊污染列也絕不讀取！）
   5. 記結構化告警 catalog_miss { key: req.key, locale: resolvedLocale, registered: true }（低基數錯誤鍵，不含原文與個資）
   6. 若未配置 I18N_TRANSLATION_MODEL：return fallback(req, resolvedLocale)
-  7. sourceHash = createHash('sha256').update(req.sourceMessage).digest('hex').slice(0, 16)
+  7. sourceHash = createHash('sha256').update(補譯原文).digest('hex').slice(0, 16)
      cacheKey = `${req.key}:${resolvedLocale}:${sourceHash}`
   8. L2/L3/L4 透過 async-cache-dedupe（內建 TTL + Singleflight 併發合併）：
      - 先查 Prisma `i18nMessage.findUnique({ where: { key_languageCode: { key: req.key, languageCode: resolvedLocale } } })`
@@ -382,13 +397,42 @@ design: |
     targetLanguage: z.string().nullish(),
     cacheableByCode: z.boolean().optional(), // 只能額外收緊為 false
     sourceLocale: z.string().min(1).optional(), // 呼叫端確知原文語言時才帶（S5）
+    fallbackKey: z.string().min(1).optional(), // 預設句的鍵（S5）
+    verbatim: z.literal(true).optional(), // 照原樣輸出（S5）
   });
 
   // nestjs-libs（S5）：每個錯誤類型的中文原文；譯文不放 libs
   export const PRESET_ERROR_SOURCE_LOCALE = 'zh-Hans';
   export const PRESET_ERROR_SOURCE: Readonly<Record<ErrorCodes, string>>; // 漏寫任一類型即型別錯誤
 
-  // modx（S6）：預設目錄以 `errors.<errorCode>` 為鍵放 en 與 zh-Hans 譯文；此鍵只作翻譯鍵，不上 wire
+  export type HttpStatusClass = 400 | 401 | 403 | 404 | 409 | 413 | 422 | 429 | '4xx' | '5xx';
+  export const PRESET_HTTP_SOURCE: Readonly<Record<HttpStatusClass, string>>;
+
+  /**
+   * 單一出口的第一步（libs）：只依「錯誤從哪裡來」決定翻譯鍵與可公開的原文；永不回 Error.message。
+   * 有沒有登記、語言相不相同，由 modx 的翻譯服務接著判斷，因為登記目錄在它那裡。
+   */
+  declare function toPublicError(error: unknown, policy: PublicMessagePolicy, route: { verbatim: boolean }): {
+    /** 查譯文用的鍵；`fixed` 清單的句子還沒登記，用 `errors.builtin.<原文雜湊>`，目錄裡不會有 */
+    key: string;
+    /** 查不到譯文又不能用原文時改用的預設句：`errors.<類型>` 或 `errors.http.<狀態>` */
+    fallbackKey: string;
+    source: string;
+    /** 確知原文語言才有值；其他服務傳來的一律換成預設句，所以必有值 */
+    sourceLocale?: string;
+    params?: Record<string, string | number>;
+    /** 客戶端或裝置靠原字判斷，不翻譯、照原樣輸出；只來自 policy.verbatim 或裝置路由標記 */
+    verbatim?: true;
+  };
+
+  interface PublicMessagePolicy {
+    /** 由程式碼掃出的固定文字，完全相符才放行；仍照語言規則 */
+    fixed: ReadonlySet<string>;
+    /** 優先於 fixed，內建例外與 Oops 都適用。客戶端或裝置比對原字的句子（完全相符或指定開頭），每條寫明誰在讀、何時移除 */
+    verbatim: readonly { match: string; kind: 'exact' | 'prefix'; reader: string; exit: string }[];
+  }
+
+  // modx（S6）：預設目錄以 `errors.<errorCode>` 與 `errors.http.<狀態>` 為鍵放 en 與 zh-Hans 譯文；此鍵只作翻譯鍵，不上 wire
   // modx user-files/src/common/i18n/error-messages.ts（產品可選填；填了就受 R10 的 CI 檢查）
   export const ERROR_SOURCE_LOCALE: 'en' | 'zh-Hans' | undefined;
 
@@ -496,11 +540,11 @@ phases:
       - "一般 AI 對話與非錯誤業務文案"
     status: planned
   - id: P3
-    goal: "外部服務傳來的內容不給用戶看；沒登錄的錯誤改用同類型的 libs 原文（S5）再經 modx i18n 轉譯（S6）；P2 的 S3.2、S4.2 同步後才發 Prod。"
+    goal: "用戶看到的錯誤都是自己的語言：沒有譯文時換成 libs 同類型的原文（S5），再經 modx i18n 轉譯（S6）；P2 的 S3.2、S4.2 同步後 Unee #364 與 Calo 才上線。"
     not_in_phase:
       - "每則錯誤自帶語言標記"
       - "帶變數句子的登記（NESTLIBS-TASK-42）"
-      - "unee-marsgate-service 改固定句（Unee 自行處理）"
+      - "編譯期擋外部原話、來源標記、登記表、清存量（LIBS-SPEC-005）"
     status: planned
 
 requirements:
@@ -568,32 +612,41 @@ requirements:
     scenario: "Calo 與 Unee 兩套產品正式收斂至單一 modx 插件實作，後續接入 CALO-SPEC-122 Phase 2 繁體目錄。"
     why: "清掉當初未套用 modx 留下的雙套實作分叉債，並保護 Calo 工單模板翻譯與 Unee 巢狀回傳不相容面。"
   - id: R8
-    text: "外部服務傳來的內容一律不給用戶看，只進 internalDetails 與日誌，不論用戶語言。出口規則（翻譯開啟時）：① L1 目錄先查；② 目錄有同語言（只比語言部分）文案就用；③ 非外部類型且確知原文語言（請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE）與用戶相同 → 回原文；④ 其餘換成該類型的 libs 原文，走完整 i18n 流程轉成用戶語言。外部類型（errorCode 0x0301–0x0305）未登錄時不適用 ③。未登錄、禁按碼快取、模型未設定、補譯失敗共用這一個退路；未登錄的原文不送 AI、不寫庫。"
+    text: "沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② 標為其他服務傳來的 → 類型預設句，對方是內建例外時改用狀態預設句；③ 本服務的 Oops → userMessage；④ NestJS 內建例外且文字在 fixed 清單 → 原文字；⑤ 其他內建例外 → 狀態預設句；⑥ 其他任何例外 → 未知錯誤那句。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。"
     level: Must
     state: phase
     phase: P3
-    source: "Daniel #49d712f1 / inbound:30cc4a56（外部不外露）+ inbound:6f1ea380（libs 是原文、i18n 轉譯）+ #17de3872 + #ba54ec28；③ 為作者補充，列在開工卡 #311549aa"
+    source: "Daniel #ba54ec28 + #17de3872 + inbound:6f1ea380 + #49d712f1 + #643d6bdd；規則經獨立審查三輪（見 LIBS-SPEC-005 審查紀錄）"
     who: code
-    scenario: "unee-marsgate-service 把供應商原話放進 userMessage（0x0305MG30015、0x0302MG40001），中英文用戶都看到；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文原文（STG 10:58Z 實測）。"
-    why: "外部原話不是我們寫的，可能洩漏內部細節，也無法保證語言與內容；有沒有譯文都不該外露。"
+    scenario: "Unee 英文用戶遇 0x0305MG30015 看到中文；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文（STG 10:58Z 實測）；Calo 716 處內建例外對所有語言都是英文。"
+    why: "漏登記不可避免，要由出口保證語言正確，不靠逐碼登記。"
   - id: R9
-    text: "nestjs-libs 只放原文：每個 ErrorCodes 值一句中文類型原文（Record<ErrorCodes, string>，漏寫即型別錯誤），不放譯文；既有 Oops 工廠文案不變，不拿某個工廠的句子代表整個類型。譯文由 modx i18n 提供：預設目錄以 errors.<errorCode> 為鍵放 en 與 zh-Hans，其他語言走既有補譯流程並存庫（固定句，不含用戶或外部內容）。原文空白時，AnyExceptionFilter 保留原錯誤碼為 key，sourceMessage 填該類型原文，帶 sourceLocale 與 cacheableByCode: false。狀態碼、錯誤碼與 wire 結構不變。"
+    text: "nestjs-libs 只放原文：每個 ErrorCodes 值一句（PRESET_ERROR_SOURCE）與每個 HTTP 狀態一句（400、401、403、404、409、413、422、429、其他 4xx、5xx；PRESET_HTTP_SOURCE），中文，漏寫即型別錯誤；既有 Oops 工廠文案不變。譯文由 modx 預設目錄提供（鍵 errors.<errorCode>、errors.http.<狀態>，不上 wire），其他語言走既有補譯並存庫。對外的 code、HTTP 狀態、欄位結構不變；errors 欄位保留結構與 path，文字用同一套規則；gRPC 內容不變；原文連同請求路徑照樣進日誌。"
     level: Must
     state: phase
     phase: P3
-    source: "Daniel inbound:6f1ea380 + #17de3872 / inbound:3a6cb336；空白原文依 architect 60b6fc0b"
+    source: "Daniel inbound:6f1ea380「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊。」+ 獨立審查 1、5、R2-4"
     who: code
-    scenario: "新增一個 ErrorCodes 值卻沒寫原文或譯文；繁中用戶遇到沒登錄的錯誤。"
-    why: "原文歸 libs、轉譯歸 i18n，各管一件事；固定句可以安全補譯，不受語言數限制。"
+    scenario: "404 現在對到 0x0103（身分驗證類），若依 code 選句，用戶打開已刪除的內容會看到「验证未通过」。"
+    why: "原文歸 libs、轉譯歸 i18n；固定句不含用戶或外部內容，可以安全補譯。"
   - id: R10
-    text: "合併前由 CI 把關：(a) errorCode 屬 0x03xx 時 userMessage 必須是字面值，否則紅；(b) 其他類型的非字面 userMessage 記入基準；兩份基準都只減不增，(a) 的基準在該產品發 Prod 前必須清空；(c) 產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；(d) 宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄在產品目錄；(e) 每個 ErrorCodes 值在預設目錄都有 en 與 zh-Hans 譯文。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。"
+    text: "I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄或預設句當原文，不把拋錯當下傳入的文字送模型或存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。"
     level: Must
     state: phase
     phase: P3
-    source: "(a) Daniel #49d712f1；(b)(c) architect 1fafc8f0；(d) architect 9abb6fc5；(e) R9"
+    source: "獨立審查 13、R2-2、R2-3 + architect 059961aa"
     who: code
-    scenario: "有人把第三方回傳的 message 接進 0x0305 錯誤的 userMessage。"
-    why: "出口規則在翻譯關閉時不生效，源頭要先擋住。"
+    scenario: "線上止血關掉開關，英文用戶立刻看到中文預設句。"
+    why: "止血開關不能變成換語言或外露的開關。"
+  - id: R11
+    text: "CI 把關：fixed 清單由程式碼掃出、只減不增；產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；非字面 userMessage 記入基準，只減不增；宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄；預設句的 en 與 zh-Hans 譯文缺一即紅。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。"
+    level: Need
+    state: phase
+    phase: P3
+    source: "architect 1fafc8f0、9abb6fc5 + 獨立審查 R3-1"
+    who: code
+    scenario: "Calo 宣告 en 後，有人新增中文 userMessage。"
+    why: "宣告填錯時沒有東西會擋。"
 
 promises:
   - id: M1
@@ -622,12 +675,12 @@ promises:
     statement: unee-server 配套升級新版 libs＋modx 插件，移除硬寫死中文直返與正則，保留既有巢狀 getMessagesByLocale 行為，並完成 1 處 NotFound（0x0101GN02）與 8 處 Validation 遷移評估／更新。
   - id: M7
     slice: S5
-    title: libs 類型原文與空白原文收口
-    statement: nestjs-libs 匯出 PRESET_ERROR_SOURCE（每個 ErrorCodes 值一句中文原文，不含譯文）；ErrorTranslationRequest 新增可選 sourceLocale；空白原文以類型原文查翻譯；既有 Oops 工廠文案逐字不變；translateErrorMessage 約定改為回傳可給目標語用戶看的文字，並寫入 MIGRATIONS。
+    title: libs 決定可公開的原文
+    statement: nestjs-libs 提供類型與 HTTP 狀態的中文原文、toPublicError（回 key、fallbackKey、source、sourceLocale、verbatim）與可公開文字的清單介面；AnyExceptionFilter 的 HTTP 與 GraphQL 出口只走它，與翻譯開關無關；既有工廠文案、code、狀態、結構與 gRPC 內容不變。
   - id: M8
     slice: S6
-    title: 外部內容不外露與未登錄錯誤的 i18n 轉譯
-    statement: modx i18n 範本的無譯文出口都走 R8；外部類型未登錄時不論語言都不回原文；類型原文走完整 i18n 流程；CI 依 R10 檢查。
+    title: modx 保證顯示用戶語言
+    statement: modx i18n 範本依 R8 決定顯示內容；開關只管動態補譯；補譯只用目錄或預設句；getExternalMessage 刪除；CI 依 R11 檢查。
 
 tests:
   - id: T1
@@ -699,32 +752,32 @@ tests:
     covers: [M7]
     slice: S5
     negative: true
-    check: "逐一列舉 ErrorCodes 全部值：PRESET_ERROR_SOURCE 都有非空中文；刪掉任一類型時型別檢查轉紅；libs 不匯出任何類型譯文。0x0301 與 0x0304 的句子不提重新登入、不提 AI。"
+    check: "逐一列舉 ErrorCodes 全部值與十種 HTTP 狀態類別：都有非空中文原文；刪掉任一個時型別檢查轉紅；libs 不匯出譯文。所有固定文案工廠的 userMessage 與改動前逐字相同。"
   - id: T15
     covers: [M7]
     slice: S5
-    negative: false
-    check: "所有固定文案 Oops 工廠的 userMessage 與改動前逐字相同（以改動前輸出為固定對照）。"
+    negative: true
+    check: "toPublicError 逐列對照 R8 ①–⑥：verbatim 優先於 fixed 且對 Oops 也生效；fixed 句子的 key 不在目錄且帶狀態 fallbackKey；含 ID、IP 或函式庫錯誤文字的動態內建例外不輸出該文字；OopsError 同時有 userMessage 與 internalDetails 時不含 internalDetails；一般 Error 不輸出 message 與 stack。"
   - id: T16
     covers: [M7]
     slice: S5
     negative: true
-    check: "userMessage 為空白的 OopsError 經 HTTP 與 GraphQL 出口、翻譯開啟 → 以原錯誤碼為 key 呼叫翻譯，帶類型原文、sourceLocale: 'zh-Hans'、cacheableByCode: false；4xx 不得出現「Internal server error」；狀態碼與錯誤碼不變。取代 any-exception.filter.spec.ts A2「空白原文不呼叫翻譯」。空譯文與例外分支仍回原文並記 warning。"
+    check: "HTTP 與 GraphQL 出口、開關開與關：NotFoundException 得「找不到」類句子而非身分驗證類，422 有句子；errors 欄位結構與 path 不變、文字與 message 同一套規則；code、HTTP 狀態、gRPC 內容與改動前相同；日誌有原文與請求路徑；空白 userMessage 得類型句，4xx 不出現「Internal server error」。取代 any-exception.filter.spec.ts A2。"
   - id: T17
     covers: [M8]
     slice: S6
     negative: true
-    check: "外部內容不外露：0x0302 與 0x0305 未登錄錯誤，userMessage 放一段可辨識的外部字串（中文、英文各一）× 三種宣告（未宣告、en、zh-Hans）× 目標語 en、zh-Hans、zh-Hant → 回應、送往模型的請求、寫入資料庫的內容都不含該字串，回應是類型原文的譯文；登錄後回登錄文案。把外部類型排除條件拿掉即轉紅（反例：宣告 zh-Hans、目標 zh-Hans、中文外部字串）。"
+    check: "語言矩陣：原文 en／zh-Hans × 用戶 en／zh-Hans／zh-Hant × 已登錄／未登錄 Oops／fixed 內建例外／其他內建例外／libs 固定句 × 宣告（無、en、zh-Hans）× 開關開／關，沒有一格顯示別種語言（verbatim 除外）；fixed 句子對同語言用戶逐字不變。把未登錄分支改回直接回原文即轉紅。"
   - id: T18
     covers: [M8]
     slice: S6
     negative: true
-    check: "非外部類型的四個無譯文出口（未登錄、禁按碼快取、模型未設定、補譯失敗）× 三種宣告 × 目標語 en、zh-Hans 逐格斷言：只有原文語言與目標相同時回原文，其餘回類型原文的譯文；未登錄的原文不進模型也不寫庫。類型原文以 zh-Hant 請求 → 只補譯一次並存庫，第二次不呼叫模型；補譯失敗回 zh-Hans 目錄譯文；以 fr 請求且補譯失敗 → 回 defaultTargetLocale 譯文。反例：宣告 en、空白原文（sourceLocale: 'zh-Hans'）、目標 en，不得回中文。"
+    check: "拋錯時傳入一段可辨識的外部字串：送模型的請求與寫入資料庫的內容都不含它（未登錄、已登錄但缺目標語兩種都測）。zh-Hant 的預設句只補譯一次並存庫；補譯失敗回 zh-Hans；fr 補譯失敗回 defaultTargetLocale 譯文。開關關閉時資料庫與模型呼叫為 0，靜態譯文照出。範本內搜不到 getExternalMessage。"
   - id: T19
     covers: [M8]
     slice: S6
     negative: true
-    check: "CI 檢查逐條轉紅：0x0305 的 userMessage 用變數、樣板字串或 `raw || '固定句'` 而未列基準；其他類型新增非字面 userMessage 未列基準；基準增加；宣告 en 時出現漢字、宣告 zh-Hans 時沒有漢字；宣告 en 而缺 0x0101GN02 或 0x0305AI04；預設目錄缺任一 ErrorCodes 的 en 或 zh-Hans。未宣告時漢字規則不生效。報錯文字寫「有沒有漢字」，不寫語言檢查。"
+    check: "CI 檢查逐條轉紅：新增固定內建例外文字未列 fixed；宣告 en 出現漢字、宣告 zh-Hans 沒有漢字；新增非字面 userMessage 未列基準；基準增加；宣告 en 而缺 0x0101GN02 或 0x0305AI04；預設句缺任一語言。未宣告時漢字規則不生效。報錯文字寫「有沒有漢字」。"
 
 
 slices:
@@ -773,7 +826,7 @@ slices:
     note: "因 schema 位於 calo-contract 與實作 calo-server 分屬兩倉，拆兩支 PR：PR1 calo-contract 新增欄位與 fail-safe 回填 SQL；PR2 calo-server 基於 dev 配套鎖版（libs@30009bec、modx@ed8088d）補套新版插件、保留 ErrorMessageDef（150 長碼標 deprecated）與工單 translateTemplate，移除舊 266 行自寫服務。"
     tasks:
       - { id: S3.1, text: "calo-contract 遷移 PR＋calo-server 配套接入新版 libs＋modx 插件、遷移靜態 ERROR_MESSAGES（150 長碼標 deprecated）、保留 translateTemplate 並驗證 T10", requirements: [R7], points: 3, done: false }
-      - { id: S3.2, text: "calo-server 同步 S6 範本並鎖新 libs（含 #158）；整理 29 處漢字 userMessage 後宣告 ERROR_SOURCE_LOCALE=en；核對 libs 會拋到對外出口的碼都已登記；完成 T12 第 6 項後才可發 Prod；查出不經共用出口、直接把 userMessage 或 Error.message 放進回應的地方並處理；外部類型非字面基準清空", requirements: [R7, R8, R10], points: 2, done: false }
+      - { id: S3.2, text: "calo-server 同步 S6 範本並鎖新 libs（含 #158、#160），calo-agents、calo-voice 同步 contract；整理 29 處漢字 userMessage 後宣告 en；產生 fixed 清單（約 334 句）與 verbatim（Email already registered、device limit）；人工看完非字面 userMessage；管理端 IP 錯誤不再帶 IP；calo-agents 會傳來的碼補進目錄；更新 AGENTS.md 範例；完成 T12 後才發 Prod", requirements: [R7, R8, R9, R11], points: 5, done: false }
   - id: S4
     phase: P2
     kind: debt
@@ -788,24 +841,24 @@ slices:
     note: "因 schema 位於 unee-contract 與實作 unee-server 分屬兩倉，拆兩支 PR：PR1 unee-contract 新增欄位與 fail-safe 回填 SQL；PR2 unee-server 基於 origin/dev@750eb686 配套升級、對齊 A5（APP_I18N_DEFAULT_LOCALE 與 I18nLanguage.isEnabled）、保留巢狀 getMessagesByLocale、補登欲翻譯鍵，並評估遷移已定位之 1 處 NotFound（voiceprint.service.ts:230）與 8 處 Validation。"
     tasks:
       - { id: S4.1, text: "unee-contract 遷移 PR＋unee-server 配套升級新版 libs＋modx 插件、對齊 A5、補登欲翻譯鍵並驗證 T11（含 9 處 GN01/GN02 遷移評估）", requirements: [R7], points: 2, done: false }
-      - { id: S4.2, text: "unee-server#364 帶入 S6 範本並鎖新 libs，STG 可不宣告原文語言；Prod 前置：unee-marsgate-service 不再把供應商原話放進 userMessage 並先上線（翻譯關閉時出口規則不生效）、人工看完非字面 userMessage、宣告 ERROR_SOURCE_LOCALE=zh-Hans；不經共用出口的三處（device-command.service.ts:224 與 :353、:488，device.service.ts:977-979）不再帶外部內容；外部類型非字面基準清空", requirements: [R7, R8, R10], points: 1, done: false }
+      - { id: S4.2, text: "unee-server#364 帶入 S6 範本並鎖新 libs；裝置端點掛路由標記；7 個 MG 碼與會跨服務傳來的碼補進目錄；歷史 ackPayload 的文字依錯誤碼重出；完成 T13 後才發 Prod，Prod 前置：unee-marsgate-service#45 已上 Prod、非字面 userMessage 人工看完、宣告 zh-Hans。現存外露點由 Unee 另開 PR 先修（29a4a86f）", requirements: [R7, R8, R9, R11], points: 3, done: false }
   - id: S5
     phase: P3
     kind: core
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
-      - nest/src/exceptions/oops.ts
-      - nest/src/exceptions/error-codes.ts
+      - nest/src/exceptions/oops-error.ts
       - nest/src/exceptions/any-exception.filter.ts
       - nest/src/exceptions/any-exception.filter.spec.ts
+      - nest/src/exceptions/error-descriptor.ts
       - nest/src/common/i18n.interface.ts
-    condition: "待 Daniel 拍板 #311549aa 與 nestjs-libs/architect 回 c59c950d"
+    condition: "nestjs-libs#160 先合入，以其後的 main 為基底"
     depends_on: [S1]
-    note: "libs 只放中文類型原文，不放譯文，不含儲存、快取與模型；PR 由 nestjs-libs/architect 把關合併。"
+    note: "新增 nest/src/exceptions/preset-error-source.ts 與 public-error.ts。libs 只放中文原文，不含譯文、儲存、快取與模型。介面一次定好，LIBS-SPEC-005 P1 沿用。PR 由 nestjs-libs/architect 把關合併。"
     tasks:
-      - { id: S5.1, text: "PRESET_ERROR_SOURCE 類型原文表；工廠文案不變的對照測試；T14、T15", requirements: [R9], points: 1, done: false }
-      - { id: S5.2, text: "ErrorTranslationRequest 可選 sourceLocale、AnyExceptionFilter 空白原文改用類型原文、translateErrorMessage 約定與 MIGRATIONS；T16", requirements: [R9], points: 1, done: false }
+      - { id: S5.1, text: "PRESET_ERROR_SOURCE 與 PRESET_HTTP_SOURCE；工廠文案不變的對照測試；T14", requirements: [R9], points: 1, done: false }
+      - { id: S5.2, text: "toPublicError、可公開文字清單與裝置路由標記、AnyExceptionFilter 兩個出口與 errors 欄位、ErrorTranslationRequest 可選 sourceLocale／fallbackKey／verbatim、開關語意、約定與 MIGRATIONS；T15、T16", requirements: [R8, R9, R10], points: 3, done: false }
   - id: S6
     phase: P3
     kind: core
@@ -820,8 +873,8 @@ slices:
     depends_on: [S2, S5]
     note: "譯文留在 modx 預設目錄；addon.config.ts 提高最低 libs 版本。"
     tasks:
-      - { id: S6.1, text: "無譯文出口收成一個退路、外部類型不回原文、類型原文走完整 i18n、可選 ERROR_SOURCE_LOCALE、預設目錄補類型譯文；T17、T18", requirements: [R8, R9], points: 3, done: false }
-      - { id: S6.2, text: "check-error-code-naming.ts 加外部類型字面值檢查、漢字檢查、非字面基準與類型譯文完整性；T19", requirements: [R10], points: 2, done: false }
+      - { id: S6.1, text: "R8 顯示規則、開關只管動態補譯、補譯只用目錄或預設句、刪 getExternalMessage、可選 ERROR_SOURCE_LOCALE、預設句譯文；T17、T18", requirements: [R8, R9, R10], points: 3, done: false }
+      - { id: S6.2, text: "fixed 清單掃描與產生、漢字檢查、非字面基準、預設句完整性；T19", requirements: [R11], points: 3, done: false }
 
 destinations:
   - item: "帶變數的錯誤句子（0x0103PH13、0x0105PH12、0x0105PH17）無法登記，非原文語言用戶只看到類型原文的譯文"
@@ -908,7 +961,24 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 
 其他語言（如 zh-Hant、fr）第一次出現時補譯一次並存庫；補譯失敗依同語言、產品預設語言、en 的順序回目錄譯文。
 
-已知限制：① 出口規則只管 `AnyExceptionFilter`。產品若把 `userMessage` 或 `Error.message` 直接放進正常回應（GraphQL 欄位、指令回執等），共用層擋不到，由各產品在 S3.2、S4.2 清查（Unee 已列三處，`71e5b1b5`）。② `I18N_EXCEPTION_ENABLED=false` 時 filter 直接回 userMessage，R8 出口規則不生效，外部內容只靠 R10(a) 與各服務自己的邊界擋住；是否由 filter 補上，待 `c59c950d`。
+### HTTP 狀態預設句（給 NestJS 內建例外）
+
+| 狀態 | en 譯文（modx） | zh-Hans 原文（libs） | 來源 |
+| --- | --- | --- | --- |
+| 400、其他 4xx | This request couldn't be processed. Please check it and try again. | 无法处理这个请求，请检查后重试 | 同輸入錯誤 |
+| 401 | Authentication failed. Please sign in again. | 认证失败，请重新登录 | GN04 |
+| 403 | You do not have permission to access this resource. | 无权访问 | GN05 |
+| 404 | The requested resource was not found. | 请求的内容不存在 | Calo 已核准的 GN02 通用句 |
+| 409 | The action conflicted with the current state. Please try again. | 操作冲突，请重试 | GN06 |
+| 413 | This content is too large. Please make it smaller and try again. | 内容太大，请缩小后重试 | 新 |
+| 422 | This action can't be completed right now. | 暂时无法完成这项操作 | 同業務規則 |
+| 429 | Too many requests. Please try again later. | 请求过于频繁，请稍后再试 | GN07 |
+| 5xx | The system is busy. Please try again later. | 系统繁忙，请稍后重试 | GN09 |
+
+已知限制：
+- 出口規則只管 `AnyExceptionFilter`；直接把 `userMessage` 或 `Error.message` 放進正常回應、串流或回執的地方擋不到，由產品修（Unee `29a4a86f`），掃描把關在 LIBS-SPEC-005。
+- 其他服務傳來的錯誤要等 LIBS-SPEC-005 P1 才有標記。在那之前視為本服務的 `Oops`：語言規則照樣生效，但對方若把外部原話放進 `userMessage`，同語言用戶仍會看到。已知來源（玩偶平台）已由 `unee-marsgate-service#45` 修正。
+- 其他語言第一次出現時補譯一次並存庫；補譯失敗依同語言、產品預設語言、en 的順序回目錄譯文。
 
 ## 需求條目
 
@@ -917,8 +987,8 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | Phase | Goal | Not in phase | Points | Status |
 | --- | --- | --- | --- | --- |
 | P1 | 完成兩層契約與插件改造（nestjs-libs S1 + modx S2），並以離線故障注入、混合版本邊界測試、嚴格封閉有限集與雙基線 8 位棘輪門禁驗證無源語假設與全部破口收口。 | calo-server 與 unee-server 實際補套升級（見 P2）；存量超長碼（靜態表 150／全倉拋錯點 412［52 表內＋360 表外］／Unee 2）Wave 1 換碼與 Wave 2 客戶端雙收退場（見 NESTLIBS-TASK-41）；CALO-SPEC-122 Phase 2 繁體產品文案編寫；GitHub Billing & plans 帳單修復與 modx 遠端 CI 重跑 | 8 | planned |
-| P2 | 完成 calo-server 配套鎖版補套 modx 插件收斂重複實作（S3）與 unee-server 升級及 GN01/GN02 清債評估（S4）。 | gRPC 內部契約翻譯；一般 AI 對話與非錯誤業務文案 | 8 | planned |
-| P3 | 外部服務傳來的內容不給用戶看；沒登錄的錯誤改用同類型的 libs 原文（S5）再經 modx i18n 轉譯（S6）；P2 的 S3.2、S4.2 同步後才發 Prod。 | 每則錯誤自帶語言標記；帶變數句子的登記（NESTLIBS-TASK-42）；unee-marsgate-service 改固定句（Unee 自行處理） | 7 | planned |
+| P2 | 完成 calo-server 配套鎖版補套 modx 插件收斂重複實作（S3）與 unee-server 升級及 GN01/GN02 清債評估（S4）。 | gRPC 內部契約翻譯；一般 AI 對話與非錯誤業務文案 | 13 | planned |
+| P3 | 用戶看到的錯誤都是自己的語言：沒有譯文時換成 libs 同類型的原文（S5），再經 modx i18n 轉譯（S6）；P2 的 S3.2、S4.2 同步後 Unee #364 與 Calo 才上線。 | 每則錯誤自帶語言標記；帶變數句子的登記（NESTLIBS-TASK-42）；編譯期擋外部原話、來源標記、登記表、清存量（LIBS-SPEC-005） | 10 | planned |
 
 | ID | 需求 | Level | State／Phase | Revisit／Reason | 出處 | 誰做 | 場景 | 為什麼 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -929,15 +999,16 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | R5 | libs 私有化不可變清單（涵蓋 0x0101GN01、0x0101GN02、0x0101VALIDATION_ERROR、0x0305AI04），僅匯出純判斷函式 `isCodeCacheableErrorKey(key)`（只判框架禁令、不授予表外鍵資格）；可選 `cacheableByCode` 只能收緊為 false、缺省或顯式 true 絕不可解禁黑名單或表外鍵；執行期保留任意非空 `errors.<combinedCode>` 不做 8 位長度拒收；CI 8 位命名棘輪門禁拆清「靜態目錄基線（150）」與「全倉 AST 字面拋錯點基線（412，含 360 表外舊碼）」，新增未列基線之表內或表外超長碼皆轉紅，原有表外舊長碼不改協議維持綠燈。 | Must | phase P1 | — | Daniel #1c600f67 A + #07647985 A + #8b825692 A + architect 64da462b/e81e1c97 | code | 共用碼或完全未登錄鍵進入翻譯層；既有 150 個目錄長碼與 360 個表外舊長碼（如 0x0401READ_UNAVAILABLE、LIST_ITEM_TAG_STALE）維持協議不變；或新 PR 新增未入表之超長拋錯點。 | 消除雙頭權威、表外漏入與串句風險，保護既有協議，並用雙基線結構性擋住新增表內與表外超長碼。 |
 | R6 | 僅在對外 HTTP／GraphQL 出口執行錯誤翻譯，內部服務間 gRPC 錯誤傳播契約（GrpcExceptionFilter、x-oops-error-bin 與契約鎖定字串）保持原樣不動；L4 補譯 Prompt 不含源語假設與個資，且校驗譯文佔位符守恆，任何失敗皆 fail-soft 走 R8 退路。 | Must | phase P1 | — | Daniel inbound:de666873 + calo-server proposal-refusal.ts | code | 服務間 gRPC 呼叫回傳契約鎖定拒絕原因，或表內缺語鍵觸發 LLM 翻譯超時／吐壞佔位符。 | 避免翻譯破壞服務間狀態機比對契約，並保證翻譯故障絕不導致二次崩潰。 |
 | R7 | P2 階段完成 calo-server 配套鎖版補套新版 modx i18n 插件並移除舊 266 行自寫翻譯服務（保留雙語靜態表、deprecated 標記與工單 translateTemplate(work_order.result.*) 單次插值入口），以及 unee-server 升級並評估遷移既有 1 處 NotFound 與 8 處 Validation；目標語正規化複用 CALO-SPEC-122 S0 之 @app/utils/locale（對裸 'zh' 做過渡守衛）。 | Need | phase P2 | — | Daniel inbound:bb624cc3, 5ec38b6a + calo:output-designer 4b82264a + architect 64da462b N3/N4 | code | Calo 與 Unee 兩套產品正式收斂至單一 modx 插件實作，後續接入 CALO-SPEC-122 Phase 2 繁體目錄。 | 清掉當初未套用 modx 留下的雙套實作分叉債，並保護 Calo 工單模板翻譯與 Unee 巢狀回傳不相容面。 |
-| R8 | 外部服務傳來的內容一律不給用戶看，只進 internalDetails 與日誌，不論用戶語言。出口規則（翻譯開啟時）：① L1 目錄先查；② 目錄有同語言（只比語言部分）文案就用；③ 非外部類型且確知原文語言（請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE）與用戶相同 → 回原文；④ 其餘換成該類型的 libs 原文，走完整 i18n 流程轉成用戶語言。外部類型（errorCode 0x0301–0x0305）未登錄時不適用 ③。未登錄、禁按碼快取、模型未設定、補譯失敗共用這一個退路；未登錄的原文不送 AI、不寫庫。 | Must | phase P3 | — | Daniel #49d712f1 / inbound:30cc4a56（外部不外露）+ inbound:6f1ea380（libs 是原文、i18n 轉譯）+ #17de3872 + #ba54ec28；③ 為作者補充，列在開工卡 #311549aa | code | unee-marsgate-service 把供應商原話放進 userMessage（0x0305MG30015、0x0302MG40001），中英文用戶都看到；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文原文（STG 10:58Z 實測）。 | 外部原話不是我們寫的，可能洩漏內部細節，也無法保證語言與內容；有沒有譯文都不該外露。 |
-| R9 | nestjs-libs 只放原文：每個 ErrorCodes 值一句中文類型原文（Record<ErrorCodes, string>，漏寫即型別錯誤），不放譯文；既有 Oops 工廠文案不變，不拿某個工廠的句子代表整個類型。譯文由 modx i18n 提供：預設目錄以 errors.<errorCode> 為鍵放 en 與 zh-Hans，其他語言走既有補譯流程並存庫（固定句，不含用戶或外部內容）。原文空白時，AnyExceptionFilter 保留原錯誤碼為 key，sourceMessage 填該類型原文，帶 sourceLocale 與 cacheableByCode: false。狀態碼、錯誤碼與 wire 結構不變。 | Must | phase P3 | — | Daniel inbound:6f1ea380 + #17de3872 / inbound:3a6cb336；空白原文依 architect 60b6fc0b | code | 新增一個 ErrorCodes 值卻沒寫原文或譯文；繁中用戶遇到沒登錄的錯誤。 | 原文歸 libs、轉譯歸 i18n，各管一件事；固定句可以安全補譯，不受語言數限制。 |
-| R10 | 合併前由 CI 把關：(a) errorCode 屬 0x03xx 時 userMessage 必須是字面值，否則紅；(b) 其他類型的非字面 userMessage 記入基準；兩份基準都只減不增，(a) 的基準在該產品發 Prod 前必須清空；(c) 產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；(d) 宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄在產品目錄；(e) 每個 ErrorCodes 值在預設目錄都有 en 與 zh-Hans 譯文。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。 | Must | phase P3 | — | (a) Daniel #49d712f1；(b)(c) architect 1fafc8f0；(d) architect 9abb6fc5；(e) R9 | code | 有人把第三方回傳的 message 接進 0x0305 錯誤的 userMessage。 | 出口規則在翻譯關閉時不生效，源頭要先擋住。 |
+| R8 | 沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② 標為其他服務傳來的 → 類型預設句，對方是內建例外時改用狀態預設句；③ 本服務的 Oops → userMessage；④ NestJS 內建例外且文字在 fixed 清單 → 原文字；⑤ 其他內建例外 → 狀態預設句；⑥ 其他任何例外 → 未知錯誤那句。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。 | Must | phase P3 | — | Daniel #ba54ec28 + #17de3872 + inbound:6f1ea380 + #49d712f1 + #643d6bdd；規則經獨立審查三輪（見 LIBS-SPEC-005 審查紀錄） | code | Unee 英文用戶遇 0x0305MG30015 看到中文；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文（STG 10:58Z 實測）；Calo 716 處內建例外對所有語言都是英文。 | 漏登記不可避免，要由出口保證語言正確，不靠逐碼登記。 |
+| R9 | nestjs-libs 只放原文：每個 ErrorCodes 值一句（PRESET_ERROR_SOURCE）與每個 HTTP 狀態一句（400、401、403、404、409、413、422、429、其他 4xx、5xx；PRESET_HTTP_SOURCE），中文，漏寫即型別錯誤；既有 Oops 工廠文案不變。譯文由 modx 預設目錄提供（鍵 errors.<errorCode>、errors.http.<狀態>，不上 wire），其他語言走既有補譯並存庫。對外的 code、HTTP 狀態、欄位結構不變；errors 欄位保留結構與 path，文字用同一套規則；gRPC 內容不變；原文連同請求路徑照樣進日誌。 | Must | phase P3 | — | Daniel inbound:6f1ea380「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊。」+ 獨立審查 1、5、R2-4 | code | 404 現在對到 0x0103（身分驗證類），若依 code 選句，用戶打開已刪除的內容會看到「验证未通过」。 | 原文歸 libs、轉譯歸 i18n；固定句不含用戶或外部內容，可以安全補譯。 |
+| R10 | I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄或預設句當原文，不把拋錯當下傳入的文字送模型或存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。 | Must | phase P3 | — | 獨立審查 13、R2-2、R2-3 + architect 059961aa | code | 線上止血關掉開關，英文用戶立刻看到中文預設句。 | 止血開關不能變成換語言或外露的開關。 |
+| R11 | CI 把關：fixed 清單由程式碼掃出、只減不增；產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；非字面 userMessage 記入基準，只減不增；宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄；預設句的 en 與 zh-Hans 譯文缺一即紅。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。 | Need | phase P3 | — | architect 1fafc8f0、9abb6fc5 + 獨立審查 R3-1 | code | Calo 宣告 en 後，有人新增中文 userMessage。 | 宣告填錯時沒有東西會擋。 |
 
 <!-- spec-header:tables end -->
 
 ## 工作量估算與推導依據
 
-全規格初估沿用既有數字（**`P1 = 8`、`P2 = 5`，合計 `13` 點**，Fibonacci 單一透明估算；未執行雙盲估點）。2026-12-22 增補：P2 `+3`、P3 `7`，現合計 `23` 點，推導見表末。
+全規格初估沿用既有數字（**`P1 = 8`、`P2 = 5`，合計 `13` 點**，Fibonacci 單一透明估算；未執行雙盲估點）。2026-12-22 增補：P2 `+8`、P3 `10`，現合計 `31` 點，推導見表末。
 
 | Slice / Task | Points | 改動規模與行為變更 | 對標基線與檔位推導（為何不是上一檔／下一檔） | 最大不確定性與驗證成本 |
 | --- | --- | --- | --- | --- |
@@ -949,14 +1020,14 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | S3.1（`calo-server` 收斂＋T10） | 3 | **1 + 2 = 3**：① `calo-contract` PR（**1 點**）：`infra.i18n_messages` 新增可空 `source_hash` 與 `is_manual_override` 欄＋migration SQL＋fail-safe 回填 SQL（對照 `ein/operations ec2a1250`：Prod `206/0`、STG `245/35`）；② `calo-server` PR（**2 點**）：基於 `dev` 配套鎖版 `libs@30009bec`＋`modx@ed8088d`、保留 `ErrorMessageDef`（150 長碼標 `deprecated`）與工單 `translateTemplate`、導入雙基線 AST 門禁、移除舊 266 行自寫服務、查核 `calo-admin-web` 寫入口並驗證 `T10` | 對標 S2.1（單純 schema＋門禁為 2，此處純 schema 遷移取 **1**）與 S1.2（雙層過濾與回歸測試為 **2**），合計 **3**（非 2 因跨 2 倉＋工單模板與 150 條等價回歸；非 5 因 `calo/output-designer 159f7225` 已確認零 `A2`/`A5`/`N5`/`download-messages` 風險且 `#1178` 正交） | `calo-admin-web` 寫入口尚未查證＋STG 遷移回填後核對與產品 UAT 簽收 |
 | S4.1（`unee-server` 升級＋T11） | 2 | **1 + 1 = 2**：① `unee-contract` PR（**1 點**）：`public.i18n_messages` 新增可空 `source_hash` 與 `is_manual_override` 欄＋migration SQL＋fail-safe 回填 SQL（對照 `ein/operations ec2a1250`：Prod `32/32` errors `19/19`、STG `30/32` errors `18/20`）；② `unee-server` PR（**1 點**）：基於 `origin/dev@750eb686` 配套升級 `libs`（`7b0aa103→30009bec`）＋`modx@ed8088d`、對齊 `A5`（`APP_I18N_DEFAULT_LOCALE` 與 `I18nLanguage.isEnabled`）、保留巢狀 `getMessagesByLocale` 與 `LocalOnlyGuard`、評估 9 處已定位 Oops（`voiceprint.service.ts:230`＋8 處 `Validation`）並驗證 `T11` | 對標 S1.1（純契約／小範圍升級為 **1**）；`unee/developer 59f047f0` 已確認 `open PR=0`、無 `A2` 碰撞、`getAllMessages` 僅 `controller`/`service` 讀且無 `$$`/`$&` 原文，無 266 行自寫服務拆除，故 `1 + 1 = 2`（低於 S3 的 **3**） | `A5` 設定對齊後一般訊息語言實測、9 處 Oops 遷移範圍與 STG 回填核對 |
 | **P2 小計** | **5** | **雙服務收斂與升級** | **S3 (3) + S4 (2) = 5** | **不阻塞 P1 驗收** |
-| S3.2（`calo-server` 同步） | 2 | 換範本檔、鎖 libs、整理 29 處漢字原文、宣告語言 | 範本同步對標 S4.1 的 server PR（1 點），另加 29 處原文整理（1 點） | `proposal-refusal.ts` 8 處是否走到 HTTP／GraphQL；`#1178` 涵蓋幾處 |
-| S4.2（`unee-server` 同步） | 1 | 換範本檔、鎖 libs | unee/developer 3afad5ff 估 1 點以內 | Prod 前置在 `unee-marsgate-service`，不計入本規格 |
-| **P2 增補小計** | **3** | **兩產品同步** | **S3.2 (2) + S4.2 (1) = 3** | — |
-| S5.1（類型原文表） | 1 | 一張中文原文表 | 對標 S1.1（單檔契約，1 點） | 工廠文案逐字對照 |
-| S5.2（空白原文與約定） | 1 | filter 一個分支、介面說明、MIGRATIONS、改 A2 測試 | 小於 S1.2（2 點），只動一個分支 | HTTP 與 GraphQL 兩個出口 |
-| S6.1（出口規則） | 3 | service 無譯文出口收成一個、外部類型不回原文、類型原文走完整 i18n | 對標 S2.2（3 點）：同一狀態機再加一段轉譯，不重寫 | T17、T18 矩陣；確認外部字串不進模型與資料庫 |
-| S6.2（CI 檢查） | 2 | 在既有 AST 腳本加一條規則與一份基準 | 對標 S2.1 的棘輪腳本（2 點） | 5 模板產生與 `modx doctor` |
-| **P3 小計** | **7** | **外部內容不外露與類型原文轉譯** | **S5 (2) + S6 (5) = 7** | **無單一任務 ≥13 點** |
+| S3.2（Calo 同步） | 5 | 三個服務同步、29 處漢字、`fixed` 清單、人工核對、補目錄 | 對標 S3.1（3 點），多了清單與人工核對 | 非字面 `userMessage` 的核對量 |
+| S4.2（Unee 同步） | 3 | 換範本檔、裝置路由標記、補目錄、歷史回執重出文案 | unee/developer `3afad5ff` 估範本同步 1 點以內，另加三項 | 歷史回執的讀取點 |
+| **P2 增補小計** | **8** | **兩產品同步** | **S3.2 (5) + S4.2 (3) = 8** | — |
+| S5.1（原文表） | 1 | 兩張中文原文表 | 對標 S1.1（1 點） | 工廠文案逐字對照 |
+| S5.2（單一出口） | 3 | `toPublicError`、過濾器兩個出口、`errors` 欄位、清單介面 | 大於 S1.2（2 點）：六種來源、兩個出口，且要證明 code、結構、gRPC 不變 | HTTP 與 GraphQL 實跑 |
+| S6.1（顯示規則） | 3 | 無譯文分支、開關語意、補譯來源 | 對標 S2.2（3 點） | T17 語言矩陣 |
+| S6.2（清單與檢查） | 3 | AST 掃描產生清單、四條檢查 | 大於 S2.1 的棘輪腳本（2 點）：多了產生清單 | 5 模板產生與 `modx doctor` |
+| **P3 小計** | **10** | **用戶看到自己的語言** | **S5 (4) + S6 (6) = 10** | **無單一任務 ≥13 點** |
 
 ## 判斷機制表
 
@@ -967,7 +1038,8 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | 是否具備表內缺語補譯資格（封閉有限集） | code | `req.key` 與服務 `staticCatalogKeys` | 確定性白名單：`staticCatalogKeys.has(req.key)`（未登錄鍵一律零 DB/LLM，走 R8 退路，即使 `cacheableByCode: true`） |
 | 已登錄缺語鍵是否允許按單碼讀寫 L2/L3/L4 動態快取 | code | `req.key` 與可選 `req.cacheableByCode` | 單一權威純函式＋收緊公式：`isCodeCacheableErrorKey(req.key) && req.cacheableByCode !== false`（缺省或 `true` 絕不可解禁黑名單） |
 | 是否需要觸發 L4 LLM 補譯 | code | `key`、`resolvedLocale`、`sourceHash`（sha256 前 16 hex）、DB 查詢結果 | 已登錄缺語且 `allowDynamicCodeCache === true` → 無 model 設定則走 R8 退路 → L3 `row.sourceHash === sourceHash` 則命中 → 否則經 `async-cache-dedupe` singleflight 補譯 |
-| 沒登錄或沒譯文時顯示什麼（R8） | code | `errorCode`、`resolvedLocale`、`sourceLocale`、可選 `ERROR_SOURCE_LOCALE`、目錄 | 確定性順序：同語言目錄文案 → 非外部類型且原文語言相同則原文 → 類型原文走 i18n；外部類型＝errorCode 屬 `0x0301`–`0x0305`；不判斷文字內容、不偵測語言 |
+| 可公開的原文是哪一句（R8，libs） | code | 錯誤類別、`origin`、文字是否在清單、路由標記 | 確定性，由上往下六條；不判斷文字語意 |
+| 顯示哪種語言（R8，modx） | code | 鍵、`resolvedLocale`、`sourceLocale` ?? `ERROR_SOURCE_LOCALE`、`fallbackKey` | 確定性：目錄 → 同語言原文 → 預設句轉譯；語言比對只在 modx，不偵測原文 |
 | L4 LLM 譯文是否可接受並寫入快取 | code | 原始 `sourceMessage` 佔位符集合、LLM 輸出文本 | 確定性檢查：非空、去引號後 `{placeholder}` 集合與原文完全一致；不符合則拒寫快取並走 R8 退路 |
 | 是否執行錯誤翻譯（協議邊界分流） | code | `ArgumentsHost.getType()` | 確定性分流：僅 HTTP／GraphQL 進入翻譯層；gRPC 原樣透傳 `x-oops-error-bin` |
 | 新增錯誤碼是否符合命名規範（CI） | code | 靜態目錄鍵集與全倉 AST 字面拋錯點鍵集 | 雙基線棘輪門禁：符合 `^0x[0-9A-Fa-f]{4}[A-Z0-9]{4}$` 或列於對應基線（目錄 150／AST 拋錯點 412） |
@@ -980,10 +1052,10 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | 1 | Done (`main@30009bec`) | `nest/src/common/i18n.interface.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/exceptions/any-exception.filter.spec.ts` | `nestjs-libs/modx-maintainer`（介面由 `nestjs-libs/architect` 把關） | `nestjs-libs#156`（已合入） | 3 |
 | S2 | 2 | Done (`main@ed8088d`) | `registry/addons/i18n/addon.config.ts`, `registry/addons/i18n/files/prisma/schema/i18n.prisma`, `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts`, `registry/addons/i18n/files/src/common/i18n/` | `nestjs-libs/modx-maintainer` | `modx#28`（已合入，R8 依 `#c5ced143 B` 豁免） | 5 |
-| S3 | 6 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:designer`（跨塊分派開發席）＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 5 |
-| S4 | 7 | Ready | `unee-contract:prisma/schema/infra/i18n.prisma`, `unee-server:src/generic/i18n/`, `unee-server:src/env.ts` | `unee:developer`＋`nestjs-libs/modx-maintainer` | 跨 2 倉 2 PR（`unee-contract` 先、`unee-server` 後，`timing`） | 3 |
-| S5 | 3 | Design convergence | `nest/src/exceptions/oops.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/common/i18n.interface.ts` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 把關合併） | libs 1 PR | 2 |
-| S6 | 4 | Design convergence | `registry/addons/i18n/` | `nestjs-libs/modx-maintainer` | modx 1 PR（S5 合入後） | 5 |
+| S3 | 6 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:designer`（跨塊分派開發席）＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 8 |
+| S4 | 7 | Ready | `unee-contract:prisma/schema/infra/i18n.prisma`, `unee-server:src/generic/i18n/`, `unee-server:src/env.ts` | `unee:developer`＋`nestjs-libs/modx-maintainer` | 跨 2 倉 2 PR（`unee-contract` 先、`unee-server` 後，`timing`） | 5 |
+| S5 | 3 | Ready | `nest/src/exceptions/oops.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/common/i18n.interface.ts` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 把關合併） | libs 1 PR | 4 |
+| S6 | 4 | Design convergence | `registry/addons/i18n/` | `nestjs-libs/modx-maintainer` | modx 1 PR（S5 合入後） | 6 |
 
 ### Surface-Landing Index
 
@@ -992,7 +1064,7 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | `nest/src/common/i18n.interface.ts#II18nService` | S1 | 1 |
 | `nest/src/common/i18n.interface.ts#isCodeCacheableErrorKey` | S1 | 1 |
 | `nest/src/common/i18n.interface.ts#UNKNOWN_ERROR_I18N_KEY` | S1 | 1 |
-| `PRESET_ERROR_SOURCE`（nestjs-libs，新增） | S5 | 3 |
+| `PRESET_ERROR_SOURCE`、`PRESET_HTTP_SOURCE`、`toPublicError`（nestjs-libs，新增） | S5 | 3 |
 | `nest/src/common/i18n.interface.ts#errorTranslationRequestSchema`（新增可選 `sourceLocale`） | S5 | 3 |
 | `ERROR_SOURCE_LOCALE`（modx user-files `error-messages.ts`，可選，新增） | S6 | 4 |
 | `nest/src/exceptions/any-exception.filter.ts#AnyExceptionFilter` | S1 | 1 |
@@ -1040,4 +1112,5 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
   - **部署時序與開關更正（2026-12-22T10:22Z）**：原驗收把「合併」與「部署 STG」當成兩步，且先前裁決以「Unee Prod 開關為關」為前提，兩者都與實際不符；已更正「部署時序」「開關現況」「回滾方式」與驗收條件第 3 項。需求、切片、介面與點數不變。`calo-server#1191` 已合入 `dev @ 4bb49728`，STG 對帳與產品 UAT 未完成，故 `S3.1` 維持 `done: false`。同步新增 `T12`／`T13`，把 STG 上線的通過與不通過條件寫成測試計畫列；缺漏原因是 P2 標 Ready 前自檢未套用 `spec-review` 既有的「Done is a row」（安裝與上線也要成列並寫明通過條件），非規則缺失。
   - **P3 新增（2026-12-22，Daniel `#ba54ec28`、`#17de3872`）**：原設計的缺口是「沒譯文一律回原文」，且不知道原文語言，所以 Unee 英文用戶看到中文、Calo 簡中用戶看到英文。改為 R8 退路與 R9 libs 預設文案；取代 `#8b825692` 的「未登錄先顯示原文」，「未登錄不送 AI」維持。架構席 `87a146ab`、`1fafc8f0` 的意見已納入；`60b6fc0b` 同意雙語文案放 libs、語言比對留 modx，已納入；另加可選 `sourceLocale`，補上「產品宣告 zh-Hans 時，框架填入的英文句被當成中文」的漏洞。`9abb6fc5` 同意兩處並補兩點：宣告 en 時 `0x0101GN02`、`0x0305AI04` 必須登錄（R10、T19）；介面說明、偽碼與總目標殘留的「直接回原文」改為 R8 退路。全文「回退原文」敘述已逐條改為 R8 退路。
   - **P3 依 Daniel 兩次更正重寫（2026-12-22，`inbound:6f1ea380`、`#49d712f1`）**：前一版把它當成「缺譯文」，並把雙語文案放進 libs，兩者都錯。正確的規則是外部服務傳來的內容本來就不該給用戶看；libs 只放原文，轉譯歸 i18n。前一版的「宣告原文語言相同就顯示原文」會讓中文用戶看到供應商中文原話，已排除外部類型。
+  - **P3 收斂為 i18n 優先（2026-12-22，`#643d6bdd`）**：Daniel 定「方案定了就沉淀到spec吧，然后我想了下还是 i18n 优先做。」P3 只留讓用戶看到自己語言所需的部分，採獨立審查三輪後的出口規則；編譯期擋外部原話、來源標記、登記表與清存量移到 LIBS-SPEC-005。原 R10 拆成 R10（開關語意）與 R11（CI）。
   - **P2 Ready 前 `spec-review` 自檢補強（回饋 `VER-01:Q1` / `VER-07:Q1`）**：① 已於 `驗收條件` 第 3 項補齊單元測試以外的可觀測完成判準（實庫 `prisma migrate diff` 與 STG 回填前後計數對齊 `ec2a1250`、`calo-admin-web` 寫入口核查、真實 HTTP/GraphQL/gRPC/`translateTemplate`/產品 UAT 簽收、Unee `A5` 設定與 `LocalOnlyGuard` 實測、Rendered Prompt 檢查），並納入後續 Ready 前自檢必查項「**是否明列單元測試以外之實庫／端到端／UAT 驗收依據**」；② 已於 `工作量估算與推導依據` 表將 `S3` 拆為 `1 + 2 = 3`（`calo-contract` 遷移＋`calo-server` 接入回歸）及 `S4` 拆為 `1 + 1 = 2`（`unee-contract` 遷移＋`unee-server` 升級回歸），逐項引用 `ec2a1250`、`159f7225`、`59f047f0` 盤點依據。
