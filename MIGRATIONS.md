@@ -1,5 +1,42 @@
 # Migrations
 
+## `AnyExceptionFilter` decides what a user may read before translating it
+
+Every HTTP and GraphQL error response now takes its text from `toPublicError` (`@app/nest/exceptions/public-error`):
+
+| Error | Text a user gets |
+| --- | --- |
+| this service's `Oops` / `Oops.Block` / `Oops.Panic` | its `userMessage`, as before; blank becomes the category's preset (was `Internal server error`) |
+| Nest `HttpException` family | a preset chosen by HTTP status, unless the product lists the sentence (below) |
+| `ZodError`, Prisma, `FetchError` | the category's preset (was a fixed English sentence) |
+| anything else | `Internal server error`, as before |
+
+The error code, HTTP status, response shape and gRPC payloads are unchanged. In the `errors` field, shape, `path` and `code` are
+unchanged and each sentence becomes the one shown in `message`. The replaced text is still logged, now with `route=`.
+
+- **Presets are Chinese source sentences** (`PRESET_SOURCE_BY_KEY`); translations belong to the product's i18n catalog.
+- **A service without an i18n addon answers framework exceptions in Chinese instead of English,** including an unknown route
+  (`Cannot GET /x`) and a malformed or invalid request. This is intended. Before upgrading, check that no caller compares those texts;
+  codes and HTTP statuses are the same.
+- **Validation errors no longer name the field in their text.** `ValidationPipe` (class-validator) puts the field name only inside its
+  English sentences, so `errors: ['name must be a string', …]` becomes the same user sentence once per entry. The default
+  schema pipe joins the path into the sentence too. A form that marks the failing field needs the issues themselves, whose `path` and
+  `code` are kept: `standardSchemaValidationPipe: { exceptionFactory: (issues) => new BadRequestException(issues) }`. The original
+  sentences are in the log line of the request.
+- **`errors` carries a string, a list of strings, or issues with a `message`.** An object without a `message`, such as class-validator's
+  `ValidationError` or `z.flattenError()`, is sent as `{ message }` only.
+- **Upgrade the modx i18n addon to 0.4.0 or later in the same change.** An older addon does not know `fallbackKey` and returns the Chinese
+  preset to every user, and so does a product's own `I18nService`. Such a product stays on `eef03a85` until 0.4.0 is on modx `main`.
+- **To keep a framework exception's own sentence,** expose `publicMessagePolicy` on the service registered as `'I18nService'`:
+  `fixed` for sentences written in code (exact match, still subject to language), `verbatim` for text a client compares.
+- **Routes a device calls:** put `@VerbatimErrors()` (`@app/nest/exceptions/verbatim-errors`) on the controller or handler to send error texts
+  as thrown. Exceptions thrown by a guard are not covered.
+- **`I18N_EXCEPTION_ENABLED` now governs dynamic translation only,** for a service that declares `supportsStaticOnly: true`: when off, the
+  filter still calls it with `staticOnly: true`, and it must not touch the database or a model. A service that does not declare it is
+  not called while the switch is off, as before.
+- **`II18nService.translateErrorMessage`** must return text its `targetLanguage` reader can read: the source only when its language is known
+  to match (`sourceLocale`, else the product's declaration), otherwise the translation of `fallbackKey`.
+
 ## Metrics and logs are no longer exported unless you ask for it
 
 `instrument.ts` left NodeSDK's metric and log exporters at their defaults, which send to `http://localhost:4318` (or to

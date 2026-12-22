@@ -399,7 +399,7 @@ describe('AnyExceptionFilter', () => {
       expect(response.status).toHaveBeenCalledWith(HttpStatus.BAD_REQUEST);
       const body = getResponseBody(response);
       expect(body.code).toBe(ErrorCodes.CLIENT_VALIDATION_FAILED);
-      expect(body.errors).toBeDefined();
+      expect(body.errors).toEqual([expect.objectContaining({ path: expect.any(Array), message: body.message })]);
     });
 
     it('PrismaKnownRequestError（有 clientVersion）→ 422 + DATABASE_ERROR', async () => {
@@ -660,7 +660,7 @@ describe('AnyExceptionFilter', () => {
         const gqlError = e as GraphQLError;
         expect(gqlError.extensions.httpStatus).toBe(HttpStatus.UNAUTHORIZED);
         expect(gqlError.extensions.code).toBe(ErrorCodes.CLIENT_AUTH_REQUIRED);
-        expect(gqlError.message).toBe('not authed');
+        expect(gqlError.message).toBe('认证失败，请重新登录');
       }
     });
 
@@ -693,7 +693,9 @@ describe('AnyExceptionFilter', () => {
         const gqlError = e as GraphQLError;
         expect(gqlError.extensions.httpStatus).toBe(HttpStatus.BAD_REQUEST);
         expect(gqlError.extensions.code).toBe(ErrorCodes.CLIENT_VALIDATION_FAILED);
-        expect(gqlError.extensions.errors).toBeDefined();
+        expect(gqlError.extensions.errors).toEqual([
+          expect.objectContaining({ path: expect.any(Array), message: gqlError.message }),
+        ]);
       }
     });
 
@@ -772,6 +774,7 @@ describe('AnyExceptionFilter', () => {
               key: 'errors.0x0401GN09',
               sourceMessage: '系统繁忙，请稍后重试',
               targetLanguage: 'en',
+              fallbackKey: 'errors.0x0401',
             },
           ]);
         }
@@ -844,6 +847,8 @@ describe('AnyExceptionFilter', () => {
             key: 'errors.0x0405GN99',
             sourceMessage: 'Internal server error',
             targetLanguage: 'zh-Hans',
+            sourceLocale: 'en',
+            fallbackKey: 'errors.http.5xx',
           },
         ]);
       }
@@ -964,33 +969,40 @@ describe('AnyExceptionFilter', () => {
       }
     });
 
-    it('A2 執行期 Schema 攔截：Oops.Validation 空或純空白原文不呼叫翻譯，並於 HTTP / GraphQL 安全回退', async () => {
-      const translateErrorMessage = mock(async () => 'should-not-be-called');
+    it('A2 空或純空白原文改用該類型的預設句查翻譯，4xx 不出現 Internal server error', async () => {
+      const translateErrorMessage = mock(
+        async (_input: Parameters<II18nService['translateErrorMessage']>[0]) => 'translated preset',
+      );
       const localized = new AnyExceptionFilter(
         createStrictI18nApp({ getMessagesByLocale: async () => ({}), translateErrorMessage }) as never,
       );
+      const request = () => createMockRequest({ headers: { 'x-locale': 'en' } });
 
-      for (const enabled of [true, false]) {
-        SysEnv.I18N_EXCEPTION_ENABLED = enabled;
-        const http = createHttpHost({ request: createMockRequest({ headers: { 'x-locale': 'zh-Hans' } }) });
-        await localized.catch(Oops.Validation(''), http.host);
-        expect((http.response as { _body: unknown })._body).toMatchObject({
-          message: 'Internal server error',
-        });
+      SysEnv.I18N_EXCEPTION_ENABLED = true;
+      const http = createHttpHost({ request: request() });
+      await localized.catch(Oops.Validation(''), http.host);
+      expect(http.response._statusCode).toBe(400);
+      expect(getResponseBody(http.response)).toMatchObject({ code: '0x0101GN01', message: 'translated preset' });
+      await expect(
+        localized.catch(Oops.Validation('   '), createGraphqlHost({ request: request() }).host),
+      ).rejects.toMatchObject({ message: 'translated preset', extensions: { code: '0x0101GN01', httpStatus: 400 } });
+      expect(translateErrorMessage.mock.calls[0]).toEqual([
+        {
+          key: 'errors.0x0101GN01',
+          sourceMessage: '无法处理这个请求，请检查后重试',
+          targetLanguage: 'en',
+          sourceLocale: 'zh-Hans',
+          fallbackKey: 'errors.0x0101',
+          // The preset must not be stored as this code's own translation.
+          cacheableByCode: false,
+        },
+      ]);
 
-        const gql = new ExecutionContextHost([
-          null,
-          {},
-          { request: new Request('https://example.test/graphql', { headers: { 'x-locale': 'zh-Hans' } }) },
-          {},
-        ]);
-        gql.setType('graphql');
-        await expect(localized.catch(Oops.Validation('   '), gql)).rejects.toMatchObject({
-          message: 'Internal server error',
-          extensions: { userMessage: 'Internal server error' },
-        });
-      }
-      expect(translateErrorMessage).not.toHaveBeenCalled();
+      SysEnv.I18N_EXCEPTION_ENABLED = false;
+      const disabled = createHttpHost({ request: request() });
+      await localized.catch(Oops.Validation(''), disabled.host);
+      expect(getResponseBody(disabled.response).message).toBe('无法处理这个请求，请检查后重试');
+      expect(translateErrorMessage).toHaveBeenCalledTimes(2);
     });
 
     it('N6 翻譯降級紀錄：非法請求、空白譯文與拋錯均同時記錄 key= 與 reason=', async () => {
@@ -1120,6 +1132,7 @@ describe('AnyExceptionFilter', () => {
         key: 'errors.0x0401READ_UNAVAILABLE',
         sourceMessage: 'Read unavailable',
         targetLanguage: 'en',
+        fallbackKey: 'errors.0x0401',
       });
     });
 
@@ -1477,11 +1490,11 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
           userMessage: 'raw message',
         });
 
-      // 1. Pre-sync default (false): returns raw message and does not latch i18nServiceRetrieved=true
+      // 1. Pre-sync default (false): the service is looked up for its public-message policy, but never asked to translate
       const host1 = createHttpHost();
       await filter.catch(makeException(), host1.host);
       expect(getResponseBody(host1.response).message).toBe('raw message');
-      expect(app.get).not.toHaveBeenCalled();
+      expect(translateErrorMessage).not.toHaveBeenCalled();
 
       // 2. DB sync sets I18N_EXCEPTION_ENABLED='true': filter resolves I18nService and translates
       const dbRows = [
@@ -1514,7 +1527,7 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
       expect(countI18nLookups()).toBe(1);
       expect(getResponseBody(host2.response).message).toBe('[translated] raw message');
 
-      // 3. DB sync flips I18N_EXCEPTION_ENABLED back to 'false': immediately returns raw message without throwing or extra app.get
+      // 3. DB sync flips I18N_EXCEPTION_ENABLED back to 'false': immediately returns raw message without a translation call
       dbRows[0]!.value = 'false';
       await appConfig.sync(mockPrisma as never);
       expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(false);
@@ -1522,6 +1535,7 @@ describe('AnyExceptionFilter: I18n DB hot-sync latching regression', () => {
       const host3 = createHttpHost();
       await filter.catch(makeException(), host3.host);
       expect(countI18nLookups()).toBe(1);
+      expect(translateErrorMessage).toHaveBeenCalledTimes(1);
       expect(getResponseBody(host3.response).message).toBe('raw message');
     } finally {
       SysEnv.I18N_EXCEPTION_ENABLED = savedEnabled;
