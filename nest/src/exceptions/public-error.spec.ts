@@ -24,7 +24,7 @@ import { VerbatimErrors } from './verbatim-errors';
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { GraphQLError } from 'graphql';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 
 import type { ErrorCodeValue } from './error-codes';
 import type { II18nService, PublicMessagePolicy } from '@app/nest/common/i18n.interface';
@@ -116,17 +116,6 @@ describe('toPublicError (T15)', () => {
     });
     expect(toPublicError(Oops.Validation('Email already registered'), policy).verbatim).toBe(true);
     expect(toPublicError(new BadRequestException('not LIMIT_REACHED: 3'), policy).verbatim).toBeUndefined();
-  });
-
-  it("does not use another service's sentence, and reads its framework exceptions by status", () => {
-    const mesh = (errorCode: ErrorCodeValue, oopsCode: string, httpStatus: 404 | 409) =>
-      new Oops.Block({ errorCode, oopsCode, httpStatus, userMessage: SECRET, origin: 'mesh' });
-    expect(toPublicError(mesh('0x0305', 'MG30015', 409), policy)).toMatchObject({
-      key: 'errors.0x0305MG30015',
-      fallbackKey: 'errors.0x0305',
-      source: '服务暂时不可用，请稍后重试',
-    });
-    expect(toPublicError(mesh('0x0103', '0x0103', 404), policy).source).toBe('请求的内容不存在');
   });
 
   it('uses the category for errors this library words itself', () => {
@@ -259,8 +248,8 @@ describe('AnyExceptionFilter exits (T16)', () => {
     SysEnv.I18N_EXCEPTION_ENABLED = true;
     const { service, translate } = staticService();
     const filter = new AnyExceptionFilter(appWith(service));
-    const config = { errorCode: '0x0305', oopsCode: 'MG30015', userMessage: SECRET } as const;
-    await http(filter, new Oops({ ...config, origin: 'mesh' }));
+    const config = { errorCode: '0x0305', oopsCode: 'MG30015' } as const;
+    await http(filter, new Oops({ ...config, userMessage: ' ' }));
     await http(filter, new Oops({ ...config, userMessage: '设备不在线' }));
     expect(translate.mock.calls.map(([request]) => [request.key, request.cacheableByCode])).toEqual([
       ['errors.0x0305MG30015', false],
@@ -269,7 +258,7 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(JSON.stringify(translate.mock.calls)).not.toContain('req_9f3');
   });
 
-  it('logs the replaced text with the route, without the query string', async () => {
+  it('logs the replaced texts with the route, without the query string', async () => {
     const lines: string[] = [];
     await configure({
       reset: true,
@@ -281,6 +270,8 @@ describe('AnyExceptionFilter exits (T16)', () => {
     });
     try {
       await http(new AnyExceptionFilter(), new BadRequestException(SECRET));
+      await http(new AnyExceptionFilter(), new BadRequestException(['name must be a string', 'age must be an integer']));
+      await http(new AnyExceptionFilter(), z.object({ items: z.array(z.number()) }).safeParse({ items: ['x'] }).error);
     } finally {
       await resetLogTape();
     }
@@ -288,6 +279,9 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(line).toContain(SECRET);
     expect(line).toContain('route=/api/things/42');
     expect(line).not.toContain('token=t');
+    // Which field failed is no longer in the response, so it has to be here
+    expect(lines.some((entry) => entry.includes('name must be a string; age must be an integer'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('items.0: Invalid input'))).toBe(true);
   });
 
   it('does not leak framework text without any translation service', async () => {

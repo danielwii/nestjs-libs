@@ -80,13 +80,6 @@ function fromOops(error: OopsError, policy: PublicMessagePolicy, verbatimRoute: 
   if (source.trim().length > 0 && (verbatimRoute || isVerbatim(source, policy))) {
     return { key, fallbackKey, source, verbatim: true };
   }
-  if (error.origin === 'mesh') {
-    // The other service may not follow these rules yet, so its sentence is not used. Its framework exceptions arrive
-    // with the category repeated as the business code (GrpcExceptionFilter), where only the status is meaningful.
-    const preset =
-      error.oopsCode === error.errorCode ? presetByStatus(error.httpStatus) : presetByCode(error.errorCode);
-    return { ...preset, key };
-  }
   if (source.trim().length === 0) return { ...presetByCode(error.errorCode), key };
   return { key, fallbackKey, source };
 }

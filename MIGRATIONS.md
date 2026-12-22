@@ -14,8 +14,13 @@ Every HTTP and GraphQL error response now takes its text from `toPublicError` (`
 The error code, HTTP status, response shape and gRPC payloads are unchanged. In the `errors` field, shape, `path` and `code` are
 unchanged and each sentence becomes the one shown in `message`. The replaced text is still logged, now with `route=`.
 
-- **Presets are Chinese source sentences** (`PRESET_SOURCE_BY_KEY`); translations belong to the product's i18n catalog. A service without
-  an `I18nService` shows the Chinese sentence.
+- **Presets are Chinese source sentences** (`PRESET_SOURCE_BY_KEY`); translations belong to the product's i18n catalog.
+- **A service without an i18n addon answers framework exceptions in Chinese instead of English,** including an unknown route
+  (`Cannot GET /x`) and a malformed or invalid request. This is intended. Before upgrading, check that no caller compares those texts;
+  codes and HTTP statuses are the same.
+- **Validation errors no longer name the field in their text.** `ValidationPipe` (class-validator) puts the field name only inside its
+  English sentences, so `errors: ['name must be a string', …]` becomes the same user sentence once per entry. Schema validation keeps
+  `path` and `code`. A form that marks the failing field needs schema validation. The original sentences are in the log line of the request.
 - **Upgrade the modx i18n addon in the same change.** An older addon does not know `fallbackKey` and returns the Chinese preset to every
   user.
 - **To keep a framework exception's own sentence,** expose `publicMessagePolicy` on the service registered as `'I18nService'`:

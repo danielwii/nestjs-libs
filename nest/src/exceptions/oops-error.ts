@@ -1,12 +1,6 @@
 import type { ErrorCodeValue } from './error-codes';
 
 /**
- * Where an error came from, set by the code that brought it in. Absent means nobody said: do not read that as
- * `internal`, or an alert sends people to the wrong service.
- */
-export type ErrorOrigin = 'internal' | 'mesh' | 'external';
-
-/**
  * Oops 异常基类 — 业务异常的**唯一**一等类型。
  *
  * Exception filter（HTTP/GraphQL/gRPC）只认 `instanceof OopsError`。
@@ -41,9 +35,6 @@ export abstract class OopsError extends Error {
 
   /** 服务提供者标识（用于追踪远程服务错误来源） */
   readonly provider?: string;
-
-  /** `mesh`: restored from another of our services, whose `userMessage` is then not shown to users (`toPublicError`). */
-  readonly origin?: ErrorOrigin;
 
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);

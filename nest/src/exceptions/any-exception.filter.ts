@@ -79,9 +79,23 @@ export function clientAddr(req?: { ip?: string; headers?: unknown }): string {
 }
 
 /**
+ * What each field failed on. The response replaces these texts, so the log is the only place left that names the field.
+ * Capped, because a caller decides how many items are invalid.
+ */
+function validationDetailsForLog(errors: unknown): string[] {
+  if (!Array.isArray(errors) || errors.length === 0) return [];
+  const details = errors.slice(0, 10).map((item: unknown) => {
+    if (typeof item !== 'object' || item === null) return String(item);
+    const { path, message } = item as { path?: unknown; message?: unknown };
+    return `${Array.isArray(path) ? path.map(String).join('.') : ''}: ${String(message)}`;
+  });
+  return [`${details.join('; ')}${errors.length > 10 ? ` (+${errors.length - 10})` : ''}`];
+}
+
+/**
  * 路由 404 的日志文字。Nest 对没有路由匹配的路径抛 `NotFoundException(`Cannot ${method} ${originalUrl}`)`（@nestjs/core
  * routes-resolver 的 registerNotFoundHandler；router-explorer 里绑了 host 的路由也一样），文字带查询串，查询串里可能是凭证
- * （`?token=…`）。日志里按请求日志的同一规则写路径（`requestRouteForLog`：没匹配到路由就是不带查询串的路径），响应体照旧是 Nest 的原文。
+ * （`?token=…`）。日志里按请求日志的同一规则写路径（`requestRouteForLog`：没匹配到路由就是不带查询串的路径）。
  * 只认结构：`NotFoundException` 且文字恰好等于 Nest 用这个请求拼出来的那句；应用自己抛的 404 保留自己的文字。
  */
 function routeNotFoundLogMessage(exception: unknown, request: IdentityRequest | undefined): string | undefined {
@@ -359,7 +373,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
       ? `<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}]`
       : `(${request?.user?.uid})[${clientAddr(request)}]`;
     const name = getErrorName(exception);
-    const message = (isGraphql ? undefined : routeNotFoundLogMessage(exception, request)) ?? descriptor.message;
+    const text = (isGraphql ? undefined : routeNotFoundLogMessage(exception, request)) ?? descriptor.message;
+    const message = [text, ...validationDetailsForLog(descriptor.errors)].join(' | ');
     // The response no longer repeats this text, so a client report can only be matched to it through the route.
     const route = request ? requestRouteForLog(request) : '';
 
