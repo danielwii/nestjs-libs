@@ -26,12 +26,15 @@
 | calo-server 沒登記的自有錯誤碼 | 396 個（非外部類型 369、外部類型 27） |
 | calo-server 錯誤碼不是字面值 | 71 處（含具名常數，未逐一分辨） |
 | 供應商錯誤碼自動拼成我們的碼 | `unee-contract`、`calo-contract` 的 `exceptions/oops.ts#buildExternalOopsCode`、`#MarsgateError`（`MG${code}`） |
-| 供應商原話進 `userMessage` | `unee-marsgate-service:src/grpc/marsgate-error.interceptor.ts` 兩處；`unee-server:src/core/device/device-command.service.ts` 一處 |
+| 供應商原話進 `userMessage` | `unee-marsgate-service:src/grpc/marsgate-error.interceptor.ts` 兩處（11:32Z 已於 `dev` 修正，`eff9886d`）；`unee-server:src/core/device/device-command.service.ts` 一處 |
 | 不經共用出口直接給用戶 | `unee-server` 三處（`device-command.service.ts` 兩處、`device.service.ts` 一處，後者直接用 `Error.message`） |
 | 「外部」類型已不乾淨 | `0x0305` 同時用於供應商錯誤、連不上自家服務（兩個 contract 的 `exceptions/grpc-error.ts`）、Redis 鎖失敗（`lock.service.ts`）、聊天回合失敗 |
 | 來源欄位 `provider` | 自由字串；供應商、自家服務、內部模組混用 |
 | 錯誤碼清單 | 兩個 contract 各有一份 `OopsCode`，約 210 個，沒有原文與譯文 |
-| 客戶端看得到供應商碼 | `unee-server:src/interface/shared/provider-error.view.ts` 輸出 `providerCode`、`businessCode`（例：`MG40001`） |
+| 客戶端看得到供應商碼 | `unee-server:src/interface/shared/provider-error.view.ts` 輸出 `providerCode`、`businessCode`（例：`MG40001`）；iOS、Android、管理後台都沒有拿它比對（`628b6f0c`） |
+| Unee iOS 靠前綴決定重試 | `unee-ios:UascentTokenPolicy.swift#serverTransientCodePrefix`：`0x0305` 開頭就等 1 秒重試一次，含 `0x0305LK01`（鎖）與 `0x0305GRPC_TRANSPORT_ERROR`；`0x0405…`、`0x0401GN09` 不重試 |
+| Unee iOS 查詢固定選 `providerError` | `ToggleDeviceSleepMode`、`UpdateDeviceModeSchedule`；`businessCode` 為非空字串，欄位與非空都不能拿掉 |
+| 後端比對供應商碼 | `unee-server` 用 `40001` 判斷玩偶離線並標記狀態 |
 
 ## 不變量
 
@@ -39,7 +42,8 @@
 2. **I2 外部不外露**：外部的原話、對方的錯誤碼只存在 `external` 欄位，只進日誌與 Sentry；出口函式拿不到它。
 3. **I3 外部必轉換**：每個接外部服務的地方都有一張對照表，認得的對方碼轉成我們的錯誤；不認得的一律轉成該外部服務的預設錯誤。對照表可以不完整，結果仍然是有限集。
 4. **I4 來源明確**：每個錯誤帶 `origin`（`internal`／`mesh`／`external`）與 `domain`（出錯的服務，固定清單）。來源由接入的程式標，不從錯誤碼或文字猜。
-5. **I5 單一出口**：給用戶的文字只由一個函式產生，再由 i18n 轉譯。所有輸出（HTTP、GraphQL、正常回應裡夾帶的錯誤、即時訊息）都用它。
+5. **I5 能不能重試要明說**：錯誤帶 `retryable`，由登記表決定；客戶端不再從錯誤碼前綴猜。舊 App 還在用前綴，所以既有碼的前 6 位在它們退場前不改，即使分類不準。
+6. **I6 單一出口**：給用戶的文字只由一個函式產生，再由 i18n 轉譯。所有輸出（HTTP、GraphQL、正常回應裡夾帶的錯誤、即時訊息）都用它。
 
 ## 流向
 
@@ -78,6 +82,8 @@ interface ErrorDef<P extends z.ZodType> {
   code: `0x${string}`;
   kind: 'reject' | 'block' | 'panic';
   httpStatus: number;
+  /** 同樣的請求稍後再送有沒有機會成功；客戶端據此決定重試 */
+  retryable: boolean;
   /** 中文原文，ICU 格式；變動內容只能用具名參數 */
   source: string;
   params?: P;
@@ -99,7 +105,9 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 ```
 
 - **登記表放哪裡**：會跨服務傳的錯誤放 contract（現有 `OopsCode` 補上原文），只在本服務用的放本服務。譯文放 modx i18n 目錄，libs 不放譯文。
-- **跨服務格式**：錯誤描述新增可選 `domain`、`params`，舊欄位保留；`origin` 不上 wire，由接收端標。舊版服務沒帶時，`domain` 用呼叫的服務名。
+- **跨服務格式**：錯誤描述新增可選 `domain`、`params`、`retryable`，舊欄位保留；`origin` 不上 wire，由接收端標。舊版服務沒帶時，`domain` 用呼叫的服務名。
+- **來源與類型分開**：`0x0305` 混了供應商、自家服務與鎖失敗，但 iOS 靠它重試，所以不改碼，只用 `origin`、`domain` 標來源。
+- **`providerError` 欄位**：保留欄位與非空，值換成我們自己的碼；供應商碼只留在日誌。
 - **對方比較新、出口服務不認得這個碼**：改用該類型的原文再轉譯。這是退路唯一還需要的場合，另一個是完全沒預料到的例外。
 - **帶數字的句子**：用具名參數登記，例如「请等待 {seconds} 秒后重试」，`NESTLIBS-TASK-42` 記的缺口一併解決。
 
@@ -120,10 +128,10 @@ declare function toPublicError(error: unknown): { key: string; source: string; p
 
 | 階段 | 做什麼 | 結束時成立 | 還在讀舊做法的 |
 | --- | --- | --- | --- |
-| 1 堵住外露 | 外部類型的 `userMessage` 只收寫死的句子（型別）；`toPublicError`；`origin` 標記；沒登記的改用類型原文走 i18n；修 Unee 與玩偶平台的外露點 | I2、I5 對已知路徑成立；三種來源分得清 | 自由填寫的 `userMessage`、拼接的供應商碼 |
+| 1 堵住外露 | 外部類型的 `userMessage` 只收寫死的句子（型別）；`toPublicError`；`origin` 標記；沒登記的改用類型原文走 i18n；修 `unee-server` 的外露點（玩偶平台兩處已由 `unee-marsgate-service#45` 合進 `dev`，Prod 未上） | I2、I6 對已知路徑成立；三種來源分得清 | 自由填寫的 `userMessage`、拼接的供應商碼 |
 | 2 建有限集 | `defineErrors`、`fromExternal`；contract 錯誤補原文；新錯誤只能用登記表（CI 擋新增） | I1、I3 對新程式成立 | 存量拋錯點 |
-| 3 清存量 | Calo 約 396 個逐批登記，同時換 8 位碼；供應商碼移出 `oopsCode`，客戶端改讀新碼 | 存量基準歸零 | 舊版 App 讀 `MG40001` 與長碼 |
-| 4 拆舊 | 移除自由填寫的建構子、`buildExternalOopsCode`、棘輪基準 | I1–I5 全由結構保證 | 無 |
+| 3 清存量 | Calo 約 396 個逐批登記，同時換 8 位碼；供應商碼移出 `oopsCode`，後端離線判斷改用我們的碼；換碼只換後 4 位；iOS 改讀 `retryable` | 存量基準歸零 | 舊版 iOS 靠 `0x0305` 前綴重試；Calo 客戶端待查 |
+| 4 拆舊 | 移除自由填寫的建構子、`buildExternalOopsCode`、棘輪基準 | I1–I6 全由結構保證 | 無 |
 
 Unee #364 與 Calo 正式版只等第 1 階段。
 
@@ -135,7 +143,7 @@ Unee #364 與 Calo 正式版只等第 1 階段。
 
 ## 還沒查
 
-- iOS、Android 與裝置端實際比對哪些供應商碼與長碼。
+- Calo 的 App、Hub 與裝置端比對哪些錯誤碼（已請 calo:designer 盤點）；Unee 玩偶韌體（沒有原始碼）；已發布的舊版 Unee App 是否與目前分支一致。
 - calo-agents、calo-voice、unee-ai-persona 用工廠拋的錯誤有幾種。
 - 各倉接外部服務的入口總數（決定 `fromExternal` 要改幾處）。
 - 第 2 到第 4 階段的工作量，要先完成上面三項才能估。
