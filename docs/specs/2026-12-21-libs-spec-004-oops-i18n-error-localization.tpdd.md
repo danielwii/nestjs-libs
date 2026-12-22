@@ -401,7 +401,9 @@ design: |
   - **gRPC**：完全不經過錯誤翻譯，維持原 `GrpcExceptionFilter` 與 `x-oops-error-bin` 傳播契約。
   - **HTTP / GraphQL**：只替換對外展示 `message`（及 GraphQL `extensions.userMessage` 保持一致），不更動 HTTP 狀態碼／GraphQL `code`／`httpStatus`、`internalDetails` 與 Sentry 上報條件；保留 `toErrorDescriptor`、HTTP filter 自身失敗兜底、`ws` 與同步 RPC 分支。
   - **混跑風險誠實邊界**：舊版 `unee-server`（`i18n.service.ts:475-519`）與舊版 `modx@23ee41d`（`:492-524`）會忽略 `cacheableByCode` 提示；舊版 `calo-server`（`:173-190`）會先讀按碼 DB 才查排除表。因此**「新 `libs` filter ＋ 舊插件」僅能保證呼叫不崩潰，絕不可宣稱已防串句或已翻譯未知 500**；防串句由 **`S1 + S2` 配套鎖版清零**。
-  - **回滾方式**：線上緊急止血設 `I18N_EXCEPTION_ENABLED=false`；完整回滾須同步回退服務鎖定之 `libs` 與 `modx` 插件版本（可空 `source_hash` 與帶預設值 `is_manual_override` 欄位保留於 DB，無須破壞性 schema 回滾）。
+  - **部署時序（2026-12-22 讀兩倉 CI 與 `mai-infra main` 核實）**：合入 `calo-server`／`unee-server` 的 `dev` 後，CI 通過即自動推進 STG（Calo 另需三服務同一 contract SHA），不是獨立的部署步驟。STG 的 `PRISMA_MIGRATION=true`，新 pod 在 Nest 啟動前自行套用遷移與回填，失敗即拋錯、不啟動。Prod：`unee-server` 為 `true`，發版即遷移正式庫；`calo-server` 為 `false`，須先另行套用遷移才能上新映像。
+  - **開關現況**：程式預設 `I18N_EXCEPTION_ENABLED=false`，但 Unee 的 STG 與 Prod 執行中程序實際都是 `true`（啟動時由 Doppler 注入，Ein 2026-12-22T10:18Z 直讀 pod），所以新版上線即生效，沒有「先關著部署、再打開」這一步。Calo 的實際值待查。判斷開關須讀執行中程序，不可只看 Pod spec。
+  - **回滾方式**：線上緊急止血設 `I18N_EXCEPTION_ENABLED=false`（會讓全部錯誤回原文；只有少數鍵退回原文時不要用，改退回上一版映像）；完整回滾須同步回退服務鎖定之 `libs` 與 `modx` 插件版本（可空 `source_hash` 與帶預設值 `is_manual_override` 欄位保留於 DB，無須破壞性 schema 回滾）。
 
 architecture_review:
   readers_writers:
@@ -807,7 +809,7 @@ verdicts: []
    - 以實際請求探針驗證 `registered: false` 之表外鍵（如 `errors.0x0204LIST_ITEM_TAG_STALE` 含 `Tag "Trip"`）產出結構化告警且 DB 查詢計數 `0`、LLM 呼叫計數 `0`。
    - 遠端 GitHub Actions 恢復後（待 Daniel 處置帳單），重跑 `test-templates (*)` 5 項全綠。
 3. **S3（`calo-server`）與 S4（`unee-server`）完成判準（單元測試以外之可觀測驗收）**：
-   - **資料庫遷移與回填實測**：兩份 contract PR 須附 `prisma migrate diff`（僅新增可空 `source_hash` 與帶預設值 `is_manual_override BOOLEAN NOT NULL DEFAULT false`）；合入並獲部署授權後，於 STG 唯讀副本核對回填前後計數對齊 `ein/operations ec2a1250` 基線（Calo STG `infra.i18n_messages` `245/35`、Unee STG `public.i18n_messages` `30/32`；確認 `is_ai_generated=false AND source_hash IS NULL` 舊列皆受 `is_manual_override=true` 保護），**不以單元測試替代實庫遷移驗證**。
+   - **資料庫遷移與回填實測**：兩份 contract PR 須附 `prisma migrate diff`（僅新增可空 `source_hash` 與帶預設值 `is_manual_override BOOLEAN NOT NULL DEFAULT false`）；合併授權須寫明「合併即部署 STG、寫 STG 庫並立即生效」；合併前唯讀確認 `_prisma_migrations` 無失敗列並重取基線，STG 新 pod 正常且遷移完成後，於 STG 唯讀核對回填前後計數（遷移後新增列分開計）對齊 `ein/operations ec2a1250` 基線（Calo STG `infra.i18n_messages` `245/35`、Unee STG `public.i18n_messages` `30/32`；確認 `is_ai_generated=false AND source_hash IS NULL` 舊列皆受 `is_manual_override=true` 保護），**不以單元測試替代實庫遷移驗證**。
    - **`calo-server` 端到端與產品驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；查證 `calo-admin-web` 是否存在寫入口；在真實 HTTP／GraphQL／gRPC 與工單 `translateTemplate` 請求下確認舊 266 行 `I18nService` 移除後行為等價（`ERROR_MESSAGES` 150 長碼標 `deprecated: true` 保留），並取得 Calo 產品側 UAT 簽收。
    - **`unee-server` 端到端與設定驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；以實際呼叫確認巢狀 `getMessagesByLocale` 與 `LocalOnlyGuard` 不破壞、`A5`（`APP_I18N_DEFAULT_LOCALE` 與 `I18nLanguage.isEnabled`）對齊後一般訊息語言正確、已去除中文直返／正則並完成 9 處 Oops 評估及 `T11`。
    - **跨倉協作與 Prompt 檢查**：首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`；交付前以實際 Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資。
@@ -830,4 +832,5 @@ verdicts: []
   - `P2` 四庫唯讀副本盤點完成（`ein/operations ec2a1250`，`2026-12-21T22:08:12-13Z`，`$0` 僅 `SELECT`）：四庫皆缺 `source_hash`、`is_manual_override`；Unee STG（`public`）`30/32`（`errors.%` `18/20`）、Unee Prod（`public`）`32/32`（`errors.%` `19/19`）、Calo STG（`infra`）`245/35`（`errors.%` `241/29`，`zh-Hant 4`）、Calo Prod（`infra`）`206/0`（`errors.%` `206/0`）。
   - `calo/output-designer` `159f7225` 確認 `calo-server` 無 `A2`/`A5`/`N5`/`download-messages` 風險、`#1178` 與 `S3` 正交（`S3` 直接基於 `dev` 切入，保留 `ErrorMessageDef` 與 `translateTemplate`）；`unee/developer` `59f047f0` 確認 `unee-server origin/dev@750eb686`（`libs@7b0aa103`、open PR=0、`LocalOnlyGuard`、無 `A2` 碰撞、`A5` 有落差、`getAllMessages` 僅 controller/service 讀），另唯讀掃描確認 `unee` 1 處 `Oops.Block.NotFound`（`voiceprint.service.ts:230`）＋8 處 `Oops.Validation` 且無 `$$`/`$&` 錯誤原文。
   - `S3`（`calo-contract`＋`calo-server` 2 PR，經 `calo:designer` 跨塊審核並指派開發席；`calo:hygiene-dev` 已依拓撲邊界退回 `a0eaaba4`）與 `S4`（`unee-contract`＋`unee-server` 2 PR，交 `unee:developer`）推進至 `Ready`。
+  - **部署時序與開關更正（2026-12-22T10:22Z）**：原驗收把「合併」與「部署 STG」當成兩步，且先前裁決以「Unee Prod 開關為關」為前提，兩者都與實際不符；已更正「部署時序」「開關現況」「回滾方式」與驗收條件第 3 項。需求、切片、介面與點數不變。`calo-server#1191` 已合入 `dev @ 4bb49728`，STG 對帳與產品 UAT 未完成，故 `S3.1` 維持 `done: false`。
   - **P2 Ready 前 `spec-review` 自檢補強（回饋 `VER-01:Q1` / `VER-07:Q1`）**：① 已於 `驗收條件` 第 3 項補齊單元測試以外的可觀測完成判準（實庫 `prisma migrate diff` 與 STG 回填前後計數對齊 `ec2a1250`、`calo-admin-web` 寫入口核查、真實 HTTP/GraphQL/gRPC/`translateTemplate`/產品 UAT 簽收、Unee `A5` 設定與 `LocalOnlyGuard` 實測、Rendered Prompt 檢查），並納入後續 Ready 前自檢必查項「**是否明列單元測試以外之實庫／端到端／UAT 驗收依據**」；② 已於 `工作量估算與推導依據` 表將 `S3` 拆為 `1 + 2 = 3`（`calo-contract` 遷移＋`calo-server` 接入回歸）及 `S4` 拆為 `1 + 1 = 2`（`unee-contract` 遷移＋`unee-server` 升級回歸），逐項引用 `ec2a1250`、`159f7225`、`59f047f0` 盤點依據。
