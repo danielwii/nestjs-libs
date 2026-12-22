@@ -37,9 +37,8 @@ export function canonicalizeLocaleTag(raw: string | null | undefined): string | 
   return impliedScript ? `zh-${impliedScript}-${region}` : null;
 }
 
-/** `Intl.Locale` accepts neither `x-foo` nor an empty string; `_` is refused here because some engines take it. */
 function parseLocale(raw: string | null | undefined): Intl.Locale | null {
-  if (typeof raw !== 'string' || raw.includes('_')) return null;
+  if (typeof raw !== 'string') return null;
   try {
     return new Intl.Locale(raw.trim());
   } catch {
