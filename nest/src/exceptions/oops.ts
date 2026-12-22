@@ -2,6 +2,7 @@ import { ErrorCodes } from './error-codes';
 import { OopsError } from './oops-error';
 
 import type { ErrorCodeValue } from './error-codes';
+import type { ErrorOrigin } from './oops-error';
 
 /**
  * Why structured output generation failed: an AI SDK finish reason or one of our own closed reasons.
@@ -33,6 +34,7 @@ interface OopsConfig {
   userMessage: string;
   internalDetails?: string;
   provider?: string;
+  origin?: ErrorOrigin;
   /** 原始错误，保留完整错误链用于调试 */
   cause?: unknown;
 }
@@ -52,6 +54,7 @@ interface PanicConfig {
   userMessage: string;
   internalDetails?: string;
   provider?: string;
+  origin?: ErrorOrigin;
   /** 原始错误，保留完整错误链用于调试 */
   cause?: unknown;
 }
@@ -86,6 +89,7 @@ class Oops extends OopsError {
   readonly userMessage: string;
   override readonly internalDetails?: string;
   override readonly provider?: string;
+  override readonly origin?: ErrorOrigin;
 
   constructor(config: OopsConfig) {
     super(config.internalDetails ?? config.userMessage, { cause: config.cause });
@@ -94,6 +98,7 @@ class Oops extends OopsError {
     this.userMessage = config.userMessage;
     this.internalDetails = config.internalDetails;
     this.provider = config.provider;
+    this.origin = config.origin;
   }
 }
 
@@ -113,6 +118,7 @@ namespace Oops {
     readonly userMessage: string;
     override readonly internalDetails?: string;
     override readonly provider?: string;
+    override readonly origin?: ErrorOrigin;
 
     constructor(config: BlockConfig) {
       super(config.internalDetails ?? config.userMessage, { cause: config.cause });
@@ -122,6 +128,7 @@ namespace Oops {
       this.userMessage = config.userMessage;
       this.internalDetails = config.internalDetails;
       this.provider = config.provider;
+      this.origin = config.origin;
     }
   }
 
@@ -139,6 +146,7 @@ namespace Oops {
     readonly userMessage: string;
     override readonly internalDetails?: string;
     override readonly provider?: string;
+    override readonly origin?: ErrorOrigin;
 
     constructor(config: PanicConfig) {
       super(config.internalDetails ?? config.userMessage, { cause: config.cause });
@@ -148,6 +156,7 @@ namespace Oops {
       this.userMessage = config.userMessage;
       this.internalDetails = config.internalDetails;
       this.provider = config.provider;
+      this.origin = config.origin;
     }
   }
 

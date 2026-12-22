@@ -3,11 +3,7 @@ import { ModuleRef } from '@nestjs/core';
 import { GqlExecutionContext } from '@nestjs/graphql';
 
 import { SysEnv } from '@app/env';
-import {
-  errorTranslationRequestSchema,
-  isCodeCacheableErrorKey,
-  UNKNOWN_ERROR_I18N_KEY,
-} from '@app/nest/common/i18n.interface';
+import { errorTranslationRequestSchema, isCodeCacheableErrorKey } from '@app/nest/common/i18n.interface';
 import { ApiRes } from '@app/nest/common/response';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { requestRouteForLog } from '@app/nest/interceptors/log-redaction';
@@ -19,6 +15,9 @@ import { getErrorMessage, getErrorName } from '@app/utils/error';
 import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
+import { PRESET_ERROR_SOURCE_LOCALE } from './preset-error-source';
+import { toPublicError, toPublicErrors } from './public-error';
+import { isVerbatimErrorsRequest } from './verbatim-errors';
 
 import { GraphQLError } from 'graphql';
 import * as _ from 'radash';
@@ -26,6 +25,7 @@ import { throwError } from 'rxjs';
 
 import type { IdentityRequest } from '../types/identity.interface';
 import type { HttpErrorDescriptor } from './error-descriptor';
+import type { PublicError } from './public-error';
 import type { II18nService } from '@app/nest/common/i18n.interface';
 import type { ArgumentsHost, ExceptionFilter, ExecutionContext, INestApplication } from '@nestjs/common';
 import type { Response } from 'express';
@@ -33,6 +33,7 @@ import type { Observable } from 'rxjs';
 
 export { toErrorDescriptor } from './error-descriptor';
 export type { HttpErrorDescriptor } from './error-descriptor';
+export { UNKNOWN_ERROR_PUBLIC_MESSAGE } from './public-error';
 
 type LocaleRequestLike = Omit<IdentityRequest, 'headers'> & {
   headers?: IdentityRequest['headers'];
@@ -141,17 +142,6 @@ function routeNotFoundLogMessage(exception: unknown, request: IdentityRequest | 
  */
 const GRPC_STATUS_INTERNAL = 13;
 
-/**
- * 未识别异常回给客户端的固定文案。
- *
- * 走到兜底分支的异常没有任何一方为它写过对外文案：它的 message 是运行时自己的话
- * （`Cannot read properties of undefined (reading 'trim')`、驱动报文、内部 URL……），
- * 原样回给客户端等于把代码结构和依赖交给探测者（2026-11 CASA 带登录 DAST 在 prod 上
- * 就是这样读到的）。想让用户看到具体原因的异常应当抛 `Oops.*` 或 HttpException。
- * 原始报文与 stack 照旧进日志和 Sentry。
- */
-export const UNKNOWN_ERROR_PUBLIC_MESSAGE = 'Internal server error';
-
 export class AnyExceptionFilter implements ExceptionFilter {
   private readonly logger = getAppLogger('AnyExceptionFilter');
   private i18nService: II18nService | null = null;
@@ -219,12 +209,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
       if (descriptor) {
         this.logMappedException(exception, request, descriptor, true);
         this.captureNormalExceptionIfReportable(exception, host, descriptor);
-        throw new GraphQLError(descriptor.message, {
+        const { message, errors } = await this.publicTexts(exception, descriptor.errors, request);
+        throw new GraphQLError(message, {
           extensions: {
             code: descriptor.code,
             httpStatus: descriptor.httpStatus,
-            userMessage: descriptor.message,
-            ...(descriptor.errors !== undefined ? { errors: descriptor.errors } : {}),
+            userMessage: message,
+            ...(errors !== undefined ? { errors } : {}),
           },
         });
       }
@@ -233,11 +224,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
-      const publicMessage = await this.translatePublicErrorMessage(
-        UNKNOWN_ERROR_I18N_KEY,
-        UNKNOWN_ERROR_PUBLIC_MESSAGE,
-        request,
-      );
+      const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
       throw new GraphQLError(publicMessage, {
         extensions: {
           code: ErrorCodes.SYSTEM_INTERNAL_ERROR,
@@ -297,13 +284,14 @@ export class AnyExceptionFilter implements ExceptionFilter {
     if (descriptor) {
       this.logMappedException(exception, request, descriptor, false);
       this.captureNormalExceptionIfReportable(exception, host, descriptor);
+      const { message, errors } = await this.publicTexts(exception, descriptor.errors, request);
       this.respond(
         response,
         descriptor.httpStatus,
         ApiRes.failure({
           code: descriptor.code,
-          message: descriptor.message,
-          errors: descriptor.errors,
+          message,
+          errors,
         }),
         request,
       );
@@ -323,11 +311,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // anything reaching this branch must fail closed as 500 even if a raw or
     // forged object happens to expose a numeric `status` field.
     const status = HttpStatus.INTERNAL_SERVER_ERROR;
-    const publicMessage = await this.translatePublicErrorMessage(
-      UNKNOWN_ERROR_I18N_KEY,
-      UNKNOWN_ERROR_PUBLIC_MESSAGE,
-      request,
-    );
+    const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
 
     this.respond(response, status, { statusCode: status, message: publicMessage }, request);
   }
@@ -376,11 +360,14 @@ export class AnyExceptionFilter implements ExceptionFilter {
       : `(${request?.user?.uid})[${clientAddr(request)}]`;
     const name = getErrorName(exception);
     const message = (isGraphql ? undefined : routeNotFoundLogMessage(exception, request)) ?? descriptor.message;
+    // The response no longer repeats this text, so a client report can only be matched to it through the route.
+    const route = request ? requestRouteForLog(request) : '';
 
     if (descriptor.logLevel === 'error') {
-      this.logger.error`${tag} ${name}(${descriptor.httpStatus}) ${message} code=${descriptor.code} ${exception}`;
+      this.logger
+        .error`${tag} ${name}(${descriptor.httpStatus}) ${message} code=${descriptor.code} route=${route} ${exception}`;
     } else {
-      this.logger.warning`${tag} ${name}(${descriptor.httpStatus}) ${message} code=${descriptor.code}`;
+      this.logger.warning`${tag} ${name}(${descriptor.httpStatus}) ${message} code=${descriptor.code} route=${route}`;
     }
   }
 
@@ -471,7 +458,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
         .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     }
 
-    const translatedMessage = await this.getTranslatedMessage(exception, request);
+    const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);
 
     this.respond(
       response,
@@ -507,7 +494,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
         .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
     }
 
-    const translatedMessage = await this.getTranslatedMessage(exception, request);
+    const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);
 
     throw new GraphQLError(translatedMessage, {
       extensions: {
@@ -531,11 +518,6 @@ export class AnyExceptionFilter implements ExceptionFilter {
    * - 仍保留輕量測試替身（無 ModuleRef）回退 app.get() 的兼容性。
    */
   private getI18nService(): II18nService | null {
-    // Check live hot-synced switch before caching/returning so DB flips take effect in both directions.
-    if (!SysEnv.I18N_EXCEPTION_ENABLED) {
-      return null;
-    }
-
     if (this.i18nServiceRetrieved) {
       return this.i18nService;
     }
@@ -575,55 +557,66 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   /**
-   * 获取翻译后的错误消息
-   *
-   * 【设计意图】
-   * - 框架层只负责选择语言信号源和调用 i18nService
-   * - 不做任何语言判断、规范化
-   * - 所有语言逻辑交给 i18nService.translateErrorMessage 统一处理
+   * The only source of text for every HTTP and GraphQL response this filter writes. `toPublicError` first decides what
+   * may be shown, independent of the translation switch; the translation service then picks the language.
    */
-  private async getTranslatedMessage(exception: OopsError, request?: LocaleRequestLike): Promise<string> {
-    return this.translatePublicErrorMessage(
-      `errors.${exception.getCombinedCode()}`,
-      exception.userMessage,
-      request,
-    );
+  private async publicTexts(
+    exception: unknown,
+    errors: unknown,
+    request?: LocaleRequestLike,
+  ): Promise<{ message: string; errors: unknown }> {
+    const i18nService = this.getI18nService();
+    const publicError = toPublicError(exception, i18nService?.publicMessagePolicy, {
+      verbatim: isVerbatimErrorsRequest(request),
+    });
+    if (publicError.verbatim) return { message: publicError.source, errors };
+
+    const message = await this.translate(publicError, i18nService, request);
+    return { message, errors: toPublicErrors(errors, message) };
   }
 
-  private async translatePublicErrorMessage(
-    key: string,
-    sourceMessage: string,
+  /** Falls back to `source`, which `toPublicError` has already cleared for users. */
+  private async translate(
+    { key, fallbackKey, source, sourceLocale }: PublicError,
+    i18nService: II18nService | null,
     request?: LocaleRequestLike,
   ): Promise<string> {
-    const safeFallback = sourceMessage.trim().length > 0 ? sourceMessage : UNKNOWN_ERROR_PUBLIC_MESSAGE;
+    // Read on every error: the switch is hot-synced from the database. It governs dynamic translation only, but an
+    // implementation that does not say it honours `staticOnly` would still call the model, so it is not called at all.
+    const dynamic = SysEnv.I18N_EXCEPTION_ENABLED === true;
+    if (!i18nService || (!dynamic && !i18nService.supportsStaticOnly)) return source;
+
+    // A preset standing in for another key must not be cached as that key's translation.
+    const presetForOtherKey = sourceLocale === PRESET_ERROR_SOURCE_LOCALE && key !== fallbackKey;
     const parsed = errorTranslationRequestSchema.safeParse({
       key,
-      sourceMessage,
+      sourceMessage: source,
       targetLanguage: this.getLocaleFromRequest(request),
-      ...(isCodeCacheableErrorKey(key) ? {} : { cacheableByCode: false }),
+      ...(isCodeCacheableErrorKey(key) && !presetForOtherKey ? {} : { cacheableByCode: false }),
+      ...(sourceLocale !== undefined ? { sourceLocale } : {}),
+      fallbackKey,
+      ...(dynamic ? {} : { staticOnly: true }),
     });
     if (!parsed.success) {
-      const reason = parsed.error.issues.map((issue) => `${issue.path.join('.') || 'root'}:${issue.message}`).join(', ');
-      this.logger.warning`#translatePublicErrorMessage 非法翻譯請求，回退安全文案 key=${key} reason=${reason}`;
-      return safeFallback;
+      const reason = parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || 'root'}:${issue.message}`)
+        .join(', ');
+      this.logger.warning`#translate 非法翻譯請求，回退安全文案 key=${key} reason=${reason}`;
+      return source;
     }
 
     try {
-      const i18nService = this.getI18nService();
-      if (!i18nService) {
-        return parsed.data.sourceMessage;
-      }
-
       const translated = await i18nService.translateErrorMessage(parsed.data);
       if (typeof translated !== 'string' || translated.trim().length === 0) {
-        this.logger.warning`#translatePublicErrorMessage 譯文為空或非法，回退原文 key=${parsed.data.key} reason=${translated === '' ? 'empty' : 'invalid_or_blank'}`;
-        return parsed.data.sourceMessage;
+        this.logger
+          .warning`#translate 譯文為空或非法，回退原文 key=${key} reason=${translated === '' ? 'empty' : 'invalid_or_blank'}`;
+        return source;
       }
       return translated;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.logger.warning`#translatePublicErrorMessage 翻譯失敗，回退原文 key=${parsed.data.key} reason=${reason}`;
-      return parsed.data.sourceMessage;
+      this.logger.warning`#translate 翻譯失敗，回退原文 key=${key} reason=${reason}`;
+      return source;
     }
   }
 
