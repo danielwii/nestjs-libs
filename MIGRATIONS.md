@@ -5,9 +5,10 @@
 - **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,
   `en` becomes `English`. Text that is not a valid tag (`中文`), and bare `zh`, are rendered as before. Tests or snapshots that contain
   the raw tag have to be updated.
-- **The dialogue policy has one more sentence:** answer Traditional Chinese in Traditional and Simplified in Simplified. A product rule
+- **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The sentences about
+  the configured language, explicit requests and the standing request now say "language and script". A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
-- **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
+- **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
 
 ## `AnyExceptionFilter` decides what a user may read before translating it
 
