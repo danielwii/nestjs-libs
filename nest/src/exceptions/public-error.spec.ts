@@ -41,6 +41,18 @@ const policy: PublicMessagePolicy = {
 };
 
 describe('preset source sentences (T14)', () => {
+  it('tells apart what the user has to do', () => {
+    // 0x0103 also covers a wrong verification code, so it must not say the session ended; a 401 does
+    expect(PRESET_ERROR_SOURCE['0x0103']).toBe('验证未通过，请重试');
+    expect(PRESET_HTTP_SOURCE).toMatchObject({
+      '401': '认证失败，请重新登录',
+      '403': '无权访问',
+      '404': '请求的内容不存在',
+      '413': '内容太大，请缩小后重试',
+      '429': '请求过于频繁，请稍后再试',
+    });
+  });
+
   it('has a Chinese sentence for every error category and every HTTP status class', () => {
     for (const code of Object.values(ErrorCodes)) expect(PRESET_ERROR_SOURCE[code]).toMatch(HAN);
     for (const sentence of Object.values(PRESET_HTTP_SOURCE)) expect(sentence).toMatch(HAN);
@@ -135,6 +147,21 @@ describe('toPublicErrors', () => {
     ]);
     expect(toPublicErrors({ field: 'a', message: SECRET }, 'P')).toEqual({ field: 'a', message: 'P' });
     expect(toPublicErrors(undefined, 'P')).toBeUndefined();
+  });
+
+  it('replaces the sentences Zod nests inside a union or a record key', () => {
+    const schema = z.object({
+      union: z.union([z.string(SECRET), z.object({ a: z.number(SECRET) })]),
+      record: z.record(z.string().regex(/^x/, SECRET), z.number()),
+    });
+    const issues = schema.safeParse({ union: { a: 'b' }, record: { b: 1 } }).error?.issues;
+    expect(JSON.stringify(issues).split('req_9f3').length - 1).toBe(3);
+    const shown = toPublicErrors(issues, 'P');
+    expect(JSON.stringify(shown)).not.toContain('req_9f3');
+    expect(shown).toMatchObject([
+      { code: 'invalid_union', path: ['union'], message: 'P' },
+      { code: 'invalid_key', path: ['record', 'b'], message: 'P', issues: [{ code: 'invalid_format', message: 'P' }] },
+    ]);
   });
 });
 
@@ -270,8 +297,18 @@ describe('AnyExceptionFilter exits (T16)', () => {
     });
     try {
       await http(new AnyExceptionFilter(), new BadRequestException(SECRET));
-      await http(new AnyExceptionFilter(), new BadRequestException(['name must be a string', 'age must be an integer']));
+      await http(
+        new AnyExceptionFilter(),
+        new BadRequestException(['name must be a string', 'age must be an integer']),
+      );
       await http(new AnyExceptionFilter(), z.object({ items: z.array(z.number()) }).safeParse({ items: ['x'] }).error);
+      await http(
+        new AnyExceptionFilter(),
+        new BadRequestException(Array.from({ length: 12 }, (_, i) => `bad field ${i}.`)),
+      );
+      await http(new AnyExceptionFilter(), Oops.Validation('oops text'));
+      await http(new AnyExceptionFilter(), Oops.Panic.Database('panic text'));
+      await http(new AnyExceptionFilter(), new Error('unknown text'));
     } finally {
       await resetLogTape();
     }
@@ -279,6 +316,12 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(line).toContain(SECRET);
     expect(line).toContain('route=/api/things/42');
     expect(line).not.toContain('token=t');
+    for (const text of ['oops text', 'panic text', 'unknown text']) {
+      expect(lines.find((entry) => entry.includes(text))).toContain('route=/api/things/42');
+    }
+    const long = lines.find((entry) => entry.includes('bad field 9.'));
+    expect(long).toContain('(+2)');
+    expect(long).not.toContain('bad field 10.');
     // Which field failed is no longer in the response, so it has to be here
     expect(lines.some((entry) => entry.includes('name must be a string; age must be an integer'))).toBe(true);
     expect(lines.some((entry) => entry.includes('items.0: Invalid input'))).toBe(true);
@@ -300,6 +343,12 @@ describe('@VerbatimErrors in a real Nest application', () => {
       throw new BadRequestException('BATCH_GAP_1,3');
     }
 
+    @Get('device-parse')
+    @VerbatimErrors()
+    deviceParse() {
+      z.object({ batch: z.number('BATCH_MISSING') }).parse({});
+    }
+
     @Get('user')
     user() {
       throw new BadRequestException('BATCH_GAP_1,3');
@@ -317,6 +366,11 @@ describe('@VerbatimErrors in a real Nest application', () => {
       const base = await app.getUrl();
       const device = (await (await fetch(`${base}/device`)).json()) as Record<string, unknown>;
       expect(device).toMatchObject({ code: '0x0101', message: 'BATCH_GAP_1,3', errors: 'BATCH_GAP_1,3' });
+      const parse = (await (await fetch(`${base}/device-parse`)).json()) as Record<string, unknown>;
+      expect(parse).toMatchObject({
+        message: 'Invalid parameters',
+        errors: [{ path: ['batch'], message: 'BATCH_MISSING' }],
+      });
       const user = (await (await fetch(`${base}/user`)).json()) as Record<string, unknown>;
       expect(user).toMatchObject({ code: '0x0101', message: '无法处理这个请求，请检查后重试' });
       expect(JSON.stringify(user)).not.toContain('BATCH_GAP');

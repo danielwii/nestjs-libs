@@ -399,7 +399,7 @@ describe('AnyExceptionFilter', () => {
       expect(response.status).toHaveBeenCalledWith(HttpStatus.BAD_REQUEST);
       const body = getResponseBody(response);
       expect(body.code).toBe(ErrorCodes.CLIENT_VALIDATION_FAILED);
-      expect(body.errors).toBeDefined();
+      expect(body.errors).toEqual([expect.objectContaining({ path: expect.any(Array), message: body.message })]);
     });
 
     it('PrismaKnownRequestError（有 clientVersion）→ 422 + DATABASE_ERROR', async () => {
@@ -693,7 +693,9 @@ describe('AnyExceptionFilter', () => {
         const gqlError = e as GraphQLError;
         expect(gqlError.extensions.httpStatus).toBe(HttpStatus.BAD_REQUEST);
         expect(gqlError.extensions.code).toBe(ErrorCodes.CLIENT_VALIDATION_FAILED);
-        expect(gqlError.extensions.errors).toBeDefined();
+        expect(gqlError.extensions.errors).toEqual([
+          expect.objectContaining({ path: expect.any(Array), message: gqlError.message }),
+        ]);
       }
     });
 

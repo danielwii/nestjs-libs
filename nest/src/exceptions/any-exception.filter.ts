@@ -78,6 +78,9 @@ export function clientAddr(req?: { ip?: string; headers?: unknown }): string {
   return parts.join(' ');
 }
 
+/** The response may not repeat an error's text, so a client report can only be matched to its log line by the route. */
+const routeForLog = (request: IdentityRequest | undefined): string => (request ? requestRouteForLog(request) : '');
+
 /**
  * What each field failed on. The response replaces these texts, so the log is the only place left that names the field.
  * Capped, because a caller decides how many items are invalid.
@@ -237,7 +240,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
       this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
-        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
+        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
       const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
       throw new GraphQLError(publicMessage, {
         extensions: {
@@ -317,7 +320,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
     // 使用 type guard helpers 安全提取 unknown 异常的属性
     this.logger
-      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} ${exception}`;
+      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
 
     // unexpected error, each error should be handled
     // Unknown errors have no authority to choose their public HTTP status.
@@ -375,8 +378,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     const name = getErrorName(exception);
     const text = (isGraphql ? undefined : routeNotFoundLogMessage(exception, request)) ?? descriptor.message;
     const message = [text, ...validationDetailsForLog(descriptor.errors)].join(' | ');
-    // The response no longer repeats this text, so a client report can only be matched to it through the route.
-    const route = request ? requestRouteForLog(request) : '';
+    const route = routeForLog(request);
 
     if (descriptor.logLevel === 'error') {
       this.logger
@@ -464,13 +466,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     } else {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     }
 
     const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);
@@ -500,13 +502,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     } else {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
     }
 
     const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);

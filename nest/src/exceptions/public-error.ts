@@ -70,7 +70,11 @@ export function toPublicError(
   if (error instanceof HttpException) return fromHttpException(descriptor, policy, route.verbatim);
 
   // Zod, Prisma and fetch errors: the descriptor's sentence is a constant of this library, the category says the same.
-  return isValidErrorCode(descriptor.code) ? presetByCode(descriptor.code) : presetByStatus(descriptor.httpStatus);
+  // `code` is a plain string only because a 5xx HttpException, handled above, may carry its own.
+  const preset = isValidErrorCode(descriptor.code)
+    ? presetByCode(descriptor.code)
+    : presetByStatus(descriptor.httpStatus);
+  return route.verbatim ? { ...preset, source: descriptor.message, verbatim: true } : preset;
 }
 
 function fromOops(error: OopsError, policy: PublicMessagePolicy, verbatimRoute: boolean): PublicError {
@@ -117,12 +121,17 @@ function isVerbatim(text: string, policy: PublicMessagePolicy): boolean {
 
 /**
  * The `errors` field repeats the exception's text (`errors: 'Event not found'`, `[{ path, message }]`). Its shape and
- * paths are contract; every sentence in it becomes the one the user is shown.
+ * paths are contract; every sentence in it becomes the one the user is shown. Zod nests the issues of a union under
+ * `errors` and those of a record key or map entry under `issues`.
  */
 export function toPublicErrors(errors: unknown, publicMessage: string): unknown {
   if (typeof errors === 'string') return publicMessage;
   if (Array.isArray(errors)) return errors.map((item: unknown) => toPublicErrors(item, publicMessage));
-  if (typeof errors === 'object' && errors !== null && 'message' in errors)
-    return { ...errors, message: publicMessage };
-  return errors;
+  if (typeof errors !== 'object' || errors === null) return errors;
+  return Object.fromEntries(
+    Object.entries(errors).map(([key, value]) => {
+      if (key === 'message') return [key, publicMessage];
+      return [key, key === 'errors' || key === 'issues' ? toPublicErrors(value, publicMessage) : value];
+    }),
+  );
 }

@@ -19,10 +19,12 @@ unchanged and each sentence becomes the one shown in `message`. The replaced tex
   (`Cannot GET /x`) and a malformed or invalid request. This is intended. Before upgrading, check that no caller compares those texts;
   codes and HTTP statuses are the same.
 - **Validation errors no longer name the field in their text.** `ValidationPipe` (class-validator) puts the field name only inside its
-  English sentences, so `errors: ['name must be a string', …]` becomes the same user sentence once per entry. Schema validation keeps
-  `path` and `code`. A form that marks the failing field needs schema validation. The original sentences are in the log line of the request.
-- **Upgrade the modx i18n addon in the same change.** An older addon does not know `fallbackKey` and returns the Chinese preset to every
-  user.
+  English sentences, so `errors: ['name must be a string', …]` becomes the same user sentence once per entry. The default
+  schema pipe joins the path into the sentence too. A form that marks the failing field needs the issues themselves, whose `path` and
+  `code` are kept: `standardSchemaValidationPipe: { exceptionFactory: (issues) => new BadRequestException(issues) }`. The original
+  sentences are in the log line of the request.
+- **Upgrade the modx i18n addon to 0.4.0 or later in the same change.** An older addon does not know `fallbackKey` and returns the Chinese
+  preset to every user. A product with that addon stays on `ebeda6c1` until 0.4.0 is on modx `main`.
 - **To keep a framework exception's own sentence,** expose `publicMessagePolicy` on the service registered as `'I18nService'`:
   `fixed` for sentences written in code (exact match, still subject to language), `verbatim` for text a client compares.
 - **Routes a device calls:** put `@VerbatimErrors()` (`@app/nest/exceptions/verbatim-errors`) on the controller or handler to send error texts
