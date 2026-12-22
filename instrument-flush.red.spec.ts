@@ -44,3 +44,59 @@ describe('flushOtel closed port', () => {
     expect(stderr + stdout).toContain('shutdown failed');
   }, 20000);
 });
+
+// NodeSDK's own default sends metrics and logs to an OTLP endpoint nobody configured. The endpoint here is a real
+// server, so "nothing was sent" and "the opt-in still sends" are both observed at the receiving end.
+describe('metrics and logs are exported only when asked for', () => {
+  const recordAll = `
+    const { metrics, trace } = await import('./node_modules/@opentelemetry/api/build/src/index.js');
+    await import('./instrument.ts');
+    const { logs } = await import(Bun.resolveSync('@opentelemetry/api-logs', Bun.resolveSync('@opentelemetry/sdk-node', '.')));
+    const { flushOtel } = await import('./instrument-helpers.ts');
+    metrics.getMeter('probe').createCounter('probe').add(1);
+    logs.getLogger('probe').emit({ body: 'probe' });
+    trace.getTracer('probe').startSpan('probe').end();
+    console.log('FLUSH_RESULT ' + JSON.stringify(await flushOtel()));`;
+
+  async function run(env: Record<string, string>) {
+    const paths: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        paths.push(new URL(request.url).pathname);
+        return new Response(null, { status: 200 });
+      },
+    });
+    try {
+      const child = Bun.spawn([process.execPath, '-e', recordAll], {
+        cwd: import.meta.dir,
+        env: {
+          ...process.env,
+          SENTRY_DSN: '',
+          LANGFUSE_ENABLED: '',
+          OTEL_METRICS_EXPORTER: '',
+          OTEL_LOGS_EXPORTER: '',
+          OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${server.port}`,
+          ...env,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const stdout = await new Response(child.stdout).text();
+      await child.exited;
+      expect(stdout).toContain('FLUSH_RESULT {"ok":true}');
+      return [...new Set(paths)].sort();
+    } finally {
+      await server.stop(true);
+    }
+  }
+
+  it('by default only the trace is sent', async () => {
+    expect(await run({})).toEqual(['/v1/traces']);
+  }, 40_000);
+
+  it('each is sent when its exporter variable is set', async () => {
+    expect(await run({ OTEL_METRICS_EXPORTER: 'otlp' })).toEqual(['/v1/metrics', '/v1/traces']);
+    expect(await run({ OTEL_LOGS_EXPORTER: 'otlp' })).toEqual(['/v1/logs', '/v1/traces']);
+  }, 40_000);
+});
