@@ -620,7 +620,7 @@ requirements:
     scenario: "Calo 與 Unee 兩套產品正式收斂至單一 modx 插件實作，後續接入 CALO-SPEC-122 Phase 2 繁體目錄。"
     why: "清掉當初未套用 modx 留下的雙套實作分叉債，並保護 Calo 工單模板翻譯與 Unee 巢狀回傳不相容面。"
   - id: R8
-    text: "沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② Oops → userMessage，空白時用類型預設句；③ NestJS 內建例外且文字在 fixed 清單 → 原文字；④ 其他內建例外 → 狀態預設句；⑤ Zod、Prisma、Fetch 錯誤 → 類型預設句，裝置路由上只有 Zod 照原樣；⑥ 其他任何例外 → 未知錯誤那句，裝置路由也一樣。其他服務傳來的錯誤在 LIBS-SPEC-005 R2 加上來源標記前，與 ② 相同。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。"
+    text: "沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② Oops → userMessage，空白時用類型預設句；③ NestJS 內建例外且文字在 fixed 清單 → 原文字；④ 其他內建例外 → 狀態預設句；⑤ Zod、Prisma、Fetch 錯誤 → 類型預設句，裝置路由上只有 Zod 照原樣；⑥ 其他任何例外 → 未知錯誤那句，裝置路由也一樣。其他服務傳來的錯誤在 LIBS-SPEC-005 R2 加上來源標記前，與 ② 相同。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；沒登錄但原文是程式碼裡寫死的句子（掃描產生的清單，完全相符）→ 補譯那一句，譯不出來才用預設句；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。"
     level: Must
     state: phase
     phase: P3
@@ -638,7 +638,7 @@ requirements:
     scenario: "404 現在對到 0x0103（身分驗證類），若依 code 選句，用戶打開已刪除的內容會看到「验证未通过」。"
     why: "原文歸 libs、轉譯歸 i18n；固定句不含用戶或外部內容，可以安全補譯。"
   - id: R10
-    text: "I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄或預設句當原文，不把拋錯當下傳入的文字送模型或存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。"
+    text: "I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄、預設句或程式碼裡寫死的句子當原文，會變的文字（可能帶用戶輸入或外部內容）不送模型也不存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。"
     level: Must
     state: phase
     phase: P3
@@ -780,7 +780,7 @@ tests:
     covers: [M8]
     slice: S6
     negative: true
-    check: "拋錯時傳入一段可辨識的外部字串：送模型的請求與寫入資料庫的內容都不含它（未登錄、已登錄但缺目標語兩種都測）。zh-Hant 的預設句只補譯一次並存庫；補譯失敗回 zh-Hans；fr 補譯失敗回 defaultTargetLocale 譯文。開關關閉時資料庫與模型呼叫為 0，靜態譯文照出。範本內搜不到 getExternalMessage。"
+    check: "拋錯時傳入一段可辨識的外部字串：送模型的請求與寫入資料庫的內容都不含它（未登錄、已登錄但缺目標語兩種都測）。zh-Hant 的預設句只補譯一次並存庫；補譯失敗回 zh-Hans；fr 補譯失敗回 defaultTargetLocale 譯文。開關關閉時資料庫與模型呼叫為 0，靜態譯文照出。範本內搜不到 getExternalMessage。寫死的句子補譯後存庫，重啟不再呼叫模型；補譯失敗回預設句；把清單比對拿掉即轉紅。"
   - id: T19
     covers: [M8]
     slice: S6
@@ -1009,9 +1009,9 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | R5 | libs 私有化不可變清單（涵蓋 0x0101GN01、0x0101GN02、0x0101VALIDATION_ERROR、0x0305AI04），僅匯出純判斷函式 `isCodeCacheableErrorKey(key)`（只判框架禁令、不授予表外鍵資格）；可選 `cacheableByCode` 只能收緊為 false、缺省或顯式 true 絕不可解禁黑名單或表外鍵；執行期保留任意非空 `errors.<combinedCode>` 不做 8 位長度拒收；CI 8 位命名棘輪門禁拆清「靜態目錄基線（150）」與「全倉 AST 字面拋錯點基線（412，含 360 表外舊碼）」，新增未列基線之表內或表外超長碼皆轉紅，原有表外舊長碼不改協議維持綠燈。 | Must | phase P1 | — | Daniel #1c600f67 A + #07647985 A + #8b825692 A + architect 64da462b/e81e1c97 | code | 共用碼或完全未登錄鍵進入翻譯層；既有 150 個目錄長碼與 360 個表外舊長碼（如 0x0401READ_UNAVAILABLE、LIST_ITEM_TAG_STALE）維持協議不變；或新 PR 新增未入表之超長拋錯點。 | 消除雙頭權威、表外漏入與串句風險，保護既有協議，並用雙基線結構性擋住新增表內與表外超長碼。 |
 | R6 | 僅在對外 HTTP／GraphQL 出口執行錯誤翻譯，內部服務間 gRPC 錯誤傳播契約（GrpcExceptionFilter、x-oops-error-bin 與契約鎖定字串）保持原樣不動；L4 補譯 Prompt 不含源語假設與個資，且校驗譯文佔位符守恆，任何失敗皆 fail-soft 走 R8 退路。 | Must | phase P1 | — | Daniel inbound:de666873 + calo-server proposal-refusal.ts | code | 服務間 gRPC 呼叫回傳契約鎖定拒絕原因，或表內缺語鍵觸發 LLM 翻譯超時／吐壞佔位符。 | 避免翻譯破壞服務間狀態機比對契約，並保證翻譯故障絕不導致二次崩潰。 |
 | R7 | P2 階段完成 calo-server 配套鎖版補套新版 modx i18n 插件並移除舊 266 行自寫翻譯服務（保留雙語靜態表、deprecated 標記與工單 translateTemplate(work_order.result.*) 單次插值入口），以及 unee-server 升級並評估遷移既有 1 處 NotFound 與 8 處 Validation；目標語正規化複用 CALO-SPEC-122 S0 之 @app/utils/locale（對裸 'zh' 做過渡守衛）。 | Need | phase P2 | — | Daniel inbound:bb624cc3, 5ec38b6a + calo:output-designer 4b82264a + architect 64da462b N3/N4 | code | Calo 與 Unee 兩套產品正式收斂至單一 modx 插件實作，後續接入 CALO-SPEC-122 Phase 2 繁體目錄。 | 清掉當初未套用 modx 留下的雙套實作分叉債，並保護 Calo 工單模板翻譯與 Unee 巢狀回傳不相容面。 |
-| R8 | 沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② Oops → userMessage，空白時用類型預設句；③ NestJS 內建例外且文字在 fixed 清單 → 原文字；④ 其他內建例外 → 狀態預設句；⑤ Zod、Prisma、Fetch 錯誤 → 類型預設句，裝置路由上只有 Zod 照原樣；⑥ 其他任何例外 → 未知錯誤那句，裝置路由也一樣。其他服務傳來的錯誤在 LIBS-SPEC-005 R2 加上來源標記前，與 ② 相同。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。 | Must | phase P3 | — | Daniel #ba54ec28 + #17de3872 + inbound:6f1ea380 + #49d712f1 + #643d6bdd；規則經獨立審查三輪（見 LIBS-SPEC-005 審查紀錄） | code | Unee 英文用戶遇 0x0305MG30015 看到中文；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文（STG 10:58Z 實測）；Calo 716 處內建例外對所有語言都是英文。 | 漏登記不可避免，要由出口保證語言正確，不靠逐碼登記。 |
+| R8 | 沒有目標語譯文時，用戶不得看到別種語言。分兩步：libs 依錯誤來源決定可公開的原文，modx 決定顯示哪種語言。libs（由上往下，先符合先用）：① 裝置路由或文字在 verbatim 清單 → 原字，不翻譯；② Oops → userMessage，空白時用類型預設句；③ NestJS 內建例外且文字在 fixed 清單 → 原文字；④ 其他內建例外 → 狀態預設句；⑤ Zod、Prisma、Fetch 錯誤 → 類型預設句，裝置路由上只有 Zod 照原樣；⑥ 其他任何例外 → 未知錯誤那句，裝置路由也一樣。其他服務傳來的錯誤在 LIBS-SPEC-005 R2 加上來源標記前，與 ② 相同。永不輸出 Error.message。modx：鍵已登錄 → 目錄譯文（同語言部分也算，zh-Hant 用 zh-Hans）；沒登錄但原文語言與用戶相同 → 原文；沒登錄但原文是程式碼裡寫死的句子（掃描產生的清單，完全相符）→ 補譯那一句，譯不出來才用預設句；其餘 → fallbackKey 的預設句轉成用戶語言。原文語言取請求的 sourceLocale，沒有才看產品可選宣告的 ERROR_SOURCE_LOCALE；不偵測。 | Must | phase P3 | — | Daniel #ba54ec28 + #17de3872 + inbound:6f1ea380 + #49d712f1 + #643d6bdd；規則經獨立審查三輪（見 LIBS-SPEC-005 審查紀錄） | code | Unee 英文用戶遇 0x0305MG30015 看到中文；Calo 簡中用戶遇 0x0101USER_REMINDER_NOT_FOUND 看到英文（STG 10:58Z 實測）；Calo 716 處內建例外對所有語言都是英文。 | 漏登記不可避免，要由出口保證語言正確，不靠逐碼登記。 |
 | R9 | nestjs-libs 只放原文：每個 ErrorCodes 值一句（PRESET_ERROR_SOURCE）與每個 HTTP 狀態一句（400、401、403、404、409、413、422、429、其他 4xx、5xx；PRESET_HTTP_SOURCE），中文，漏寫即型別錯誤；既有 Oops 工廠文案不變。譯文由 modx 預設目錄提供（鍵 errors.<errorCode>、errors.http.<狀態>，不上 wire），其他語言走既有補譯並存庫。對外的 code、HTTP 狀態、欄位結構不變；errors 欄位保留結構與 path，文字用同一套規則；gRPC 內容不變；原文連同請求路徑照樣進日誌，欄位驗證的每一條（最多 10 條）也要進，因為回應不再寫出欄位名。 | Must | phase P3 | — | Daniel inbound:6f1ea380「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊。」+ 獨立審查 1、5、R2-4 | code | 404 現在對到 0x0103（身分驗證類），若依 code 選句，用戶打開已刪除的內容會看到「验证未通过」。 | 原文歸 libs、轉譯歸 i18n；固定句不含用戶或外部內容，可以安全補譯。 |
-| R10 | I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄或預設句當原文，不把拋錯當下傳入的文字送模型或存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。 | Must | phase P3 | — | 獨立審查 13、R2-2、R2-3 + architect 059961aa | code | 線上止血關掉開關，英文用戶立刻看到中文預設句。 | 止血開關不能變成換語言或外露的開關。 |
+| R10 | I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄、預設句或程式碼裡寫死的句子當原文，會變的文字（可能帶用戶輸入或外部內容）不送模型也不存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。 | Must | phase P3 | — | 獨立審查 13、R2-2、R2-3 + architect 059961aa | code | 線上止血關掉開關，英文用戶立刻看到中文預設句。 | 止血開關不能變成換語言或外露的開關。 |
 | R11 | CI 把關：fixed 清單由程式碼掃出、只減不增，語言不符產品宣告的句子不列入（改顯示預設句）；產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；非字面 userMessage 記入基準，只減不增；宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄；預設句的 en 與 zh-Hans 譯文缺一即紅。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。 | Need | phase P3 | — | architect 1fafc8f0、9abb6fc5 + 獨立審查 R3-1 | code | Calo 宣告 en 後，有人新增中文 userMessage。 | 宣告填錯時沒有東西會擋。 |
 
 <!-- spec-header:tables end -->
