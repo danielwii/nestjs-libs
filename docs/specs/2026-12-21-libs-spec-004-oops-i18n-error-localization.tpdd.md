@@ -364,7 +364,6 @@ design: |
      - 若為裸 'zh'（過渡期相容 CALO-SPEC-122 S1b 前之存量）：顯式依服務過渡策略處理並記告警；其餘走 @app/utils/locale canonicalizeLocaleTag。
      - 投影至 enabledLocales（複用 calo-contract resolveDisplayLocale 或 modx 閉集投影）；未命中則退回 defaultTargetLocale。
      - 【關鍵不變量】：L1 之前絕不執行 `if (resolvedLocale === sourceLocale) return sourceMessage` 直返捷徑；原文只能由 fallback 回傳。
-     - 若 req.verbatim：return req.sourceMessage（最先判斷，不查任何譯文）
      - fallback(req, resolvedLocale)（下列各步共用的唯一出口）：
          sameLang = 目錄中 req.key 語言部分與 resolvedLocale 相同的文案（如 zh-Hant 用 zh-Hans）；有則 return sameLang
          src = req.sourceLocale ?? ERROR_SOURCE_LOCALE；src 存在、鍵未登錄、且與 resolvedLocale 語言部分相同則 return req.sourceMessage
@@ -867,7 +866,7 @@ slices:
     note: "新增 nest/src/exceptions/preset-error-source.ts 與 public-error.ts。libs 只放中文原文，不含譯文、儲存、快取與模型。介面一次定好，LIBS-SPEC-005 P1 沿用。PR 由 nestjs-libs/architect 把關合併。"
     tasks:
       - { id: S5.1, text: "PRESET_ERROR_SOURCE 與 PRESET_HTTP_SOURCE；工廠文案不變的對照測試；T14", requirements: [R9], points: 1, done: false }
-      - { id: S5.2, text: "toPublicError、可公開文字清單與裝置路由標記、AnyExceptionFilter 兩個出口與 errors 欄位、ErrorTranslationRequest 可選 sourceLocale／fallbackKey／verbatim、開關語意、約定與 MIGRATIONS；T15、T16", requirements: [R8, R9, R10], points: 3, done: false }
+      - { id: S5.2, text: "toPublicError、可公開文字清單與裝置路由標記、AnyExceptionFilter 兩個出口與 errors 欄位、ErrorTranslationRequest 可選 sourceLocale／fallbackKey／staticOnly、開關語意、約定與 MIGRATIONS；T15、T16", requirements: [R8, R9, R10], points: 3, done: false }
   - id: S6
     phase: P3
     kind: core
