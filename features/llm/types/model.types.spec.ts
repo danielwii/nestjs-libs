@@ -675,6 +675,11 @@ const openRouterCatalogAdditions = [
     reasoningRequired: true,
   },
   {
+    keys: ['openrouter:claude-sonnet-5.6', 'openrouter:anthropic/claude-sonnet-5.6'],
+    modelId: 'anthropic/claude-sonnet-5.6',
+    reasoningRequired: true,
+  },
+  {
     keys: ['openrouter:gpt-5.6-luna', 'openrouter:openai/gpt-5.6-luna'],
     modelId: 'openai/gpt-5.6-luna',
     reasoningRequired: false,
@@ -712,6 +717,11 @@ const openRouterCatalogAdditions = [
   {
     keys: ['openrouter:claude-opus-5.5', 'openrouter:anthropic/claude-opus-5.5'],
     modelId: 'anthropic/claude-opus-5.5',
+    reasoningRequired: true,
+  },
+  {
+    keys: ['openrouter:claude-opus-5.6', 'openrouter:anthropic/claude-opus-5.6'],
+    modelId: 'anthropic/claude-opus-5.6',
     reasoningRequired: true,
   },
   {
@@ -1012,6 +1022,15 @@ describe('supportsForcedToolChoice', () => {
   it('is false for a mandatory-reasoning Anthropic model on OpenRouter', () => {
     expect(supportsForcedToolChoice('openrouter:claude-sonnet-5.5')).toBe(false);
     expect(supportsForcedToolChoice('openrouter:anthropic/claude-sonnet-5.5')).toBe(false);
+    // 5.6：live 探测已证实 OpenRouter 对 tool_choice:"required" 回 400（openrouter.2026-09-models.spec.live.ts）
+    for (const key of [
+      'openrouter:claude-sonnet-5.6',
+      'openrouter:anthropic/claude-sonnet-5.6',
+      'openrouter:claude-opus-5.6',
+      'openrouter:anthropic/claude-opus-5.6',
+    ] as const) {
+      expect(supportsForcedToolChoice(key)).toBe(false);
+    }
   });
 
   it('keeps the answer through a spec with params', () => {
