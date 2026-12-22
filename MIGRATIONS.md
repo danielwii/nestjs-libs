@@ -1,5 +1,11 @@
 # Migrations
 
+## `@nestjs/graphql` must stay below 14.3.0
+
+14.3.0 (released 2026-12-22) changed the order in which type metadata is compiled. A class that extends `createSchemaInputType(...)` is then
+no longer recognised, and building the schema throws `Cannot determine a GraphQL input type`. The peer range is `>=14.0.0 <14.3.0` until
+the factory stops depending on that order. Hold the version if you use the factory.
+
 ## `LLM_FETCH_VERBOSE` is removed: it printed API keys to stderr
 
 With `LLM_FETCH_VERBOSE` on, `ApiFetcher.fetch` turned on Bun's verbose fetch output, which writes `x-goog-api-key`, `api-key`,
