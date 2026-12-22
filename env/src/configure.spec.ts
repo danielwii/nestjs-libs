@@ -592,6 +592,7 @@ describe('AppConfigure', () => {
     }
 
     it('should call static syncFromDB with correct args', async () => {
+      process.env.KEY = 'from-environment';
       const appConfig = new AppConfigure(TestEnvs);
       const mockPrisma = { sysAppSetting: {} };
 
@@ -608,6 +609,7 @@ describe('AppConfigure', () => {
         expect(calls[1]).toMatchObject({ KEY: 'default' });
         expect(calls[2]).toBe(appConfig.vars);
       } finally {
+        delete process.env.KEY;
         (AppConfigure as any).syncFromDB = originalSyncFromDB;
       }
     });

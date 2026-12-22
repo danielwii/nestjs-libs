@@ -425,8 +425,10 @@ describe('schema configuration sync', () => {
 // Both entries must store what the code declares. A process's environment differs from its siblings' and may hold secrets.
 describe('stored defaultValue comes from the declaration, never from the environment', () => {
   class LegacyEnvs extends AbstractEnvironmentVariables {
-    @DatabaseField('string') SAMPLE_CREDENTIAL?: string = undefined;
+    @DatabaseField('string') SAMPLE_CREDENTIAL?: string; // no initializer: managed all the same
     @DatabaseField('number') SAMPLE_RETRIES: number = 3;
+    // Differs from the base schema default (false), so a lost class initializer shows.
+    @DatabaseField('boolean') override LLM_FETCH_VERBOSE: boolean = true;
   }
   const schemaEnvs = z.object({
     SAMPLE_CREDENTIAL: asDatabaseField(z.string().optional(), { format: 'string' }),
@@ -465,6 +467,7 @@ describe('stored defaultValue comes from the declaration, never from the environ
       expect(JSON.stringify(db.rows)).not.toContain('env-only-credential');
       const stored = Object.fromEntries(db.rows.map((record) => [record.key, record.defaultValue]));
       expect(stored).toMatchObject({ SAMPLE_CREDENTIAL: null, SAMPLE_RETRIES: '3', I18N_EXCEPTION_ENABLED: 'false' });
+      if (name === 'class entry') expect(stored).toMatchObject({ LLM_FETCH_VERBOSE: 'true' });
     });
 
     test(`${name}: two processes of one service with different environments stop writing after the first sync`, async () => {
@@ -474,9 +477,22 @@ describe('stored defaultValue comes from the declaration, never from the environ
       const scheduler = start();
       const db = store();
       await api.sync(db.client);
+      expect(db.rows.map((record) => record.key)).toEqual(expect.arrayContaining(Object.keys(supplied)));
+      const created = structuredClone(db.rows);
       db.writes.length = 0;
       for (const process of [scheduler, api, scheduler]) await process.sync(db.client);
       expect(db.writes).toEqual([]);
+      expect(db.rows).toEqual(created);
+    });
+
+    test(`${name}: a database value reaches a field that has neither a default nor an environment value`, async () => {
+      const config = start();
+      const db = store([
+        row('SAMPLE_CREDENTIAL', 'from-database', { scope: 'shared', format: 'string', createdBy: 'sample-app' }),
+      ]);
+      await config.sync(db.client);
+      expect(config.vars.SAMPLE_CREDENTIAL).toBe('from-database');
+      expect(db.rows.find((record) => record.key === 'SAMPLE_CREDENTIAL')?.deprecatedAt ?? null).toBeNull();
     });
   }
 });

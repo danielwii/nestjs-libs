@@ -1,5 +1,15 @@
 # Migrations
 
+## A `@DatabaseField` without an initializer is managed in every process
+
+`@DatabaseField() FOO?: string;` on an `AbstractEnvironmentVariables` subclass was managed only in a process whose environment supplied
+`FOO`. Every other process ignored its database value and marked its row deprecated. The declaration alone now decides, so such a field
+behaves like one written `FOO?: string = undefined;`.
+
+- **What can change:** a database value that was ignored takes effect after upgrading. Before upgrading, look for `@DatabaseField` fields
+  without an initializer and check their rows in `sys_app_settings`.
+- `createEnvConfig` schemas were never affected.
+
 ## Settings sync stores the declared default in `default_value`, never an environment value
 
 `AppConfigure.sync()` and `createEnvConfig().sync()` used to write the value resolved at startup, environment included, into
