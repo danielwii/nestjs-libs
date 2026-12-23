@@ -729,6 +729,31 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     expect(fallbackLines()).toEqual([]);
   });
 
+  it('generateText: remembers a finished step after switching models, so a withdrawn second model does not start it over', async () => {
+    const sent: string[] = [];
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (_input: unknown, init?: { body?: unknown }) => {
+      const body = JSON.parse(String(init?.body)) as SentBody;
+      sent.push(body.model);
+      if (body.model === PRIMARY) return Response.json(WITHDRAWN, { status: 404 });
+      if (body.model === BACKUP && body.messages.some(({ role }) => role === 'tool')) {
+        const error = { code: 'blocked', message: 'Blocked by shared node', metadata: { provider_name: 'Google' } };
+        return Response.json({ error }, { status: 403 });
+      }
+      const call = { id: 'call-1', type: 'function', function: { name: 'extract', arguments: ANSWER } };
+      return completion(body.model, { tool_calls: [call] }, 'tool_calls');
+    }) as unknown as typeof fetch;
+    const { ai, runs } = lookup();
+    const { schema: _schema, ...text } = withdrawnCall;
+    // BACKUP runs the tool and is then refused; PRIMARY is withdrawn; the third model must not be reached
+    const model = 'openrouter:gemini-2.5-flash-lite?fallback=openrouter:gemini-2.5-flash,openrouter:gemini-3.5-flash';
+
+    await expect(LLM.generateText({ ...text, model, ai, maxRetries: 0 })).rejects.toMatchObject({
+      provider: 'openrouter:gemini-2.5-flash',
+    });
+    expect(runs()).toBe(1);
+    expect(sent).toEqual([BACKUP, BACKUP, PRIMARY]);
+  });
+
   it.each(['onStepEnd', 'onStepFinish'] as const)(
     'generateText still tells the caller about a finished step through %s',
     async (name) => {

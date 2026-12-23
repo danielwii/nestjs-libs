@@ -1835,9 +1835,9 @@ export class LLM {
 
     // The fallback runs the whole call again. After a 404 that is right only while nothing has been done: a finished step may
     // have run tools, and a step that names its own model would name the same one again.
+    // It holds for the whole call: switching the model does not undo what an earlier model did.
     let nothingDone = true;
     const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
-      nothingDone = true;
       let actualModel = modelKey;
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
