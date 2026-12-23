@@ -568,6 +568,71 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     await resetLogTape();
   });
 
+  // The body OpenRouter sent for google/gemini-2.5-flash on 2026-12-23, after the model was withdrawn
+  const WITHDRAWN = {
+    error: {
+      message:
+        'google/gemini-2.5-flash is no longer available on OpenRouter: no provider serves this model anymore. See available models at https://openrouter.ai/models',
+      code: 404,
+    },
+  };
+
+  function serveOnlyFallback(answer: () => Response): string[] {
+    const requested: string[] = [];
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (_input: unknown, init?: { body?: unknown }) => {
+      const { model = 'unknown' } = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+      requested.push(model);
+      return model === 'google/gemini-2.5-flash' ? Response.json(WITHDRAWN, { status: 404 }) : answer();
+    }) as unknown as typeof fetch;
+    return requested;
+  }
+
+  const withdrawnCall = {
+    id: 'model-withdrawn',
+    model: 'openrouter:gemini-2.5-flash?fallback=openrouter:gemini-2.5-flash-lite' as const,
+    instructions: statelessInstructions({ id: 'model-withdrawn', text: 'Reply hello.' }),
+    messages: [{ role: 'user' as const, content: 'hi' }],
+    maxRetries: 2,
+  };
+
+  it.each(['streamText', 'generateText'] as const)(
+    '%s goes to the fallback at once when the model is withdrawn, and logs it as an error',
+    async (method) => {
+      const requested = serveOnlyFallback(() =>
+        method === 'streamText'
+          ? new Response(openRouterTextSse('from-fallback'), { headers: { 'content-type': 'text/event-stream' } })
+          : Response.json({
+              id: 'gen-1',
+              model: 'google/gemini-2.5-flash-lite',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'from-fallback' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            }),
+      );
+
+      let text = '';
+      if (method === 'streamText') {
+        const stream = LLM.streamText(withdrawnCall);
+        for await (const chunk of stream.textStream) text += chunk;
+        await stream.usage;
+      } else {
+        text = (await LLM.generateText(withdrawnCall)).text;
+      }
+
+      expect(text).toBe('from-fallback');
+      expect(requested).toEqual(['google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite']);
+      const line = capturedLogs.find((record) => prodFormatter(record).includes('[LLM:fallback] '));
+      expect(line?.level).toBe('error');
+      expect(prodFormatter(line!)).toContain('model=openrouter:gemini-2.5-flash is not served statusCode=404');
+    },
+  );
+
+  it('fails on the first answer when a withdrawn model has no fallback', async () => {
+    const requested = serveOnlyFallback(() => new Response(null, { status: 500 }));
+    const call = LLM.generateText({ ...withdrawnCall, model: 'openrouter:gemini-2.5-flash' });
+    await expect(call).rejects.toMatchObject({ provider: 'openrouter:gemini-2.5-flash' });
+    expect(requested).toEqual(['google/gemini-2.5-flash']);
+  });
+
   it('LLM.streamText switches to ?fallback= on OpenRouter upstream 403 before first chunk and never emits [LLM:fallback-ignored]', async () => {
     const requestedModels: string[] = [];
     const primaryModelId = getModel('openrouter:gemini-2.5-flash').modelId;

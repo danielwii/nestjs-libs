@@ -1,3 +1,5 @@
+import { findApiCallError } from './error-diagnostics';
+
 import { APICallError, NoOutputGeneratedError } from 'ai';
 
 import type { LLMModelKey } from '../types/model.types';
@@ -302,7 +304,9 @@ export function createFallbackStreamModel(options: CreateFallbackStreamModelOpti
               throw error;
             }
 
-            if (!isLastAttemptForCandidate) {
+            // Asking again does not bring a model back; go to the next one at once
+            const notServed = findApiCallError(error)?.statusCode === 404;
+            if (!isLastAttemptForCandidate && !notServed) {
               await sleepWithAbort(retryDelayMs(retryIndex), callOptions.abortSignal);
               continue;
             }

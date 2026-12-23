@@ -823,7 +823,7 @@ export interface LLMModelRegistry {
   'openrouter:openai/gpt-6.1-terra': ModelConfig<'openrouter'>;
   /**
    * GPT-6.2 Sol — OpenRouter openai/gpt-6.2-sol。Input $2/M, Output $10/M。
-   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low（2026-12-23 前沒標，none 會得到 400）。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low。
    *
    * @see https://openrouter.ai/openai/gpt-6.2-sol
    */

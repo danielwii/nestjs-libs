@@ -61,6 +61,7 @@ import { summarizeMessages } from '../utils/message-summary';
 import { bedrockServiceTierOptions } from './bedrock.client';
 import {
   extractSanitizedApiErrorDiagnostics,
+  findApiCallError,
   findNoObjectGeneratedError,
   formatApiErrorDiagnostics,
   projectLlmDiagnosticsForSentry,
@@ -1050,7 +1051,7 @@ function isReasoningPolicyError(error: unknown): boolean {
   return /reasoning is mandatory/i.test(msg) || /cannot be disabled/i.test(msg);
 }
 
-/** 判断错误是否值得 fallback（429/5xx/timeout/生成失败/reasoning 策略 400），非 retryable 的直接抛 */
+/** 判断换一个模型是否可能成功（404/429/5xx/timeout/生成失败/reasoning 策略 400）；不可能的直接抛 */
 export function isRetryableError(error: unknown): boolean {
   if (RetryError.isInstance(error)) {
     return error.reason !== 'abort' && isRetryableError(error.lastError);
@@ -1066,6 +1067,8 @@ export function isRetryableError(error: unknown): boolean {
   if (APICallError.isInstance(error)) {
     const status = error.statusCode;
     if (status === 408 || status === 429 || (status !== undefined && status >= 500)) return true;
+    // The provider does not serve this model (any more), or no upstream may: the same call to another model can work
+    if (status === 404) return true;
     // Aggregator-proxied upstream 403 (e.g. OpenRouter shared node region/moderation block) -> switch to fallback channel
     if (status === 403 && extractSanitizedApiErrorDiagnostics(error)?.providerName !== undefined) return true;
     // Param fallback already applied at resolveSpec; remaining reasoning 400s → next provider in chain
@@ -1087,6 +1090,24 @@ export function isRetryableError(error: unknown): boolean {
   if (error instanceof Error && error.message.includes('timed out')) return true;
   if (isReasoningPolicyError(error)) return true;
   return false;
+}
+
+/** A 404 does not pass by itself: every call uses the fallback until someone changes the model, so it is logged as an error. */
+function logFallback(params: {
+  id: string;
+  method: string;
+  from: string;
+  to: string | undefined;
+  error: unknown;
+}): void {
+  const { id, method, from, to = 'none', error } = params;
+  const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
+  const errorDesc = describeError(error);
+  if (findApiCallError(error)?.statusCode === 404) {
+    fallbackLogger.error`[LLM:fallback] id=${id}, method=${method}, model=${from} is not served${diagPart} error=${errorDesc}. Trying ${to}`;
+  } else {
+    fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from}${diagPart} error=${errorDesc}. Trying ${to}`;
+  }
 }
 
 /** Fallback attempt metadata, passed to execute callbacks for logging */
@@ -1130,9 +1151,7 @@ async function withFallback<T>(
         throw error;
       }
       const nextModel = allModels.at(i + 1);
-      const errorDesc = describeError(error);
-      const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
-      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey}${diagPart} error=${errorDesc}. Trying ${nextModel ?? 'none'}`;
+      logFallback({ id, method, from: modelKey, to: nextModel, error });
     }
   }
   throw lastError;
@@ -1213,9 +1232,7 @@ function createStreamingFallbackSetup(params: {
         currentAttempt = attempt;
       },
       onFallback: (from, to, error) => {
-        const errorDesc = describeError(error);
-        const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
-        fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from.modelKey}${diagPart} error=${errorDesc}. Trying ${to.modelKey}`;
+        logFallback({ id, method, from: from.modelKey, to: to.modelKey, error });
       },
       onFallbackSucceeded: (candidate, attempt, totalCount, tried) => {
         fallbackLogger.info`[LLM:fallback-ok] id=${id}, method=${method}, succeeded=${candidate.modelKey}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
