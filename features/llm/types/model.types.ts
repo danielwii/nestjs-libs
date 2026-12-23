@@ -555,7 +555,7 @@ export interface LLMModelRegistry {
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
   /**
    * Gemini Helium / Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
-   * disable 未 live-probed，不標 reasoningRequired。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low。
    *
    * @see https://aistudio.google.com/docs/latest-model
    */
@@ -823,7 +823,7 @@ export interface LLMModelRegistry {
   'openrouter:openai/gpt-6.1-terra': ModelConfig<'openrouter'>;
   /**
    * GPT-6.2 Sol — OpenRouter openai/gpt-6.2-sol。Input $2/M, Output $10/M。
-   * none 沒有 live 探測，不標 reasoningRequired。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low（2026-12-23 前沒標，none 會得到 400）。
    *
    * @see https://openrouter.ai/openai/gpt-6.2-sol
    */
@@ -1374,8 +1374,11 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:claude-3.5-haiku', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-haiku' }],
   // ['openrouter:anthropic/claude-3.5-haiku', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-haiku' }],
   // Claude 4 Sonnet
-  ['openrouter:claude-4-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4' }],
-  ['openrouter:anthropic/claude-sonnet-4', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4' }],
+  ['openrouter:claude-4-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', deprecated: true }],
+  [
+    'openrouter:anthropic/claude-sonnet-4',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', deprecated: true },
+  ],
   // Claude Sonnet 4.5
   ['openrouter:claude-sonnet-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5' }],
   ['openrouter:anthropic/claude-sonnet-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5' }],
@@ -1396,10 +1399,13 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:grok-4.1-fast', { provider: 'openrouter', modelId: 'x-ai/grok-4.1-fast' }],
   // ['openrouter:x-ai/grok-4.1-fast', { provider: 'openrouter', modelId: 'x-ai/grok-4.1-fast' }],
   // Step 3.5 Flash — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
-  ['openrouter:step-3.5-flash', { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true }],
+  [
+    'openrouter:step-3.5-flash',
+    { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true, deprecated: true },
+  ],
   [
     'openrouter:stepfun/step-3.5-flash',
-    { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true, deprecated: true },
   ],
   // ['openrouter:stepfun/step-3.5-flash:free', { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash:free', reasoningRequired: true }], // LIVE 404
   // DeepSeek V3.2
@@ -1534,14 +1540,32 @@ const modelRegistry = new Map<string, ModelConfig>([
     },
   ],
   // Gemini Helium and Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
-  ['openrouter:gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium' }],
-  ['openrouter:google/gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium' }],
-  ['openrouter:gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
-  ['openrouter:google/gemini-4-hydrogen', { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen' }],
-  ['openrouter:gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon' }],
-  ['openrouter:google/gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon' }],
-  ['openrouter:gemini-4-carbon', { provider: 'openrouter', modelId: 'google/gemini-4-carbon' }],
-  ['openrouter:google/gemini-4-carbon', { provider: 'openrouter', modelId: 'google/gemini-4-carbon' }],
+  ['openrouter:gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium', reasoningRequired: true }],
+  [
+    'openrouter:google/gemini-helium',
+    { provider: 'openrouter', modelId: 'google/gemini-helium', reasoningRequired: true },
+  ],
+  [
+    'openrouter:gemini-4-hydrogen',
+    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', reasoningRequired: true },
+  ],
+  [
+    'openrouter:google/gemini-4-hydrogen',
+    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', reasoningRequired: true },
+  ],
+  ['openrouter:gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon', reasoningRequired: true }],
+  [
+    'openrouter:google/gemini-4-neon',
+    { provider: 'openrouter', modelId: 'google/gemini-4-neon', reasoningRequired: true },
+  ],
+  [
+    'openrouter:gemini-4-carbon',
+    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', reasoningRequired: true },
+  ],
+  [
+    'openrouter:google/gemini-4-carbon',
+    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', reasoningRequired: true },
+  ],
 
   // Gemini 3.1 Pro Preview — 不考虑使用（output ≥ $10/M）
   // ['openrouter:gemini-3.1-pro-preview', { provider: 'openrouter', modelId: 'google/gemini-3.1-pro-preview' }],
@@ -1667,8 +1691,8 @@ const modelRegistry = new Map<string, ModelConfig>([
   ['openrouter:openai/gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro' }],
   ['openrouter:gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
   ['openrouter:openai/gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
-  ['openrouter:gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol' }],
-  ['openrouter:openai/gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol' }],
+  ['openrouter:gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', reasoningRequired: true }],
+  ['openrouter:openai/gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', reasoningRequired: true }],
   // GPT-6.2 Astra：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
 
   // Grok 4.20
@@ -1726,11 +1750,11 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Kimi K2 Thinking — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:kimi-k2-thinking',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true, deprecated: true },
   ],
   [
     'openrouter:moonshotai/kimi-k2-thinking',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true, deprecated: true },
   ],
   // Kimi K3 — OpenRouter metadata: reasoning optional
   ['openrouter:kimi-k3', { provider: 'openrouter', modelId: 'moonshotai/kimi-k3' }],

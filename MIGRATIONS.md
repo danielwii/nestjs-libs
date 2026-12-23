@@ -1,5 +1,15 @@
 # Migrations
 
+## Five OpenRouter models now think at `low` when a call asks for no thinking
+
+`openrouter:gpt-6.2-sol`, `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon` (and their full names) cannot stop
+reasoning. They were registered as if they could, so `thinking: 'none'`, the default, was sent and rejected (HTTP 400 for `gpt-6.2-sol`).
+
+- **`none` becomes `low`,** as for the other models of this kind. Expect reasoning tokens and a longer first response.
+- **`buildOpenRouterRequest` refuses** a spec that has one of them as fallback with `reason=none`.
+- **Gone from OpenRouter, now `deprecated`:** `claude-4-sonnet`, `step-3.5-flash`, `kimi-k2-thinking`; `gemini-2.5-flash` already was. A
+  service that still names one of these four gets an error on every call. Search code and the config table, and choose another model.
+
 ## An Oops error's `message` no longer contains the sentence for the user
 
 `userMessage` is only for the user. `Error.message` goes to logs, error tracking and traces, and the sentence often quotes what the user

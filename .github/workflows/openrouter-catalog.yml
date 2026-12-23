@@ -1,0 +1,29 @@
+name: OpenRouter catalog
+
+# Free, no key. Weekly, because a model can leave the catalog without any change here.
+on:
+  schedule:
+    - cron: '0 1 * * 1'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'features/llm/types/model.types.ts'
+      - 'features/llm/types/openrouter-catalog.spec.live.ts'
+      - '.github/workflows/openrouter-catalog.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Registry against catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install
+      - run: bun test ./features/llm/types/openrouter-catalog.spec.live.ts
