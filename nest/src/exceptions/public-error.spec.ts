@@ -336,10 +336,10 @@ describe('AnyExceptionFilter exits (T16)', () => {
         new AnyExceptionFilter(),
         new BadRequestException(Array.from({ length: 12 }, (_, i) => `bad field ${i}.`)),
       );
-      await http(new AnyExceptionFilter(), Oops.Validation('oops text'));
+      await http(new AnyExceptionFilter(), Oops.Validation('for the user', 'oops text'));
       await http(new AnyExceptionFilter(), Oops.Panic.Database('panic text'));
       await http(new AnyExceptionFilter(), new Error('unknown text'));
-      await graphql(new AnyExceptionFilter(), Oops.Validation('graphql oops text'));
+      await graphql(new AnyExceptionFilter(), Oops.Validation('for the user', 'graphql oops text'));
       await graphql(new AnyExceptionFilter(), new Error('graphql unknown text'));
       const gift = z.object({ gift: z.union([z.string(), z.object({ amount: z.number('amount is required') })]) });
       await http(new AnyExceptionFilter(), gift.safeParse({ gift: {} }).error);

@@ -65,6 +65,14 @@ function requireOopsCode(oopsCode: string): string {
   return oopsCode;
 }
 
+/**
+ * `userMessage` is only for the user. `Error.message` goes to logs, error tracking and traces, so it never contains
+ * `userMessage`: that sentence often quotes what the user typed (a tag, a name). Without `internalDetails` it is the combined code.
+ */
+function diagnosticMessage(config: Pick<OopsConfig, 'errorCode' | 'oopsCode' | 'internalDetails'>): string {
+  return config.internalDetails ?? `${config.errorCode}${requireOopsCode(config.oopsCode)}`;
+}
+
 const AI_FINISH_REASON_MESSAGES: Record<string, string> = {
   'content-filter': '内容被安全过滤器拦截，请调整表达后重试',
   length: '回复超出长度限制，请简化问题后重试',
@@ -88,7 +96,7 @@ class Oops extends OopsError {
   override readonly provider?: string;
 
   constructor(config: OopsConfig) {
-    super(config.internalDetails ?? config.userMessage, { cause: config.cause });
+    super(diagnosticMessage(config), { cause: config.cause });
     this.errorCode = config.errorCode;
     this.oopsCode = requireOopsCode(config.oopsCode);
     this.userMessage = config.userMessage;
@@ -115,7 +123,7 @@ namespace Oops {
     override readonly provider?: string;
 
     constructor(config: BlockConfig) {
-      super(config.internalDetails ?? config.userMessage, { cause: config.cause });
+      super(diagnosticMessage(config), { cause: config.cause });
       this.httpStatus = config.httpStatus;
       this.errorCode = config.errorCode;
       this.oopsCode = requireOopsCode(config.oopsCode);
@@ -141,7 +149,7 @@ namespace Oops {
     override readonly provider?: string;
 
     constructor(config: PanicConfig) {
-      super(config.internalDetails ?? config.userMessage, { cause: config.cause });
+      super(diagnosticMessage(config), { cause: config.cause });
       this.httpStatus = config.httpStatus ?? 500;
       this.errorCode = config.errorCode;
       this.oopsCode = requireOopsCode(config.oopsCode);
@@ -153,7 +161,7 @@ namespace Oops {
 
   // ==================== Generic Oops Factories ====================
 
-  /** 外部请求参数验证失败 — 400 */
+  /** 外部请求参数验证失败 — 400。`message` 给用户看，不进日志；日志要看得到原因就传 `details`，且不放用户输入 */
   export function Validation(message: string, details?: string): Oops.Block {
     return new Oops.Block({
       httpStatus: 400,

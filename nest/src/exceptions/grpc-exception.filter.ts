@@ -148,8 +148,11 @@ export class GrpcExceptionFilter implements ExceptionFilter {
     if (exception.isFatal()) {
       // 直接抛出 { code, details } 而非 RpcException
       // 原因：@grpc/grpc-js 的 serverErrorToStatus() 检查 error.code（顶层属性）
-      this.logger
-        .error`[${exception.getCombinedCode()}] Oops.Panic ${exception.userMessage} | ${exception.internalDetails} ${exception}`;
+      this.logger.error('[{code}] Oops.Panic {details}', {
+        code: exception.getCombinedCode(),
+        details: exception.internalDetails ?? '-',
+        stack: exception.stack,
+      });
       this.captureFatalToSentry(exception, host);
 
       const grpcStatus = this.httpStatusToGrpcStatus(exception.httpStatus);
@@ -158,7 +161,7 @@ export class GrpcExceptionFilter implements ExceptionFilter {
 
     if (exception instanceof Oops.Block) {
       this.logger
-        .warning`[${exception.getCombinedCode()}] Oops.Block(${exception.httpStatus}) ${exception.userMessage} | ${exception.internalDetails}`;
+        .warning`[${exception.getCombinedCode()}] Oops.Block(${exception.httpStatus}) ${exception.internalDetails ?? '-'}`;
 
       const grpcStatus = this.httpStatusToGrpcStatus(exception.httpStatus);
       return throwError(() => ({ code: grpcStatus, details }));
@@ -166,7 +169,7 @@ export class GrpcExceptionFilter implements ExceptionFilter {
 
     // Oops (422): OK pattern + metadata
     // 客户端 middleware 读取 x-oops-error-bin → 还原业务错误
-    this.logger.warning`[${exception.getCombinedCode()}] Oops ${exception.userMessage} | ${exception.internalDetails}`;
+    this.logger.warning`[${exception.getCombinedCode()}] Oops ${exception.internalDetails ?? '-'}`;
 
     // host.getArgByIndex(2) = gRPC call 对象，NestJS 适配层传递 [request, metadata, call]
     const call = host.getArgByIndex(2);

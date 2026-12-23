@@ -51,7 +51,7 @@ export abstract class OopsError extends Error {
     return `${this.errorCode}${this.oopsCode}`;
   }
 
-  /** 内部调试信息（优先 internalDetails，降级到 message） */
+  /** 内部调试信息：internalDetails，没有就是 message。两者都不含 userMessage（见 oops.ts 的 diagnosticMessage） */
   getInternalDetails(): string {
     return this.internalDetails ?? this.message;
   }
