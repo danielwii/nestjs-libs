@@ -4,13 +4,11 @@
 
 `?fallback=` did not apply to HTTP 404, which is what a withdrawn model answers, so the call failed although a fallback was configured.
 
-- **The fallback answers now,** without repeating the first model. `[LLM:fallback]` is logged as an `error` with `is not served`: every call
-  pays for a failed request until someone changes the model. Alert on that text.
-- **Once per call:** later tool steps of the same `streamText` / `streamObject` call do not ask the withdrawn model again. The next call does.
-- **`prepareStep` that changes only `llm.thinking` or `llm.openrouter` keeps the fallback** in streamed calls. It used to replace the
-  whole chain with the first model, for every kind of error. A step that names `llm.model` still gets that one model only:
-  if it is withdrawn, the call fails at once, and the error names the step's model instead of the call's.
-- **Nothing changes without a fallback:** the call fails as before. Give a model spec a fallback where a failure would go unnoticed.
+- **The fallback answers now,** and the withdrawn model is not asked twice in one call. `[LLM:fallback]` is logged as an `error` with
+  `is not served`: every call pays for a failed request until someone changes the model. The remedy is the setting, not the fallback.
+- **Not in these cases, as before:** `generateText` after a step has finished (starting over could run a tool twice), and a step whose
+  `prepareStep` names its own model. In streamed calls a `prepareStep` that returns `llm` replaces the whole chain, also as before.
+- **Nothing changes without a fallback:** the call fails as before.
 - **`isRetryableError` returns `true` for 404.** It means "another model may succeed", not "ask again".
 
 ## Five OpenRouter models now think at `low` when a call asks for no thinking

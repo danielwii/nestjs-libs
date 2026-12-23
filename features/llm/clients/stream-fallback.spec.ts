@@ -591,7 +591,6 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
   interface SentBody {
     readonly model: string;
     readonly stream?: boolean;
-    readonly reasoning?: unknown;
     readonly messages: readonly { readonly role: string }[];
   }
 
@@ -666,95 +665,61 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     },
   );
 
+  const lookup = () => {
+    let runs = 0;
+    const extract = tool({
+      description: 'Look it up',
+      inputSchema: z.object({ answer: z.string() }),
+      execute: (input) => {
+        runs += 1;
+        return input;
+      },
+    });
+    return { ai: { tools: { extract }, stopWhen: isStepCount(2) }, runs: () => runs };
+  };
+
   it.each(['generateText', 'streamText', 'streamObject'] as const)(
-    '%s: a step that only changes thinking keeps the fallback, and the fallback gets the new thinking',
+    '%s: later tool steps stay on the fallback and do not ask the withdrawn model again',
     async (entry) => {
-      const sent = withdrawPrimary(ANSWER);
-
-      expect(await call(entry, { prepareStep: () => ({ llm: { thinking: 'low' } }) })).toEqual({ answer: 'yes' });
-      expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP]);
-      // toMatchObject: generateText also sends `enabled: false`, which the SDK merges in from the call (NESTLIBS-TASK-57)
-      expect(sent.map(({ reasoning }) => reasoning)).toMatchObject([{ effort: 'low' }, { effort: 'low' }]);
-      expect(formattedLogs().join('\n')).not.toContain('step-level fallback models are ignored');
-    },
-  );
-
-  it.each(['openrouter:gemini-2.5-flash', 'openrouter:claude-4-sonnet'] as const)(
-    'generateText: a withdrawn model that the step names itself (%s) is asked once and named in the error',
-    async (model) => {
-      const sent: string[] = [];
-      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
-        _input: unknown,
-        init?: { body?: unknown },
-      ) => {
-        sent.push((JSON.parse(String(init?.body)) as SentBody).model);
-        return Response.json(WITHDRAWN, { status: 404 });
-      }) as unknown as typeof fetch;
-
-      await expect(call('generateText', { prepareStep: () => ({ llm: { model } }) })).rejects.toMatchObject({
-        provider: model,
-      });
-      expect(sent).toEqual([getModel(model).modelId]);
-      expect(fallbackLines()).toEqual([]);
-    },
-  );
-
-  it.each(['streamText', 'streamObject'] as const)(
-    '%s: a step that only changes routing leaves the thinking the call asked for, for every candidate',
-    async (entry) => {
-      const sent: SentBody[] = [];
-      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
-        _input: unknown,
-        init?: { body?: unknown },
-      ) => {
-        const body = JSON.parse(String(init?.body)) as SentBody;
-        sent.push(body);
-        return body.model === BACKUP ? sse(openRouterTextSse(ANSWER)) : Response.json(WITHDRAWN, { status: 404 });
-      }) as unknown as typeof fetch;
-      const { schema, ...text } = {
-        ...withdrawnCall,
-        model: 'openrouter:gpt-6.2-sol?fallback=openrouter:gemini-2.5-flash-lite' as const,
-        ai: { prepareStep: () => ({ llm: { openrouter: { provider: { sort: 'latency' as const } } } }) },
-      };
-
-      const stream = entry === 'streamText' ? LLM.streamText(text) : LLM.streamObject({ ...text, schema });
-      await stream.usage;
-      // The first model cannot stop thinking and gets `low`; that is its own limit, not a request to the fallback
-      expect(sent.map(({ model, reasoning }) => [model, reasoning])).toEqual([
-        ['openai/gpt-6.2-sol', { effort: 'low' }],
-        [BACKUP, { enabled: false, effort: 'none' }],
-      ]);
-    },
-  );
-
-  it.each([
-    ['generateText', false],
-    ['streamText', false],
-    ['streamText', true],
-    ['streamObject', false],
-    ['streamObject', true],
-  ] as const)(
-    '%s: later tool steps do not ask the withdrawn model again (step changes thinking: %p)',
-    async (entry, changeThinking) => {
       const sent = withdrawPrimary(ANSWER, { toolFirst: true });
-      let toolRuns = 0;
-      const extract = tool({
-        description: 'Look it up',
-        inputSchema: z.object({ answer: z.string() }),
-        execute: (input) => {
-          toolRuns += 1;
-          return input;
-        },
-      });
+      const { ai, runs } = lookup();
 
-      const prepareStep = changeThinking ? { prepareStep: () => ({ llm: { thinking: 'low' } }) } : {};
-      const answer = await call(entry, { tools: { extract }, stopWhen: isStepCount(2), ...prepareStep });
-      expect(answer).toEqual({ answer: 'yes' });
-      expect(toolRuns).toBe(1);
+      expect(await call(entry, ai)).toEqual({ answer: 'yes' });
+      expect(runs()).toBe(1);
       expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP, BACKUP]);
       expect(fallbackLines()).toHaveLength(1);
     },
   );
+
+  it('generateText: does not start over once a step has finished, so no tool runs twice', async () => {
+    const sent: string[] = [];
+    (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (_input: unknown, init?: { body?: unknown }) => {
+      const body = JSON.parse(String(init?.body)) as SentBody;
+      sent.push(body.model);
+      // The model is withdrawn between the first and the second step
+      if (body.messages.some(({ role }) => role === 'tool')) return Response.json(WITHDRAWN, { status: 404 });
+      const call = { id: 'call-1', type: 'function', function: { name: 'extract', arguments: ANSWER } };
+      return completion({ tool_calls: [call] }, 'tool_calls');
+    }) as unknown as typeof fetch;
+    const { ai, runs } = lookup();
+    let finishedSteps = 0;
+
+    const result = call('generateText', { ...ai, onStepEnd: () => void (finishedSteps += 1) });
+    await expect(result).rejects.toMatchObject({ provider: 'openrouter:gemini-2.5-flash' });
+    expect(runs()).toBe(1);
+    expect(finishedSteps).toBe(1);
+    expect(sent).toEqual([PRIMARY, PRIMARY]);
+    expect(fallbackLines()).toEqual([]);
+  });
+
+  it('generateText: does not start over when the step names the withdrawn model itself', async () => {
+    const sent = withdrawPrimary(ANSWER);
+    const prepareStep = () => ({ llm: { model: 'openrouter:gemini-2.5-flash' } });
+    await expect(call('generateText', { prepareStep })).rejects.toMatchObject({
+      provider: 'openrouter:gemini-2.5-flash',
+    });
+    expect(sent.map(({ model }) => model)).toEqual([PRIMARY]);
+  });
 
   it('asks the withdrawn model again in the next call: nothing is remembered between calls', async () => {
     const sent = withdrawPrimary(ANSWER);
