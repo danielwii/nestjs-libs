@@ -63,6 +63,7 @@ import {
   extractSanitizedApiErrorDiagnostics,
   findNoObjectGeneratedError,
   formatApiErrorDiagnostics,
+  isModelNotServed,
   projectLlmDiagnosticsForSentry,
 } from './error-diagnostics';
 import { getOpenAI, getOpenRouter } from './llm.clients';
@@ -687,8 +688,8 @@ interface ResolveAIOptionsContext {
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
   initialInstructions: CompiledInstructions;
-  /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
-  onModelSelected?: (model: LLMModelKey | undefined) => void;
+  /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. `named`: the step named it itself. */
+  onModelSelected?: (model: LLMModelKey | undefined, named: boolean) => void;
 }
 
 function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>(
@@ -703,7 +704,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     if (options.stepNumber === 0) {
       activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
     }
-    context.onModelSelected?.(undefined);
+    context.onModelSelected?.(undefined, false);
     const result = await prepareStep(options);
     if (!result) {
       if (activePerTurnNow && !messagesContainNowTag(options.messages)) {
@@ -748,7 +749,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const targetModelIdSuffix = llmOptions.modelIdSuffix ?? (llmOptions.model ? undefined : context.modelIdSuffix);
     const stepThinking = llmOptions.thinking ?? (llmOptions.model ? 'none' : context.thinking);
     const stepSpec = resolveSpec(targetModelSpec, stepThinking, undefined, undefined);
-    context.onModelSelected?.(stepSpec.key);
+    context.onModelSelected?.(stepSpec.key, llmOptions.model !== undefined);
 
     if (stepSpec.fallbackModels.length > 0) {
       aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: step-level fallback models are ignored because AI SDK PrepareStepResult can only return one model`;
@@ -1050,7 +1051,7 @@ function isReasoningPolicyError(error: unknown): boolean {
   return /reasoning is mandatory/i.test(msg) || /cannot be disabled/i.test(msg);
 }
 
-/** 判断错误是否值得 fallback（429/5xx/timeout/生成失败/reasoning 策略 400），非 retryable 的直接抛 */
+/** 判断换一个模型是否可能成功（404/429/5xx/timeout/生成失败/reasoning 策略 400）；不可能的直接抛 */
 export function isRetryableError(error: unknown): boolean {
   if (RetryError.isInstance(error)) {
     return error.reason !== 'abort' && isRetryableError(error.lastError);
@@ -1066,6 +1067,8 @@ export function isRetryableError(error: unknown): boolean {
   if (APICallError.isInstance(error)) {
     const status = error.statusCode;
     if (status === 408 || status === 429 || (status !== undefined && status >= 500)) return true;
+    // The provider does not serve this model (any more), or no upstream may: the same call to another model can work
+    if (status === 404) return true;
     // Aggregator-proxied upstream 403 (e.g. OpenRouter shared node region/moderation block) -> switch to fallback channel
     if (status === 403 && extractSanitizedApiErrorDiagnostics(error)?.providerName !== undefined) return true;
     // Param fallback already applied at resolveSpec; remaining reasoning 400s → next provider in chain
@@ -1089,6 +1092,24 @@ export function isRetryableError(error: unknown): boolean {
   return false;
 }
 
+/** A 404 does not pass by itself: every call uses the fallback until someone changes the model, so it is logged as an error. */
+function logFallback(params: {
+  id: string;
+  method: string;
+  from: LLMModelKey;
+  to: LLMModelKey | undefined;
+  error: unknown;
+}): void {
+  const { id, method, from, to = 'none', error } = params;
+  const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
+  const errorDesc = describeError(error);
+  if (isModelNotServed(error)) {
+    fallbackLogger.error`[LLM:fallback] id=${id}, method=${method}, model=${from} is not served${diagPart} error=${errorDesc}. Trying ${to}`;
+  } else {
+    fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from}${diagPart} error=${errorDesc}. Trying ${to}`;
+  }
+}
+
 /** Fallback attempt metadata, passed to execute callbacks for logging */
 interface FallbackAttempt {
   /** 1-based attempt number */
@@ -1108,6 +1129,7 @@ async function withFallback<T>(
   method: string,
   spec: ResolvedSpec,
   execute: (modelKey: LLMModelKey, fb: FallbackAttempt) => Promise<T>,
+  canFallBack: (error: unknown) => boolean = isRetryableError,
 ): Promise<T> {
   const allModels = [spec.key, ...spec.fallbackModels];
   const total = allModels.length;
@@ -1123,16 +1145,14 @@ async function withFallback<T>(
     } catch (error) {
       lastError = error;
       const isLast = i === allModels.length - 1;
-      if (isLast || !isRetryableError(error)) {
+      if (isLast || !canFallBack(error)) {
         if (total > 1) {
           fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${i + 1}/${total}, tried=[${allModels.slice(0, i + 1).join(',')}]`;
         }
         throw error;
       }
       const nextModel = allModels.at(i + 1);
-      const errorDesc = describeError(error);
-      const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
-      fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${modelKey}${diagPart} error=${errorDesc}. Trying ${nextModel ?? 'none'}`;
+      logFallback({ id, method, from: modelKey, to: nextModel, error });
     }
   }
   throw lastError;
@@ -1201,6 +1221,7 @@ function createStreamingFallbackSetup(params: {
 
   const wrappedModel = createFallbackStreamModel({
     candidates,
+    notServed: new Set(),
     maxRetriesPerCandidate: spec.maxRetries,
     isRetryable: isRetryableError,
     hooks: {
@@ -1213,9 +1234,7 @@ function createStreamingFallbackSetup(params: {
         currentAttempt = attempt;
       },
       onFallback: (from, to, error) => {
-        const errorDesc = describeError(error);
-        const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
-        fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from.modelKey}${diagPart} error=${errorDesc}. Trying ${to.modelKey}`;
+        logFallback({ id, method, from: from.modelKey, to: to.modelKey, error });
       },
       onFallbackSucceeded: (candidate, attempt, totalCount, tried) => {
         fallbackLogger.info`[LLM:fallback-ok] id=${id}, method=${method}, succeeded=${candidate.modelKey}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
@@ -1814,7 +1833,11 @@ export class LLM {
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const telemetry = callerTelemetry ?? ai?.telemetry ?? DEFAULT_TELEMETRY;
 
-    return withFallback(id, 'generateText', spec, async (modelKey, fb) => {
+    // The fallback runs the whole call again. After a 404 that is right only while nothing has been done: a finished step may
+    // have run tools, and a step that names its own model would name the same one again.
+    // It holds for the whole call: switching the model does not undo what an earlier model did.
+    let nothingDone = true;
+    const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
       let actualModel = modelKey;
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
@@ -1826,8 +1849,9 @@ export class LLM {
           id,
           method: 'generateText',
           modelSpec: modelKey,
-          onModelSelected: (selected) => {
+          onModelSelected: (selected, named) => {
             actualModel = selected ?? modelKey;
+            if (named) nothingDone = false;
           },
           modelIdSuffix,
           thinking: effectiveThinking,
@@ -1869,6 +1893,12 @@ export class LLM {
       try {
         const result = await generateText({
           ...(aiOptions ?? {}),
+          onStepEnd: async (step) => {
+            nothingDone = false;
+            // The SDK's own order; without it, setting onStepEnd here would silence a caller that uses the older name
+            // oxlint-disable-next-line typescript/no-deprecated -- callers may still use it
+            await (aiOptions?.onStepEnd ?? aiOptions?.onStepFinish)?.(step);
+          },
           model: languageModel,
           instructions: cachedInstructions(modelKey, resolvedInstructions),
           prompt: undefined,
@@ -1915,7 +1945,14 @@ export class LLM {
         LLM.logError(id, 'generateText', modelKey, classified);
         throw classified;
       }
-    });
+    };
+    return withFallback(
+      id,
+      'generateText',
+      spec,
+      execute,
+      (error) => isRetryableError(error) && (nothingDone || !isModelNotServed(error)),
+    );
   }
 
   /**

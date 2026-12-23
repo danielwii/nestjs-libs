@@ -1,5 +1,16 @@
 # Migrations
 
+## A model the provider no longer serves (404) now goes to its fallback
+
+`?fallback=` did not apply to HTTP 404, which is what a withdrawn model answers, so the call failed although a fallback was configured.
+
+- **The fallback answers now,** and the withdrawn model is not asked twice in one call. `[LLM:fallback]` is logged as an `error` with
+  `is not served`: every call pays for a failed request until someone changes the model. The remedy is the setting, not the fallback.
+- **Not in these cases, as before:** `generateText` after a step has finished (starting over could run a tool twice), and a step whose
+  `prepareStep` names its own model. In streamed calls a `prepareStep` that returns `llm` replaces the whole chain, also as before.
+- **Nothing changes without a fallback:** the call fails as before.
+- **`isRetryableError` returns `true` for 404.** It means "another model may succeed", not "ask again".
+
 ## A deprecated model that is still in use is logged
 
 The first time a process resolves a model marked `deprecated`, `getModel` logs a warning: `model "…" is deprecated and still in use`. Nothing
@@ -11,7 +22,7 @@ Newly marked: `vertex:gemini-2.5-flash-lite` (retired on 2026-10-20; OpenRouter 
 ## Five OpenRouter models now think at `low` when a call asks for no thinking
 
 `openrouter:gpt-6.2-sol`, `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon` (and their full names) cannot stop
-reasoning. They were registered as if they could, so `thinking: 'none'`, the default, was sent and rejected (HTTP 400 for `gpt-6.2-sol`).
+reasoning, according to OpenRouter's public catalog. They were registered as if they could, so `thinking: 'none'`, the default, was sent.
 
 - **`none` becomes `low`,** as for the other models of this kind. Expect reasoning tokens and a longer first response.
 - **`buildOpenRouterRequest` refuses** a spec that has one of them as fallback with `reason=none`.

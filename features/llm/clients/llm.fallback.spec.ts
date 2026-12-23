@@ -74,6 +74,10 @@ describe('isRetryableError: APICallError (retryable)', () => {
     expect(isRetryableError(makeApiError(503))).toBe(true);
   });
 
+  it('should be retryable for 404: another model can answer', () => {
+    expect(isRetryableError(makeApiError(404))).toBe(true);
+  });
+
   it('should NOT be retryable for 400', () => {
     expect(isRetryableError(makeApiError(400))).toBe(false);
   });
