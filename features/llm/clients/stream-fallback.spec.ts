@@ -594,13 +594,17 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     readonly messages: readonly { readonly role: string }[];
   }
 
-  /** PRIMARY is withdrawn; BACKUP calls the tool `extract` first when `toolFirst`, and answers otherwise. Returns every request sent. */
-  function withdrawPrimary(answer: string, options: { toolFirst?: boolean } = {}): SentBody[] {
+  /** PRIMARY is withdrawn; BACKUP calls the tool `extract` first when `toolFirst`, and answers otherwise. Returns every request sent. `inStream`: the 404 comes as the first event after HTTP 200. */
+  function withdrawPrimary(answer: string, options: { toolFirst?: boolean; inStream?: boolean } = {}): SentBody[] {
     const sent: SentBody[] = [];
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (_input: unknown, init?: { body?: unknown }) => {
       const body = JSON.parse(String(init?.body)) as SentBody;
       sent.push(body);
-      if (body.model === PRIMARY) return Response.json(WITHDRAWN, { status: 404 });
+      if (body.model === PRIMARY) {
+        return options.inStream
+          ? sse(`data: ${JSON.stringify(WITHDRAWN)}\n\ndata: [DONE]\n\n`)
+          : Response.json(WITHDRAWN, { status: 404 });
+      }
       if (body.model !== BACKUP) throw new Error(`unexpected model ${body.model}`);
       if (options.toolFirst && !body.messages.some(({ role }) => role === 'tool')) {
         if (body.stream) return sse(openRouterToolSse(answer));
@@ -661,10 +665,13 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
 
   const fallbackLines = () => capturedLogs.filter((record) => prodFormatter(record).includes('[LLM:fallback] '));
 
-  it.each(ENTRIES)(
-    '%s: a withdrawn model is asked once, its fallback answers, and the switch is logged as an error',
-    async (entry) => {
-      const sent = withdrawPrimary(ANSWER, { toolFirst: entry.endsWith('ViaTool') });
+  it.each([
+    ...ENTRIES.map((entry) => ({ entry, inStream: false })),
+    ...ENTRIES.filter((entry) => entry.startsWith('stream')).map((entry) => ({ entry, inStream: true })),
+  ])(
+    '$entry (404 inside the stream: $inStream): a withdrawn model is asked once, its fallback answers, and the switch is logged as an error',
+    async ({ entry, inStream }) => {
+      const sent = withdrawPrimary(ANSWER, { toolFirst: entry.endsWith('ViaTool'), inStream });
 
       expect(await call(entry)).toEqual({ answer: 'yes' });
       expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP]);
