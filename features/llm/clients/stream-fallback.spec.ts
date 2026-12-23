@@ -679,6 +679,54 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     },
   );
 
+  it.each(['openrouter:gemini-2.5-flash', 'openrouter:claude-4-sonnet'] as const)(
+    'generateText: a withdrawn model that the step names itself (%s) is asked once and named in the error',
+    async (model) => {
+      const sent: string[] = [];
+      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
+        _input: unknown,
+        init?: { body?: unknown },
+      ) => {
+        sent.push((JSON.parse(String(init?.body)) as SentBody).model);
+        return Response.json(WITHDRAWN, { status: 404 });
+      }) as unknown as typeof fetch;
+
+      await expect(call('generateText', { prepareStep: () => ({ llm: { model } }) })).rejects.toMatchObject({
+        provider: model,
+      });
+      expect(sent).toEqual([getModel(model).modelId]);
+      expect(fallbackLines()).toEqual([]);
+    },
+  );
+
+  it.each(['streamText', 'streamObject'] as const)(
+    '%s: a step that only changes routing leaves the thinking the call asked for, for every candidate',
+    async (entry) => {
+      const sent: SentBody[] = [];
+      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
+        _input: unknown,
+        init?: { body?: unknown },
+      ) => {
+        const body = JSON.parse(String(init?.body)) as SentBody;
+        sent.push(body);
+        return body.model === BACKUP ? sse(openRouterTextSse(ANSWER)) : Response.json(WITHDRAWN, { status: 404 });
+      }) as unknown as typeof fetch;
+      const { schema, ...text } = {
+        ...withdrawnCall,
+        model: 'openrouter:gpt-6.2-sol?fallback=openrouter:gemini-2.5-flash-lite' as const,
+        ai: { prepareStep: () => ({ llm: { openrouter: { provider: { sort: 'latency' as const } } } }) },
+      };
+
+      const stream = entry === 'streamText' ? LLM.streamText(text) : LLM.streamObject({ ...text, schema });
+      await stream.usage;
+      // The first model cannot stop thinking and gets `low`; that is its own limit, not a request to the fallback
+      expect(sent.map(({ model, reasoning }) => [model, reasoning])).toEqual([
+        ['openai/gpt-6.2-sol', { effort: 'low' }],
+        [BACKUP, { enabled: false, effort: 'none' }],
+      ]);
+    },
+  );
+
   it.each([
     ['generateText', false],
     ['streamText', false],

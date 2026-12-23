@@ -1,4 +1,4 @@
-import { findApiCallError } from './error-diagnostics';
+import { isModelNotServed } from './error-diagnostics';
 
 import { APICallError, NoOutputGeneratedError } from 'ai';
 
@@ -319,7 +319,7 @@ export function createFallbackStreamModel(options: CreateFallbackStreamModelOpti
             }
 
             // Asking again does not bring a model back; go to the next one at once
-            const withdrawn = findApiCallError(error)?.statusCode === 404;
+            const withdrawn = isModelNotServed(error);
             if (withdrawn) notServed?.add(candidate.modelKey);
             if (!isLastAttemptForCandidate && !withdrawn) {
               await sleepWithAbort(retryDelayMs(retryIndex), callOptions.abortSignal);

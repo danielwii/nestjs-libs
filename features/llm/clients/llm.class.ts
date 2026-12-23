@@ -61,9 +61,9 @@ import { summarizeMessages } from '../utils/message-summary';
 import { bedrockServiceTierOptions } from './bedrock.client';
 import {
   extractSanitizedApiErrorDiagnostics,
-  findApiCallError,
   findNoObjectGeneratedError,
   formatApiErrorDiagnostics,
+  isModelNotServed,
   projectLlmDiagnosticsForSentry,
 } from './error-diagnostics';
 import { getOpenAI, getOpenRouter } from './llm.clients';
@@ -688,7 +688,7 @@ interface ResolveAIOptionsContext {
   openrouter?: OpenRouterModelOptions;
   extractJson?: boolean;
   initialInstructions: CompiledInstructions;
-  /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
+  /** Reports the model a step names itself; undefined means the step uses this attempt's model. */
   onModelSelected?: (model: LLMModelKey | undefined) => void;
   /** Streamed calls: this call's candidates, fallbacks included, with other parameters. A step that names no model must keep them. */
   modelForStep?: (overrides: StreamingStepOverrides) => LanguageModel;
@@ -751,7 +751,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const targetModelIdSuffix = llmOptions.modelIdSuffix ?? (llmOptions.model ? undefined : context.modelIdSuffix);
     const stepThinking = llmOptions.thinking ?? (llmOptions.model ? 'none' : context.thinking);
     const stepSpec = resolveSpec(targetModelSpec, stepThinking, undefined, undefined);
-    context.onModelSelected?.(stepSpec.key);
+    context.onModelSelected?.(llmOptions.model ? stepSpec.key : undefined);
 
     if (llmOptions.model && stepSpec.fallbackModels.length > 0) {
       aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: step-level fallback models are ignored because AI SDK PrepareStepResult can only return one model`;
@@ -769,7 +769,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const model =
       !llmOptions.model && context.modelForStep
         ? context.modelForStep({
-            thinking: stepSpec.requestedThinking,
+            thinking: llmOptions.thinking && stepSpec.requestedThinking,
             openrouter: stepOpenRouter,
             modelIdSuffix: targetModelIdSuffix,
           })
@@ -1104,14 +1104,14 @@ export function isRetryableError(error: unknown): boolean {
 function logFallback(params: {
   id: string;
   method: string;
-  from: string;
-  to: string | undefined;
+  from: LLMModelKey;
+  to: LLMModelKey | undefined;
   error: unknown;
 }): void {
   const { id, method, from, to = 'none', error } = params;
   const diagPart = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error));
   const errorDesc = describeError(error);
-  if (findApiCallError(error)?.statusCode === 404) {
+  if (isModelNotServed(error)) {
     fallbackLogger.error`[LLM:fallback] id=${id}, method=${method}, model=${from} is not served${diagPart} error=${errorDesc}. Trying ${to}`;
   } else {
     fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from}${diagPart} error=${errorDesc}. Trying ${to}`;
@@ -1137,6 +1137,7 @@ async function withFallback<T>(
   method: string,
   spec: ResolvedSpec,
   execute: (modelKey: LLMModelKey, fb: FallbackAttempt) => Promise<T>,
+  canFallBack: (error: unknown) => boolean = isRetryableError,
 ): Promise<T> {
   const allModels = [spec.key, ...spec.fallbackModels];
   const total = allModels.length;
@@ -1152,7 +1153,7 @@ async function withFallback<T>(
     } catch (error) {
       lastError = error;
       const isLast = i === allModels.length - 1;
-      if (isLast || !isRetryableError(error)) {
+      if (isLast || !canFallBack(error)) {
         if (total > 1) {
           fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${i + 1}/${total}, tried=[${allModels.slice(0, i + 1).join(',')}]`;
         }
@@ -1166,7 +1167,8 @@ async function withFallback<T>(
 }
 
 interface StreamingStepOverrides {
-  readonly thinking: ThinkingEffort;
+  /** As requested, before each candidate's own policy; undefined keeps what the call asked for. */
+  readonly thinking: ThinkingEffort | undefined;
   readonly openrouter: OpenRouterModelOptions | undefined;
   /** Applies to the first model only: a fallback has its own id. */
   readonly modelIdSuffix: string | undefined;
@@ -1219,7 +1221,7 @@ function createStreamingFallbackSetup(params: {
     modelIdSuffix,
   }: StreamingStepOverrides): StreamFallbackCandidate[] =>
     allModels.map((candidateKey, candidateIndex) => {
-      const effectiveThinking = resolveThinkingForModel(candidateKey, thinking).thinking;
+      const effectiveThinking = resolveThinkingForModel(candidateKey, thinking ?? spec.requestedThinking).thinking;
       const candidateProvider = getProvider(candidateKey);
       const providerOptions = buildProviderOptions(
         candidateProvider,
@@ -1274,7 +1276,7 @@ function createStreamingFallbackSetup(params: {
     });
 
   return {
-    model: modelForStep({ thinking: spec.requestedThinking, openrouter: openrouterOptions, modelIdSuffix: undefined }),
+    model: modelForStep({ thinking: undefined, openrouter: openrouterOptions, modelIdSuffix: undefined }),
     modelForStep,
     // Retries per candidate run inside `createFallbackStreamModel` so outer AI SDK retries stay disabled.
     maxRetries: 0,
@@ -1862,8 +1864,10 @@ export class LLM {
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const telemetry = callerTelemetry ?? ai?.telemetry ?? DEFAULT_TELEMETRY;
 
-    return withFallback(id, 'generateText', spec, async (modelKey, fb) => {
-      let actualModel = modelKey;
+    /** The model the current step names itself. No fallback can replace it: the next attempt would name it again. */
+    let stepModel: LLMModelKey | undefined;
+    const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
+      stepModel = undefined;
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(id, 'generateText', modelKey, effectiveThinking, fb, spec.vertex?.tier, spec.vertex?.requestType);
@@ -1875,7 +1879,7 @@ export class LLM {
           method: 'generateText',
           modelSpec: modelKey,
           onModelSelected: (selected) => {
-            actualModel = selected ?? modelKey;
+            stepModel = selected;
           },
           modelIdSuffix,
           thinking: effectiveThinking,
@@ -1939,6 +1943,7 @@ export class LLM {
           LLM.logger.debug`[LLM:sources] id=${id}, sources=${sourcesCount}`;
         }
 
+        const actualModel = stepModel ?? modelKey;
         LLM.logEnd(
           id,
           'generateText',
@@ -1959,11 +1964,19 @@ export class LLM {
         };
       } catch (error) {
         cleanup();
-        const classified = LLM.classifyError(error, modelKey);
-        LLM.logError(id, 'generateText', modelKey, classified);
+        const failedModel = stepModel ?? modelKey;
+        const classified = LLM.classifyError(error, failedModel);
+        LLM.logError(id, 'generateText', failedModel, classified);
         throw classified;
       }
-    });
+    };
+    return withFallback(
+      id,
+      'generateText',
+      spec,
+      execute,
+      (error) => isRetryableError(error) && !(stepModel && isModelNotServed(error)),
+    );
   }
 
   /**

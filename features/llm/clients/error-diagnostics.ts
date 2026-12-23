@@ -284,6 +284,11 @@ export function findApiCallError(error: unknown, maxDepth = 8): APICallError | u
   return walkErrorChain(error, (candidate) => (APICallError.isInstance(candidate) ? candidate : undefined), maxDepth);
 }
 
+/** HTTP 404: the provider does not serve this model (any more), or no upstream may. Asking again does not help; another model can. */
+export function isModelNotServed(error: unknown): boolean {
+  return findApiCallError(error)?.statusCode === 404;
+}
+
 /**
  * Unwrap nested error chains (with cycle and depth guards) to locate the underlying `NoObjectGeneratedError`.
  */
