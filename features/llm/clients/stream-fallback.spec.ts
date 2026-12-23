@@ -12,7 +12,7 @@ import { resetLLMClients } from './llm.clients';
 import { createFallbackStreamModel, isCommitStreamPart, normalizeAbortReason } from './stream-fallback';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
-import { APICallError, NoOutputGeneratedError } from 'ai';
+import { APICallError, isStepCount, NoOutputGeneratedError, tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
@@ -577,60 +577,151 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     },
   };
 
-  function serveOnlyFallback(answer: () => Response): string[] {
-    const requested: string[] = [];
+  const PRIMARY = 'google/gemini-2.5-flash';
+  const BACKUP = 'google/gemini-2.5-flash-lite';
+  const sse = (body: string) => new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  const completion = (message: object, finish_reason: string) =>
+    Response.json({
+      id: 'gen-1',
+      model: BACKUP,
+      choices: [{ index: 0, message: { role: 'assistant', content: null, ...message }, finish_reason }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    });
+
+  interface SentBody {
+    readonly model: string;
+    readonly stream?: boolean;
+    readonly reasoning?: unknown;
+    readonly messages: readonly { readonly role: string }[];
+  }
+
+  /** PRIMARY is withdrawn; BACKUP calls the tool `extract` first when `toolFirst`, and answers otherwise. Returns every request sent. */
+  function withdrawPrimary(answer: string, options: { toolFirst?: boolean } = {}): SentBody[] {
+    const sent: SentBody[] = [];
     (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (_input: unknown, init?: { body?: unknown }) => {
-      const { model = 'unknown' } = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
-      requested.push(model);
-      return model === 'google/gemini-2.5-flash' ? Response.json(WITHDRAWN, { status: 404 }) : answer();
+      const body = JSON.parse(String(init?.body)) as SentBody;
+      sent.push(body);
+      if (body.model === PRIMARY) return Response.json(WITHDRAWN, { status: 404 });
+      if (body.model !== BACKUP) throw new Error(`unexpected model ${body.model}`);
+      if (options.toolFirst && !body.messages.some(({ role }) => role === 'tool')) {
+        if (body.stream) return sse(openRouterToolSse(answer));
+        const call = { id: 'call-1', type: 'function', function: { name: 'extract', arguments: answer } };
+        return completion({ tool_calls: [call] }, 'tool_calls');
+      }
+      return body.stream ? sse(openRouterTextSse(answer)) : completion({ content: answer }, 'stop');
     }) as unknown as typeof fetch;
-    return requested;
+    return sent;
   }
 
   const withdrawnCall = {
     id: 'model-withdrawn',
     model: 'openrouter:gemini-2.5-flash?fallback=openrouter:gemini-2.5-flash-lite' as const,
-    instructions: statelessInstructions({ id: 'model-withdrawn', text: 'Reply hello.' }),
+    instructions: statelessInstructions({ id: 'model-withdrawn', text: 'Answer.' }),
     messages: [{ role: 'user' as const, content: 'hi' }],
+    schema: z.object({ answer: z.string() }),
     maxRetries: 2,
   };
+  type Entry = 'generateText' | 'generateObject' | 'streamText' | 'streamObject' | 'streamObjectViaTool';
+  const ANSWER = '{"answer":"yes"}';
 
-  it.each(['streamText', 'generateText'] as const)(
-    '%s goes to the fallback at once when the model is withdrawn, and logs it as an error',
-    async (method) => {
-      const requested = serveOnlyFallback(() =>
-        method === 'streamText'
-          ? new Response(openRouterTextSse('from-fallback'), { headers: { 'content-type': 'text/event-stream' } })
-          : Response.json({
-              id: 'gen-1',
-              model: 'google/gemini-2.5-flash-lite',
-              choices: [{ index: 0, message: { role: 'assistant', content: 'from-fallback' }, finish_reason: 'stop' }],
-              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-            }),
-      );
-
-      let text = '';
-      if (method === 'streamText') {
-        const stream = LLM.streamText(withdrawnCall);
-        for await (const chunk of stream.textStream) text += chunk;
+  async function call(entry: Entry, ai?: object): Promise<unknown> {
+    const { schema, ...text } = { ...withdrawnCall, ...(ai ? { ai } : {}) };
+    const object = { ...text, schema };
+    switch (entry) {
+      case 'generateText':
+        return JSON.parse((await LLM.generateText(text)).text);
+      case 'generateObject':
+        return (await LLM.generateObject(object)).object;
+      case 'streamText': {
+        const stream = LLM.streamText(text);
+        let answer = '';
+        for await (const chunk of stream.textStream) answer += chunk;
         await stream.usage;
-      } else {
-        text = (await LLM.generateText(withdrawnCall)).text;
+        return JSON.parse(answer);
       }
+      case 'streamObject': {
+        const stream = LLM.streamObject(object);
+        for await (const _partial of stream.partialOutputStream);
+        return stream.output;
+      }
+      case 'streamObjectViaTool':
+        for await (const event of LLM.streamObjectViaTool(object)) if (event.type === 'complete') return event.object;
+        return undefined;
+    }
+  }
 
-      expect(text).toBe('from-fallback');
-      expect(requested).toEqual(['google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite']);
-      const line = capturedLogs.find((record) => prodFormatter(record).includes('[LLM:fallback] '));
-      expect(line?.level).toBe('error');
-      expect(prodFormatter(line!)).toContain('model=openrouter:gemini-2.5-flash is not served statusCode=404');
+  const fallbackLines = () => capturedLogs.filter((record) => prodFormatter(record).includes('[LLM:fallback] '));
+
+  it.each(['generateText', 'generateObject', 'streamText', 'streamObject', 'streamObjectViaTool'] as const)(
+    '%s: a withdrawn model is asked once, its fallback answers, and the switch is logged as an error',
+    async (entry) => {
+      const sent = withdrawPrimary(ANSWER, { toolFirst: entry === 'streamObjectViaTool' });
+
+      expect(await call(entry)).toEqual({ answer: 'yes' });
+      expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP]);
+      expect(fallbackLines().map(({ level }) => level)).toEqual(['error']);
+      expect(prodFormatter(fallbackLines()[0]!)).toContain(
+        'model=openrouter:gemini-2.5-flash is not served statusCode=404',
+      );
     },
   );
 
+  it.each(['generateText', 'streamText', 'streamObject'] as const)(
+    '%s: a step that only changes thinking keeps the fallback, and the fallback gets the new thinking',
+    async (entry) => {
+      const sent = withdrawPrimary(ANSWER);
+
+      expect(await call(entry, { prepareStep: () => ({ llm: { thinking: 'low' } }) })).toEqual({ answer: 'yes' });
+      expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP]);
+      // toMatchObject: generateText also sends `enabled: false`, which the SDK merges in from the call (NESTLIBS-TASK-57)
+      expect(sent.map(({ reasoning }) => reasoning)).toMatchObject([{ effort: 'low' }, { effort: 'low' }]);
+      expect(formattedLogs().join('\n')).not.toContain('step-level fallback models are ignored');
+    },
+  );
+
+  it.each([
+    ['generateText', false],
+    ['streamText', false],
+    ['streamText', true],
+    ['streamObject', false],
+    ['streamObject', true],
+  ] as const)(
+    '%s: later tool steps do not ask the withdrawn model again (step changes thinking: %p)',
+    async (entry, changeThinking) => {
+      const sent = withdrawPrimary(ANSWER, { toolFirst: true });
+      let toolRuns = 0;
+      const extract = tool({
+        description: 'Look it up',
+        inputSchema: z.object({ answer: z.string() }),
+        execute: (input) => {
+          toolRuns += 1;
+          return input;
+        },
+      });
+
+      const prepareStep = changeThinking ? { prepareStep: () => ({ llm: { thinking: 'low' } }) } : {};
+      const answer = await call(entry, { tools: { extract }, stopWhen: isStepCount(2), ...prepareStep });
+      expect(answer).toEqual({ answer: 'yes' });
+      expect(toolRuns).toBe(1);
+      expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP, BACKUP]);
+      expect(fallbackLines()).toHaveLength(1);
+    },
+  );
+
+  it('asks the withdrawn model again in the next call: nothing is remembered between calls', async () => {
+    const sent = withdrawPrimary(ANSWER);
+    await call('streamText');
+    await call('streamText');
+    expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP, PRIMARY, BACKUP]);
+  });
+
   it('fails on the first answer when a withdrawn model has no fallback', async () => {
-    const requested = serveOnlyFallback(() => new Response(null, { status: 500 }));
-    const call = LLM.generateText({ ...withdrawnCall, model: 'openrouter:gemini-2.5-flash' });
-    await expect(call).rejects.toMatchObject({ provider: 'openrouter:gemini-2.5-flash' });
-    expect(requested).toEqual(['google/gemini-2.5-flash']);
+    const sent = withdrawPrimary(ANSWER);
+    const { schema: _schema, ...text } = withdrawnCall;
+    await expect(LLM.generateText({ ...text, model: 'openrouter:gemini-2.5-flash' })).rejects.toMatchObject({
+      provider: 'openrouter:gemini-2.5-flash',
+    });
+    expect(sent.map(({ model }) => model)).toEqual([PRIMARY]);
   });
 
   it('LLM.streamText switches to ?fallback= on OpenRouter upstream 403 before first chunk and never emits [LLM:fallback-ignored]', async () => {
@@ -677,6 +768,8 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     expect(requestedModels).toEqual([primaryModelId, fallbackModelId]);
 
     const logs = formattedLogs().join('\n');
+    // Only a withdrawn model is an error; an upstream refusal can pass by itself
+    expect(fallbackLines().map(({ level }) => level)).toEqual(['warning']);
     expect(logs).not.toContain('[LLM:fallback-ignored]');
     expect(logs).toContain(
       '[LLM:fallback] id=mis-2404-stream-text-403, method=streamText, model=openrouter:gemini-2.5-flash statusCode=403 providerName=Google',

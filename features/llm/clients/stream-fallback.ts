@@ -51,6 +51,11 @@ export interface CreateFallbackStreamModelOptions {
   readonly isRetryable: (error: unknown) => boolean;
   readonly retryDelayMs?: (attemptIndex: number) => number;
   readonly hooks?: StreamFallbackHooks;
+  /**
+   * Models that answered 404, filled here and skipped by later requests. Pass one set per LLM call: the SDK calls `doStream` once
+   * per tool step, and each step would otherwise ask the withdrawn model again. Omitted, every request starts from the first model.
+   */
+  readonly notServed?: Set<LLMModelKey>;
 }
 
 const DEFAULT_BASE_RETRY_DELAY_MS = 100;
@@ -258,7 +263,14 @@ async function openCommittedCandidateStream(
  * fallback switching cleanly before handing the committed `ReadableStream` downstream to the AI SDK.
  */
 export function createFallbackStreamModel(options: CreateFallbackStreamModelOptions): LanguageModelV4 {
-  const { candidates, maxRetriesPerCandidate, isRetryable, retryDelayMs = defaultRetryDelayMs, hooks } = options;
+  const {
+    candidates,
+    maxRetriesPerCandidate,
+    isRetryable,
+    retryDelayMs = defaultRetryDelayMs,
+    hooks,
+    notServed,
+  } = options;
   const primary = candidates[0];
   if (!primary) {
     throw new TypeError('createFallbackStreamModel requires at least one candidate');
@@ -276,20 +288,22 @@ export function createFallbackStreamModel(options: CreateFallbackStreamModelOpti
       const tried: LLMModelKey[] = [];
       const retries = Math.max(0, maxRetriesPerCandidate);
 
-      for (const [candidateIndex, candidate] of candidates.entries()) {
-        const attemptNumber = candidateIndex + 1;
+      const queue = candidates.filter((candidate) => !notServed?.has(candidate.modelKey));
+
+      for (const [queueIndex, candidate] of queue.entries()) {
+        const attemptNumber = candidates.indexOf(candidate) + 1;
         tried.push(candidate.modelKey);
         hooks?.onAttemptStart?.(candidate, attemptNumber, total);
 
         for (let retryIndex = 0; retryIndex <= retries; retryIndex += 1) {
-          const isLastCandidate = candidateIndex === total - 1;
+          const isLastCandidate = queueIndex === queue.length - 1;
           const isLastAttemptForCandidate = retryIndex === retries;
           const hasRemaining = !(isLastCandidate && isLastAttemptForCandidate);
 
           try {
             const committedResult = await openCommittedCandidateStream(candidate, callOptions, hasRemaining);
             hooks?.onCommit?.(candidate, attemptNumber, total);
-            if (candidateIndex > 0) {
+            if (attemptNumber > 1) {
               hooks?.onFallbackSucceeded?.(candidate, attemptNumber, total, tried);
             }
             return committedResult;
@@ -305,13 +319,14 @@ export function createFallbackStreamModel(options: CreateFallbackStreamModelOpti
             }
 
             // Asking again does not bring a model back; go to the next one at once
-            const notServed = findApiCallError(error)?.statusCode === 404;
-            if (!isLastAttemptForCandidate && !notServed) {
+            const withdrawn = findApiCallError(error)?.statusCode === 404;
+            if (withdrawn) notServed?.add(candidate.modelKey);
+            if (!isLastAttemptForCandidate && !withdrawn) {
               await sleepWithAbort(retryDelayMs(retryIndex), callOptions.abortSignal);
               continue;
             }
 
-            const nextCandidate = candidates[candidateIndex + 1];
+            const nextCandidate = queue[queueIndex + 1];
             if (nextCandidate) {
               hooks?.onFallback?.(candidate, nextCandidate, error, attemptNumber, total);
               break;

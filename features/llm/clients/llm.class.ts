@@ -690,6 +690,8 @@ interface ResolveAIOptionsContext {
   initialInstructions: CompiledInstructions;
   /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. */
   onModelSelected?: (model: LLMModelKey | undefined) => void;
+  /** Streamed calls: this call's candidates, fallbacks included, with other parameters. A step that names no model must keep them. */
+  modelForStep?: (overrides: StreamingStepOverrides) => LanguageModel;
 }
 
 function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>(
@@ -751,7 +753,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const stepSpec = resolveSpec(targetModelSpec, stepThinking, undefined, undefined);
     context.onModelSelected?.(stepSpec.key);
 
-    if (stepSpec.fallbackModels.length > 0) {
+    if (llmOptions.model && stepSpec.fallbackModels.length > 0) {
       aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: step-level fallback models are ignored because AI SDK PrepareStepResult can only return one model`;
     }
     const stepTier = stepSpec.vertex?.tier;
@@ -764,11 +766,17 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
       llmOptions.model ? stepSpec.openrouter : context.openrouter,
       llmOptions.openrouter,
     );
+    const model =
+      !llmOptions.model && context.modelForStep
+        ? context.modelForStep({
+            thinking: stepSpec.requestedThinking,
+            openrouter: stepOpenRouter,
+            modelIdSuffix: targetModelIdSuffix,
+          })
+        : createLanguageModelForCall(stepSpec.key, targetModelIdSuffix, { extractJson: context.extractJson });
     return {
       ...safe,
-      model: createLanguageModelForCall(stepSpec.key, targetModelIdSuffix, {
-        extractJson: context.extractJson,
-      }),
+      model,
       providerOptions: buildProviderOptions(
         provider,
         stepSpec.thinking,
@@ -1157,8 +1165,17 @@ async function withFallback<T>(
   throw lastError;
 }
 
+interface StreamingStepOverrides {
+  readonly thinking: ThinkingEffort;
+  readonly openrouter: OpenRouterModelOptions | undefined;
+  /** Applies to the first model only: a fallback has its own id. */
+  readonly modelIdSuffix: string | undefined;
+}
+
+/** One per LLM call. Every model of the call comes from here, so its steps share the candidates and what is known about them. */
 interface StreamingFallbackSetup {
   readonly model: LanguageModel;
+  readonly modelForStep: (overrides: StreamingStepOverrides) => LanguageModel;
   readonly maxRetries: number;
   readonly getActiveModelKey: () => LLMModelKey;
   readonly getAttempt: () => FallbackAttempt | undefined;
@@ -1174,11 +1191,13 @@ function createStreamingFallbackSetup(params: {
   readonly validateCandidate?: (modelKey: LLMModelKey) => void;
 }): StreamingFallbackSetup {
   const { id, method, spec, openrouterOptions, callerHeaders, extractJson, validateCandidate } = params;
+  const modelOptions = extractJson ? { extractJson: true } : undefined;
   validateCandidate?.(spec.key);
 
   if (spec.fallbackModels.length === 0) {
     return {
-      model: createLanguageModelForCall(spec.key, undefined, extractJson ? { extractJson: true } : undefined),
+      model: createLanguageModelForCall(spec.key, undefined, modelOptions),
+      modelForStep: ({ modelIdSuffix }) => createLanguageModelForCall(spec.key, modelIdSuffix, modelOptions),
       maxRetries: spec.maxRetries,
       getActiveModelKey: () => spec.key,
       getAttempt: () => undefined,
@@ -1194,57 +1213,69 @@ function createStreamingFallbackSetup(params: {
   let currentAttempt = 1;
   const total = allModels.length;
 
-  const candidates: StreamFallbackCandidate[] = allModels.map((candidateKey, candidateIndex) => {
-    const effectiveThinking = resolveThinkingForModel(candidateKey, spec.requestedThinking).thinking;
-    const candidateProvider = getProvider(candidateKey);
-    const providerOptions = buildProviderOptions(
-      candidateProvider,
-      effectiveThinking,
-      candidateKey,
-      openrouterOptions,
-      spec.bedrock,
-    );
-    const tierHeaders = buildTierHeaders(candidateKey, spec.vertex?.tier, spec.vertex?.requestType);
-    const headers = mergeHeaders(callerHeaders, tierHeaders) as SharedV4Headers | undefined;
-    const modelOptions = extractJson ? { extractJson: true } : undefined;
-    const buildCandidateModel = () =>
-      createLanguageModelForCall(candidateKey, undefined, modelOptions) as unknown as LanguageModelV4;
-    return {
-      modelKey: candidateKey,
-      // Primary still constructs eagerly so missing primary credentials fail fast; fallbacks defer until attempted.
-      model: candidateIndex === 0 ? buildCandidateModel() : buildCandidateModel,
-      providerOptions,
-      headers,
-    };
-  });
+  const buildCandidates = ({
+    thinking,
+    openrouter,
+    modelIdSuffix,
+  }: StreamingStepOverrides): StreamFallbackCandidate[] =>
+    allModels.map((candidateKey, candidateIndex) => {
+      const effectiveThinking = resolveThinkingForModel(candidateKey, thinking).thinking;
+      const candidateProvider = getProvider(candidateKey);
+      const providerOptions = buildProviderOptions(
+        candidateProvider,
+        effectiveThinking,
+        candidateKey,
+        openrouter,
+        spec.bedrock,
+      );
+      const tierHeaders = buildTierHeaders(candidateKey, spec.vertex?.tier, spec.vertex?.requestType);
+      const headers = mergeHeaders(callerHeaders, tierHeaders) as SharedV4Headers | undefined;
+      const buildCandidateModel = () =>
+        createLanguageModelForCall(
+          candidateKey,
+          candidateIndex === 0 ? modelIdSuffix : undefined,
+          modelOptions,
+        ) as unknown as LanguageModelV4;
+      return {
+        modelKey: candidateKey,
+        // Primary still constructs eagerly so missing primary credentials fail fast; fallbacks defer until attempted.
+        model: candidateIndex === 0 ? buildCandidateModel() : buildCandidateModel,
+        providerOptions,
+        headers,
+      };
+    });
 
-  const wrappedModel = createFallbackStreamModel({
-    candidates,
-    maxRetriesPerCandidate: spec.maxRetries,
-    isRetryable: isRetryableError,
-    hooks: {
-      onAttemptStart: (candidate, attempt) => {
-        activeModelKey = candidate.modelKey;
-        currentAttempt = attempt;
+  const notServed = new Set<LLMModelKey>();
+  const modelForStep = (overrides: StreamingStepOverrides) =>
+    createFallbackStreamModel({
+      candidates: buildCandidates(overrides),
+      notServed,
+      maxRetriesPerCandidate: spec.maxRetries,
+      isRetryable: isRetryableError,
+      hooks: {
+        onAttemptStart: (candidate, attempt) => {
+          activeModelKey = candidate.modelKey;
+          currentAttempt = attempt;
+        },
+        onCommit: (candidate, attempt) => {
+          activeModelKey = candidate.modelKey;
+          currentAttempt = attempt;
+        },
+        onFallback: (from, to, error) => {
+          logFallback({ id, method, from: from.modelKey, to: to.modelKey, error });
+        },
+        onFallbackSucceeded: (candidate, attempt, totalCount, tried) => {
+          fallbackLogger.info`[LLM:fallback-ok] id=${id}, method=${method}, succeeded=${candidate.modelKey}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
+        },
+        onFallbackExhausted: (_error, attempt, totalCount, tried) => {
+          fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
+        },
       },
-      onCommit: (candidate, attempt) => {
-        activeModelKey = candidate.modelKey;
-        currentAttempt = attempt;
-      },
-      onFallback: (from, to, error) => {
-        logFallback({ id, method, from: from.modelKey, to: to.modelKey, error });
-      },
-      onFallbackSucceeded: (candidate, attempt, totalCount, tried) => {
-        fallbackLogger.info`[LLM:fallback-ok] id=${id}, method=${method}, succeeded=${candidate.modelKey}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
-      },
-      onFallbackExhausted: (_error, attempt, totalCount, tried) => {
-        fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${attempt}/${totalCount}, tried=[${tried.join(',')}]`;
-      },
-    },
-  });
+    });
 
   return {
-    model: wrappedModel,
+    model: modelForStep({ thinking: spec.requestedThinking, openrouter: openrouterOptions, modelIdSuffix: undefined }),
+    modelForStep,
     // Retries per candidate run inside `createFallbackStreamModel` so outer AI SDK retries stay disabled.
     maxRetries: 0,
     getActiveModelKey: () => activeModelKey,
@@ -1985,6 +2016,7 @@ export class LLM {
       method: 'streamObject',
       modelSpec,
       thinking: spec.thinking,
+      modelForStep: (overrides) => streamSetup.modelForStep(overrides),
       openrouter: openrouterOptions,
       extractJson: true,
       initialInstructions: instructions,
@@ -2181,6 +2213,7 @@ export class LLM {
       method: 'streamText',
       modelSpec,
       thinking: spec.thinking,
+      modelForStep: (overrides) => streamSetup.modelForStep(overrides),
       openrouter: openrouterOptions,
       initialInstructions: instructions,
     });

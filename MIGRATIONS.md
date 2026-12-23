@@ -6,6 +6,9 @@
 
 - **The fallback answers now,** without repeating the first model. `[LLM:fallback]` is logged as an `error` with `is not served`: every call
   pays for a failed request until someone changes the model. Alert on that text.
+- **Once per call:** later tool steps of the same `streamText` / `streamObject` call do not ask the withdrawn model again. The next call does.
+- **`prepareStep` that changes only `llm.thinking` or `llm.openrouter` keeps the fallback** in streamed calls. It used to replace the
+  whole chain with the first model, for every kind of error. A step that names `llm.model` still gets that one model only.
 - **Nothing changes without a fallback:** the call fails as before. Give a model spec a fallback where a failure would go unnoticed.
 - **`isRetryableError` returns `true` for 404.** It means "another model may succeed", not "ask again".
 
