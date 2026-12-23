@@ -458,7 +458,6 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
 
     const eligible = getModelsEligibleForNewDefault('google');
     expect(eligible).not.toContain('google:gemini-2.5-flash');
-    expect(eligible).toContain('google:gemini-2.5-flash-lite');
     expect(eligible).toContain('google:gemini-3-flash-preview');
     expect(getModelsEligibleForNewDefault('vertex')).not.toContain('vertex:gemini-2.5-flash');
     expect(getModelsEligibleForNewDefault('vertex-global')).not.toContain('vertex-global:gemini-2.5-flash');
@@ -466,12 +465,17 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(getModelsEligibleForNewDefault('openrouter')).not.toContain('openrouter:google/gemini-2.5-flash');
   });
 
-  // T1: existing explicit calls remain resolvable; new-default candidates omit every registered 3.7 key.
+  // T1: existing explicit calls remain resolvable; new-default candidates omit every retiring Gemini key.
   it.each([
     ['google:gemini-3.7-flash', 'google', 'gemini-3.7-flash'],
     ['vertex:gemini-3.7-flash', 'vertex', 'gemini-3.7-flash'],
     ['openrouter:gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
     ['openrouter:google/gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
+    ['google:gemini-2.5-flash-lite', 'google', 'gemini-2.5-flash-lite'],
+    ['vertex:gemini-2.5-flash-lite', 'vertex', 'gemini-2.5-flash-lite'],
+    ['openrouter:gemini-2.5-flash-lite', 'openrouter', 'google/gemini-2.5-flash-lite'],
+    ['vertex:gemini-3.6-flash', 'vertex', 'gemini-3.6-flash'],
+    ['openrouter:gemini-3.6-flash', 'openrouter', 'google/gemini-3.6-flash'],
   ] as const)('keeps explicit %s working and excludes it from new defaults', (key, provider, modelId) => {
     expect({
       modelId: getModel(key).modelId,
