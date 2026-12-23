@@ -1,5 +1,23 @@
 # Migrations
 
+## An Oops error's `message` no longer contains the sentence for the user
+
+`userMessage` is only for the user. `Error.message` goes to logs, error tracking and traces, and the sentence often quotes what the user
+typed. Without `internalDetails`, `message` and `getInternalDetails()` are now the combined code (`0x0504LIST_TAG_STALE`) instead of
+`userMessage`. The exception filters log code, `internalDetails` (or `-`) and route. What a caller receives is unchanged, except that 17
+checks inside this library (configuration, `LLM.decide`, batch, prompt timezone) now also send their text as `internalDetails` over gRPC.
+
+- **Code that shows an Oops to someone, or gives it to a model, by reading `message` has to read `userMessage`.** This includes
+  `getErrorMessage(error)` and `String(error)`. It applies to errors received over gRPC without `internalDetails`: an `Oops` thrown without
+  them, `new HttpException('text', status)` and 5xx framework exceptions. `BadRequestException('text')` and its siblings do carry the text.
+  Search for text returned from tool calls first: a model that reads `0x0504LIST_TAG_STALE` does not know what to change.
+- **`Oops.Validation(message)` logs only `0x0101GN01`.** Pass the reason as the second argument when the log needs it. Do not put
+  what a user typed into `internalDetails`: it is logged.
+- **Tests that compare the sentence with `toThrow('…')` turn red.** Compare `userMessage` or `oopsCode`.
+- **The gRPC filter logs a Panic's stack in the field `stack`,** not in the message, so the development console does not print it.
+- **Error tracking may group these errors anew once** in a service that sends the error text. With the `instrument.ts` of this library
+  events carry no error text, so nothing changes.
+
 ## A model spec with an unregistered fallback no longer starts
 
 - **`isModelSpecValid`, `LLMModelSpecSchema`, `validateModelKey` and `validateModelSpec` now check every `fallback=` model.** An unknown

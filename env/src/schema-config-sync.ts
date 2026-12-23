@@ -72,7 +72,8 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
         const row = effectiveSetting(field, rows, scope);
         if (!row) continue;
         if (row.format !== field.format) {
-          return err(Oops.Validation(`Configuration storage format does not match its declaration: ${field.field}`));
+          const reason = `Configuration storage format does not match its declaration: ${field.field}`;
+          return err(Oops.Validation(reason, reason));
         }
         if (row.value === null) continue;
         let value: unknown = row.value;
@@ -81,7 +82,8 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
           try {
             value = JSON.parse(row.value);
           } catch {
-            return err(Oops.Validation(`Configuration value is not valid JSON: ${field.field}`));
+            const reason = `Configuration value is not valid JSON: ${field.field}`;
+            return err(Oops.Validation(reason, reason));
           }
           if (value === null && field.format !== 'json') continue;
         }
@@ -91,7 +93,8 @@ export function createSchemaConfigSync<Shape extends z.ZodRawShape>(
       const parsed = schema.safeParse(candidate);
       if (!parsed.success) {
         const fields = [...new Set(parsed.error.issues.map((issue) => issue.path.join('.') || '(configuration)'))];
-        return err(Oops.Validation(`Configuration snapshot rejected: ${fields.join(', ')}`));
+        const reason = `Configuration snapshot rejected: ${fields.join(', ')}`;
+        return err(Oops.Validation(reason, reason));
       }
 
       // No metadata IO precedes whole-object validation. IO may partially complete;

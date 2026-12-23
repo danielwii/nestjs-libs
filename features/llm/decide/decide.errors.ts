@@ -118,7 +118,8 @@ export function resolveDecisionProvider(modelKey: DecisionModelKey): DecisionPro
   if (modelKey.startsWith('typesafe:')) return 'typesafe';
   if (modelKey.startsWith('google:')) return 'google';
   if (modelKey.startsWith('openai:')) return 'openai';
-  throw Oops.Validation(`Unsupported decision model key: "${modelKey}"`);
+  const reason = `Unsupported decision model key: "${modelKey}"`;
+  throw Oops.Validation(reason, reason);
 }
 
 /**

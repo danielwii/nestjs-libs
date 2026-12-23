@@ -329,7 +329,10 @@ export function formatLocalDateTime(
 ): string {
   // A Now line is display data, not a claim about an event's geographic attribution.
   const displayZone = normalizeTimezone(timezone);
-  if (!displayZone) throw Oops.Validation('Prompt rendering requires a valid explicit timezone');
+  if (!displayZone) {
+    const reason = 'Prompt rendering requires a valid explicit timezone';
+    throw Oops.Validation(reason, reason);
+  }
   const at = toInstant(dateOrIso).toZonedDateTimeISO(displayZone);
   return renderZonedMoment(at, sensitivity);
 }

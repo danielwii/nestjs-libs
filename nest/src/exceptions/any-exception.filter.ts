@@ -473,13 +473,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] Oops.Panic ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     } else {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] Oops ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     }
 
     const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);
@@ -509,13 +509,13 @@ export class AnyExceptionFilter implements ExceptionFilter {
     this.captureNormalExceptionIfReportable(exception, host);
     if (exception.isFatal()) {
       this.logger
-        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .error`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Panic ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     } else if (exception.httpStatus !== 422) {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops.Block(${exception.httpStatus}) ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     } else {
       this.logger
-        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops ${exception.getCombinedCode()} ${exception.userMessage} | ${exception.getInternalDetails()} route=${routeForLog(request)}`;
+        .warning`(${request?.user?.uid})[${clientAddr(request)}] GraphQL Oops ${exception.getCombinedCode()} ${exception.internalDetails ?? '-'} route=${routeForLog(request)}`;
     }
 
     const { message: translatedMessage } = await this.publicTexts(exception, undefined, request);

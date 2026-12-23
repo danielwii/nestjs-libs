@@ -109,7 +109,8 @@ export class LLMBatch {
     const apiKey = LLMBatch.requireApiKey();
     const id = batchId.trim();
     if (!id) {
-      throw Oops.Validation('batchId cannot be empty');
+      const reason = 'batchId cannot be empty';
+      throw Oops.Validation(reason, reason);
     }
 
     const url = `${LLMBatch.BASE_URL}/${encodeURIComponent(id)}`;
@@ -130,7 +131,8 @@ export class LLMBatch {
     const apiKey = LLMBatch.requireApiKey();
     const id = batchId.trim();
     if (!id) {
-      throw Oops.Validation('batchId cannot be empty');
+      const reason = 'batchId cannot be empty';
+      throw Oops.Validation(reason, reason);
     }
 
     const url = `${LLMBatch.BASE_URL}/${encodeURIComponent(id)}/cancel`;
