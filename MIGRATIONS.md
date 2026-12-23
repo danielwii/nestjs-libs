@@ -1,5 +1,10 @@
 # Migrations
 
+## A deprecated model that is still in use is logged
+
+The first time a process resolves a model marked `deprecated`, `getModel` logs a warning: `model "…" is deprecated and still in use`. Nothing
+else changes. The model may leave its provider; change the setting that names it, in `sys_app_settings` or in the code default.
+
 ## Five OpenRouter models now think at `low` when a call asks for no thinking
 
 `openrouter:gpt-6.2-sol`, `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon` (and their full names) cannot stop

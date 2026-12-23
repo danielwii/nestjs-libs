@@ -127,7 +127,7 @@ export interface ModelConfig<P extends string = string> {
   displayName?: string;
   /**
    * 已退出的模型。明確指定的呼叫仍可解析；新的預設不能再選它。
-   * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它。
+   * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它，`getModel` 第一次用到時會記一條警告。
    */
   deprecated?: boolean;
   /**
@@ -2135,6 +2135,9 @@ export function registerModel<K extends string, P extends string>(key: K, config
 
 const logger = getAppLogger('features', 'LLMModel');
 
+/** Once per model and process: every call resolves its model here. */
+const reportedDeprecated = new Set<string>();
+
 /**
  * 获取 Model 配置
  *
@@ -2146,6 +2149,10 @@ export function getModel(spec: LLMModelSpec): ModelConfig {
   const { key } = parseModelSpec(spec);
   const config = modelRegistry.get(key);
   if (config) {
+    if (config.deprecated && !reportedDeprecated.has(key)) {
+      reportedDeprecated.add(key);
+      logger.warning`#getModel model "${key}" is deprecated and still in use; the provider may stop serving it. Change the setting that names it.`;
+    }
     return config;
   }
 
