@@ -127,8 +127,11 @@ export interface ModelConfig<P extends string = string> {
   displayName?: string;
   /**
    * 已退出、或供應商已公告停用日的模型。明確指定的呼叫仍可解析；新的預設不能再選它。
-   * Google 的日期（Vertex）：https://docs.cloud.google.com/gemini/platform/models/model-versions
-   * 2026-12-21 版：gemini-2.5-flash 與 -lite 2026-10-20，gemini-3.6-flash 與 3.7-flash 2027-01-28。
+   * 停用日依供應商而不同，只標真的有公告的那一條：
+   * - Vertex（2026-12-21 版 https://docs.cloud.google.com/gemini/platform/models/model-versions）：gemini-2.5-flash 與 -lite
+   *   2026-10-20，gemini-3.6-flash 與 3.7-flash 2027-01-28。
+   * - Gemini API（https://ai.google.dev/gemini-api/docs/deprecations）：gemini-2.5-flash-lite 與 gemini-3.6-flash 沒有停用日。
+   * - OpenRouter：看目錄的 `expiration_date`，由 openrouter-catalog.spec.live.ts 每週比對。
    * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它，`getModel` 第一次用到時會記一條警告。
    */
   deprecated?: boolean;
@@ -1364,14 +1367,8 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // ['openrouter:google/gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // Gemini 2.5 Flash Lite — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  [
-    'openrouter:gemini-2.5-flash-lite',
-    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', deprecated: true },
-  ],
-  [
-    'openrouter:google/gemini-2.5-flash-lite',
-    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', deprecated: true },
-  ],
+  ['openrouter:gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
+  ['openrouter:google/gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
   // Gemini 3 Flash Preview — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
   ['openrouter:gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
   ['openrouter:google/gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
@@ -1814,7 +1811,7 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Google Direct — LIVE 2026-08-15：2.5 可关 thinking，但不支持 thinkingLevel（缺省 budget）
   ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash', deprecated: true }],
   // ['google:gemini-2.5-pro', { provider: 'google', modelId: 'gemini-2.5-pro' }], // 不考虑使用
-  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite', deprecated: true }],
+  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite' }],
   // LIVE 2026-08-15：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
     'google:gemini-3-flash-preview',
@@ -1843,7 +1840,6 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'gemini-3.6-flash',
       googleThinkingMode: 'level',
       googleNoneThinking: 'level-minimal',
-      deprecated: true,
     },
   ],
   [
