@@ -5,8 +5,8 @@
 The first time a process resolves a model marked `deprecated`, `getModel` logs a warning: `model "…" is deprecated and still in use`. Nothing
 else changes. The model may leave its provider; change the setting that names it, in `sys_app_settings` or in the code default.
 
-`gemini-2.5-flash-lite` (retired by Google on 2026-10-20; OpenRouter still serves it) and `gemini-3.6-flash` (2027-01-28) are now marked too, on
-every provider. Google names `gemini-3.5-flash-lite` and `gemini-4-hydrogen` as replacements.
+Newly marked: `vertex:gemini-2.5-flash-lite` (retired on 2026-10-20; OpenRouter and the Gemini API still serve it) and
+`gemini-3.6-flash` on Vertex and OpenRouter (2027-01-28). Google names `gemini-3.5-flash-lite` and `gemini-4-hydrogen` as replacements.
 
 ## Five OpenRouter models now think at `low` when a call asks for no thinking
 
