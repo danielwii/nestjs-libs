@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 
 import { SysEnv } from '@app/env';
+import { APP_NAME } from '@app/utils/app-logger';
 
 import {
   getModel,
@@ -12,13 +13,15 @@ import {
   isModelSpecValid,
   isReasoningMandatory,
   parseModelSpec,
+  registerModel,
   resolveThinkingForModel,
   supportsForcedToolChoice,
   validateModelKey,
   validateModelSpec,
 } from './model.types';
 
-import { describe, expect, it } from 'bun:test';
+import { configure, reset as resetLogTape } from '@logtape/logtape';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import type { LLMModelKey, LLMModelSpec } from './model.types';
 
@@ -1113,5 +1116,38 @@ describe('DeepSeek V4.1 Flash 1017 (:nitro)', () => {
     } finally {
       sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
     }
+  });
+});
+
+describe('getModel: a deprecated model still in use', () => {
+  const lines: string[] = [];
+
+  beforeEach(async () => {
+    lines.length = 0;
+    await resetLogTape();
+    await configure({
+      sinks: { capture: (record) => void lines.push(`${record.level} ${record.message.join('')}`) },
+      loggers: [
+        { category: [APP_NAME], lowestLevel: 'warning', sinks: ['capture'] },
+        { category: ['logtape', 'meta'], lowestLevel: 'warning', sinks: [] },
+      ],
+    });
+  });
+  afterEach(() => resetLogTape());
+
+  it('is reported once, with its key, and resolves as before', () => {
+    const key = 'test:deprecated-once' as LLMModelKey;
+    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', deprecated: true });
+
+    expect(getModel(`${key}?reason=low`).modelId).toBe('test/deprecated-once');
+    getModel(key);
+    expect(lines).toEqual([expect.stringMatching(/^warning .*test:deprecated-once.* is deprecated and still in use/)]);
+  });
+
+  it('says nothing about an active model', () => {
+    const key = 'test:active-first-use' as LLMModelKey;
+    registerModel(key, { provider: 'test', modelId: 'test/active' });
+    getModel(key);
+    expect(lines).toEqual([]);
   });
 });
