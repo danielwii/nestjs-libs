@@ -153,6 +153,12 @@ describe('the sentence for the user stays out of the logs', () => {
     }
   }
 
+  it('gRPC: a Panic logs its stack in the field `stack`', async () => {
+    const error = new Oops.Panic({ errorCode: '0x0504', oopsCode: 'TAG_STALE', userMessage: sentence });
+    await exits.gRPC?.(error);
+    expect(records.map((record) => record.properties.stack)).toContain(error.stack);
+  });
+
   it('message, getInternalDetails and stack carry the code, never the sentence', () => {
     for (const [, code, make] of variants) {
       const error = make();
