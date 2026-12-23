@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 
 import { SysEnv } from '@app/env';
+import { APP_NAME } from '@app/utils/app-logger';
 
 import {
   getModel,
@@ -12,13 +13,15 @@ import {
   isModelSpecValid,
   isReasoningMandatory,
   parseModelSpec,
+  registerModel,
   resolveThinkingForModel,
   supportsForcedToolChoice,
   validateModelKey,
   validateModelSpec,
 } from './model.types';
 
-import { describe, expect, it } from 'bun:test';
+import { configure, reset as resetLogTape } from '@logtape/logtape';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import type { LLMModelKey, LLMModelSpec } from './model.types';
 
@@ -455,7 +458,6 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
 
     const eligible = getModelsEligibleForNewDefault('google');
     expect(eligible).not.toContain('google:gemini-2.5-flash');
-    expect(eligible).toContain('google:gemini-2.5-flash-lite');
     expect(eligible).toContain('google:gemini-3-flash-preview');
     expect(getModelsEligibleForNewDefault('vertex')).not.toContain('vertex:gemini-2.5-flash');
     expect(getModelsEligibleForNewDefault('vertex-global')).not.toContain('vertex-global:gemini-2.5-flash');
@@ -463,12 +465,17 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(getModelsEligibleForNewDefault('openrouter')).not.toContain('openrouter:google/gemini-2.5-flash');
   });
 
-  // T1: existing explicit calls remain resolvable; new-default candidates omit every registered 3.7 key.
+  // T1: existing explicit calls remain resolvable; new-default candidates omit every retiring Gemini key.
   it.each([
     ['google:gemini-3.7-flash', 'google', 'gemini-3.7-flash'],
     ['vertex:gemini-3.7-flash', 'vertex', 'gemini-3.7-flash'],
     ['openrouter:gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
     ['openrouter:google/gemini-3.7-flash', 'openrouter', 'google/gemini-3.7-flash'],
+    ['google:gemini-2.5-flash-lite', 'google', 'gemini-2.5-flash-lite'],
+    ['vertex:gemini-2.5-flash-lite', 'vertex', 'gemini-2.5-flash-lite'],
+    ['openrouter:gemini-2.5-flash-lite', 'openrouter', 'google/gemini-2.5-flash-lite'],
+    ['vertex:gemini-3.6-flash', 'vertex', 'gemini-3.6-flash'],
+    ['openrouter:gemini-3.6-flash', 'openrouter', 'google/gemini-3.6-flash'],
   ] as const)('keeps explicit %s working and excludes it from new defaults', (key, provider, modelId) => {
     expect({
       modelId: getModel(key).modelId,
@@ -1113,5 +1120,38 @@ describe('DeepSeek V4.1 Flash 1017 (:nitro)', () => {
     } finally {
       sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
     }
+  });
+});
+
+describe('getModel: a deprecated model still in use', () => {
+  const lines: string[] = [];
+
+  beforeEach(async () => {
+    lines.length = 0;
+    await resetLogTape();
+    await configure({
+      sinks: { capture: (record) => void lines.push(`${record.level} ${record.message.join('')}`) },
+      loggers: [
+        { category: [APP_NAME], lowestLevel: 'warning', sinks: ['capture'] },
+        { category: ['logtape', 'meta'], lowestLevel: 'warning', sinks: [] },
+      ],
+    });
+  });
+  afterEach(() => resetLogTape());
+
+  it('is reported once, with its key, and resolves as before', () => {
+    const key = 'test:deprecated-once' as LLMModelKey;
+    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', deprecated: true });
+
+    expect(getModel(`${key}?reason=low`).modelId).toBe('test/deprecated-once');
+    getModel(key);
+    expect(lines).toEqual([expect.stringMatching(/^warning .*test:deprecated-once.* is deprecated and still in use/)]);
+  });
+
+  it('says nothing about an active model', () => {
+    const key = 'test:active-first-use' as LLMModelKey;
+    registerModel(key, { provider: 'test', modelId: 'test/active' });
+    getModel(key);
+    expect(lines).toEqual([]);
   });
 });

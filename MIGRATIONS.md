@@ -11,6 +11,14 @@
 - **Nothing changes without a fallback:** the call fails as before.
 - **`isRetryableError` returns `true` for 404.** It means "another model may succeed", not "ask again".
 
+## A deprecated model that is still in use is logged
+
+The first time a process resolves a model marked `deprecated`, `getModel` logs a warning: `model "…" is deprecated and still in use`. Nothing
+else changes. The model may leave its provider; change the setting that names it, in `sys_app_settings` or in the code default.
+
+`gemini-2.5-flash-lite` (retired by Google on 2026-10-20; OpenRouter still serves it) and `gemini-3.6-flash` (2027-01-28) are now marked too, on
+every provider. Google names `gemini-3.5-flash-lite` and `gemini-4-hydrogen` as replacements.
+
 ## Five OpenRouter models now think at `low` when a call asks for no thinking
 
 `openrouter:gpt-6.2-sol`, `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-4-carbon` (and their full names) cannot stop

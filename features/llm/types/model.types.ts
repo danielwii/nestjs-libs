@@ -126,8 +126,10 @@ export interface ModelConfig<P extends string = string> {
   /** UI 显示名称（可选） */
   displayName?: string;
   /**
-   * 已退出的模型。明確指定的呼叫仍可解析；新的預設不能再選它。
-   * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它。
+   * 已退出、或供應商已公告停用日的模型。明確指定的呼叫仍可解析；新的預設不能再選它。
+   * Google 的日期（Vertex）：https://docs.cloud.google.com/gemini/platform/models/model-versions
+   * 2026-12-21 版：gemini-2.5-flash 與 -lite 2026-10-20，gemini-3.6-flash 與 3.7-flash 2027-01-28。
+   * 不是沒人讀的註解：`getModelsEligibleForNewDefault` 會排除它，`getModel` 第一次用到時會記一條警告。
    */
   deprecated?: boolean;
   /**
@@ -1362,8 +1364,14 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // ['openrouter:google/gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // Gemini 2.5 Flash Lite — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
-  ['openrouter:google/gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
+  [
+    'openrouter:gemini-2.5-flash-lite',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', deprecated: true },
+  ],
+  [
+    'openrouter:google/gemini-2.5-flash-lite',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', deprecated: true },
+  ],
   // Gemini 3 Flash Preview — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
   ['openrouter:gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
   ['openrouter:google/gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
@@ -1486,6 +1494,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.6-flash',
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
+      deprecated: true,
     },
   ],
   [
@@ -1495,6 +1504,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.6-flash',
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
+      deprecated: true,
     },
   ],
 
@@ -1804,7 +1814,7 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Google Direct — LIVE 2026-08-15：2.5 可关 thinking，但不支持 thinkingLevel（缺省 budget）
   ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash', deprecated: true }],
   // ['google:gemini-2.5-pro', { provider: 'google', modelId: 'gemini-2.5-pro' }], // 不考虑使用
-  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite' }],
+  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite', deprecated: true }],
   // LIVE 2026-08-15：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
     'google:gemini-3-flash-preview',
@@ -1833,6 +1843,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'gemini-3.6-flash',
       googleThinkingMode: 'level',
       googleNoneThinking: 'level-minimal',
+      deprecated: true,
     },
   ],
   [
@@ -1890,7 +1901,12 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ], // 不考虑使用
   [
     'vertex:gemini-2.5-flash-lite',
-    { provider: 'vertex', modelId: 'gemini-2.5-flash-lite', supportedTiers: ['standard', 'priority'] },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-2.5-flash-lite',
+      supportedTiers: ['standard', 'priority'],
+      deprecated: true,
+    },
   ],
   // LIVE：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
@@ -1936,6 +1952,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'gemini-3.6-flash',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
+      deprecated: true,
     },
   ],
   // LIVE：disable → reasoning_tokens=0；thinkingLevel medium/high 有 reasoning tokens（low=0）
@@ -2003,7 +2020,12 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ], // 不考虑使用
   [
     'vertex-global:gemini-2.5-flash-lite',
-    { provider: 'vertex-global', modelId: 'gemini-2.5-flash-lite', supportedTiers: ['standard', 'priority'] },
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-2.5-flash-lite',
+      supportedTiers: ['standard', 'priority'],
+      deprecated: true,
+    },
   ],
   [
     'vertex-global:gemini-3-flash-preview',
@@ -2042,6 +2064,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
+      deprecated: true,
     },
   ],
   [
@@ -2135,6 +2158,9 @@ export function registerModel<K extends string, P extends string>(key: K, config
 
 const logger = getAppLogger('features', 'LLMModel');
 
+/** Once per model and process: every call resolves its model here. */
+const reportedDeprecated = new Set<string>();
+
 /**
  * 获取 Model 配置
  *
@@ -2146,6 +2172,10 @@ export function getModel(spec: LLMModelSpec): ModelConfig {
   const { key } = parseModelSpec(spec);
   const config = modelRegistry.get(key);
   if (config) {
+    if (config.deprecated && !reportedDeprecated.has(key)) {
+      reportedDeprecated.add(key);
+      logger.warning`#getModel model "${key}" is deprecated and still in use; the provider may stop serving it. Change the setting that names it.`;
+    }
     return config;
   }
 

@@ -580,10 +580,10 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
   const PRIMARY = 'google/gemini-2.5-flash';
   const BACKUP = 'google/gemini-2.5-flash-lite';
   const sse = (body: string) => new Response(body, { headers: { 'content-type': 'text/event-stream' } });
-  const completion = (message: object, finish_reason: string) =>
+  const completion = (model: string, message: object, finish_reason: string) =>
     Response.json({
       id: 'gen-1',
-      model: BACKUP,
+      model,
       choices: [{ index: 0, message: { role: 'assistant', content: null, ...message }, finish_reason }],
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
     });
@@ -605,9 +605,9 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
       if (options.toolFirst && !body.messages.some(({ role }) => role === 'tool')) {
         if (body.stream) return sse(openRouterToolSse(answer));
         const call = { id: 'call-1', type: 'function', function: { name: 'extract', arguments: answer } };
-        return completion({ tool_calls: [call] }, 'tool_calls');
+        return completion(body.model, { tool_calls: [call] }, 'tool_calls');
       }
-      return body.stream ? sse(openRouterTextSse(answer)) : completion({ content: answer }, 'stop');
+      return body.stream ? sse(openRouterTextSse(answer)) : completion(body.model, { content: answer }, 'stop');
     }) as unknown as typeof fetch;
     return sent;
   }
@@ -620,7 +620,15 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     schema: z.object({ answer: z.string() }),
     maxRetries: 2,
   };
-  type Entry = 'generateText' | 'generateObject' | 'streamText' | 'streamObject' | 'streamObjectViaTool';
+  const ENTRIES = [
+    'generateText',
+    'generateObject',
+    'generateObjectViaTool',
+    'streamText',
+    'streamObject',
+    'streamObjectViaTool',
+  ] as const;
+  type Entry = (typeof ENTRIES)[number];
   const ANSWER = '{"answer":"yes"}';
 
   async function call(entry: Entry, ai?: object): Promise<unknown> {
@@ -631,6 +639,8 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
         return JSON.parse((await LLM.generateText(text)).text);
       case 'generateObject':
         return (await LLM.generateObject(object)).object;
+      case 'generateObjectViaTool':
+        return (await LLM.generateObjectViaTool(object)).object;
       case 'streamText': {
         const stream = LLM.streamText(text);
         let answer = '';
@@ -651,10 +661,10 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
 
   const fallbackLines = () => capturedLogs.filter((record) => prodFormatter(record).includes('[LLM:fallback] '));
 
-  it.each(['generateText', 'generateObject', 'streamText', 'streamObject', 'streamObjectViaTool'] as const)(
+  it.each(ENTRIES)(
     '%s: a withdrawn model is asked once, its fallback answers, and the switch is logged as an error',
     async (entry) => {
-      const sent = withdrawPrimary(ANSWER, { toolFirst: entry === 'streamObjectViaTool' });
+      const sent = withdrawPrimary(ANSWER, { toolFirst: entry.endsWith('ViaTool') });
 
       expect(await call(entry)).toEqual({ answer: 'yes' });
       expect(sent.map(({ model }) => model)).toEqual([PRIMARY, BACKUP]);
@@ -699,7 +709,7 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
       // The model is withdrawn between the first and the second step
       if (body.messages.some(({ role }) => role === 'tool')) return Response.json(WITHDRAWN, { status: 404 });
       const call = { id: 'call-1', type: 'function', function: { name: 'extract', arguments: ANSWER } };
-      return completion({ tool_calls: [call] }, 'tool_calls');
+      return completion(body.model, { tool_calls: [call] }, 'tool_calls');
     }) as unknown as typeof fetch;
     const { ai, runs } = lookup();
     let finishedSteps = 0;
@@ -711,6 +721,16 @@ describe('LLM streaming entrypoints end-to-end ?fallback= integration ($0 HTTP s
     expect(sent).toEqual([PRIMARY, PRIMARY]);
     expect(fallbackLines()).toEqual([]);
   });
+
+  it.each(['onStepEnd', 'onStepFinish'] as const)(
+    'generateText still tells the caller about a finished step through %s',
+    async (name) => {
+      withdrawPrimary(ANSWER);
+      let finished = 0;
+      await call('generateText', { [name]: () => void (finished += 1) });
+      expect(finished).toBe(1);
+    },
+  );
 
   it('generateText: does not start over when the step names the withdrawn model itself', async () => {
     const sent = withdrawPrimary(ANSWER);

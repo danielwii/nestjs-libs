@@ -1895,7 +1895,9 @@ export class LLM {
           ...(aiOptions ?? {}),
           onStepEnd: async (step) => {
             nothingDone = false;
-            await aiOptions?.onStepEnd?.(step);
+            // The SDK's own order; without it, setting onStepEnd here would silence a caller that uses the older name
+            // oxlint-disable-next-line typescript/no-deprecated -- callers may still use it
+            await (aiOptions?.onStepEnd ?? aiOptions?.onStepFinish)?.(step);
           },
           model: languageModel,
           instructions: cachedInstructions(modelKey, resolvedInstructions),
