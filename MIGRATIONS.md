@@ -1,5 +1,11 @@
 # Migrations
 
+## `@LocalOnly()` no longer trusts `X-Forwarded-For`
+
+The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now
+looks at the source of the connection and refuses every request that carries `X-Forwarded-For`. `kubectl port-forward` and `kubectl exec`
+work as before. A local development proxy that adds the header is refused; call the service port directly.
+
 ## New `scripts/check-modx-files.ts` for products that install modx addons
 
 `bun libs/scripts/check-modx-files.ts` fails when a file that a modx addon owns was edited or deleted. Add it to the product's CI once

@@ -24,7 +24,7 @@ function makeMockHttpContext(ip: string): ExecutionContext {
   return {
     getType: () => 'http',
     switchToHttp: () => ({
-      getRequest: () => ({ ip, socket: { remoteAddress: ip } }),
+      getRequest: () => ({ ip, headers: {}, socket: { remoteAddress: ip } }),
     }),
   } as unknown as ExecutionContext;
 }
