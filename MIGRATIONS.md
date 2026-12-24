@@ -1,5 +1,11 @@
 # Migrations
 
+## `@LocalOnly()` no longer trusts `X-Forwarded-For`
+
+The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now
+looks at the source of the connection and refuses every request that carries `X-Forwarded-For`. `kubectl port-forward` and `kubectl exec`
+work as before. A local development proxy that adds the header is refused; call the service port directly.
+
 ## A model the provider no longer serves (404) now goes to its fallback
 
 `?fallback=` did not apply to HTTP 404, which is what a withdrawn model answers, so the call failed although a fallback was configured.
