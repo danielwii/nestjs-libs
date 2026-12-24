@@ -1,0 +1,22 @@
+{
+  "libs": { "source": "submodule", "repo": "git@github.com:danielwii/nestjs-libs.git", "branch": "main" },
+  "paths": { "libs": "libs", "src": "src" },
+  "installed": {
+    "demo": {
+      "type": "addon",
+      "version": "1.2.0",
+      "installedAt": "2026-12-24T00:00:00.000Z",
+      "files": ["src/generic/demo/demo.service.ts", "src/generic/demo/messages.ts"],
+      "fileHashes": {
+        "src/generic/demo/demo.service.ts": "9a6d57cecc38289bb61bb18660d33c5b1e6c1cbd27439b14e4d583fb7a393374"
+      }
+    },
+    "old-addon": {
+      "type": "addon",
+      "version": "0.4.6",
+      "installedAt": "2026-07-16T15:40:04.335Z",
+      "files": ["src/old/old.service.ts"]
+    }
+  },
+  "origins": []
+}

@@ -6,6 +6,11 @@ The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that 
 looks at the source of the connection and refuses every request that carries `X-Forwarded-For`. `kubectl port-forward` and `kubectl exec`
 work as before. A local development proxy that adds the header is refused; call the service port directly.
 
+## New `scripts/check-modx-files.ts` for products that install modx addons
+
+`bun libs/scripts/check-modx-files.ts` fails when a file that a modx addon owns was edited or deleted. Add it to the product's CI once
+`modx.json` contains `fileHashes`. Addons installed before that are reported as unprotected and do not fail.
+
 ## A model the provider no longer serves (404) now goes to its fallback
 
 `?fallback=` did not apply to HTTP 404, which is what a withdrawn model answers, so the call failed although a fallback was configured.
