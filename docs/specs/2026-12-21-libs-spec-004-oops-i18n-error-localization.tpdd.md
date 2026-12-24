@@ -180,7 +180,7 @@ alternatives: |
   - **存量命名債務收斂**：採業界標準「棄用標記（deprecation）＋雙基線基準清單棘輪（ratchet）＋客戶端雙收（Expand-and-Contract）」，獨立追蹤於 `NESTLIBS-TASK-41`。
   - **參數化訊息**：固定文案沿用 `calo-server` 既有的平面靜態目錄結構；若錯誤訊息含動態變數／複數，採用業界標準 `intl-messageformat`（ICU MessageFormat），不手寫佔位符替換。
   - **不採用 `i18next` / `@formatjs/intl` 整套框架**：本規格僅涵蓋伺服器端「有限錯誤集合對照＋表內缺語 LLM 補譯快取」，引入整套前端 i18n runtime 與抽提 CLI 反而增加 bundle 與概念冗餘。
-  - **不將翻譯引擎收進 `nestjs-libs`**：Daniel 的原話是「我不确定能不能收进去。我是希望还是使用 modx 的。」（`5ec38b6a`）。這是偏好，不是禁令；本規格照偏好走，`nestjs-libs` 維持契約／攔截／純工具層，帶 DB 與快取的翻譯引擎留在 `modx` 插件層；
+  - **不將翻譯引擎收進 `nestjs-libs`**：Daniel 的原話是「我不确定能不能收进去。我是希望还是使用 modx 的。」（`5ec38b6a`）。這是偏好，不是禁令；本規格照偏好走，`nestjs-libs` 維持契約／攔截／純工具層，帶 DB 與快取的翻譯引擎留在 `modx` 插件層。
   - **消除三份翻譯服務（P4）比過的做法**：① 引擎放 `nestjs-libs`：沒有副本，但違反上一條。② `modx` 改成被引用的套件：也沒有副本；每個產品要多一個子模組或私有套件，CI 多一把部署金鑰，`modx` 要多養一種發布方式，現在只有這一個插件需要，所以不選；第二個插件也常走樣時重新評估。③ 維持現狀：同一改動要做兩三遍，已發生三次。④ 選用：照 `modx` 現有方式安裝，加上雜湊檢查擋住私改（R12）。
   - 不保留 PR #28 的 `error-source.ts` 單一源語假設方案。
 
@@ -976,7 +976,7 @@ slices:
   - id: S6
     phase: P3
     kind: core
-    stage: Design convergence
+    stage: Ready
     merge_mode: timing
     impl_paths:
       - registry/addons/i18n/files/src/generic/i18n/i18n.service.ts
@@ -1226,10 +1226,13 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | 1 | Done (`main@30009bec`) | `nest/src/common/i18n.interface.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/exceptions/any-exception.filter.spec.ts` | `nestjs-libs/modx-maintainer`（介面由 `nestjs-libs/architect` 把關） | `nestjs-libs#156`（已合入） | 3 |
 | S2 | 2 | Done (`main@ed8088d`) | `registry/addons/i18n/addon.config.ts`, `registry/addons/i18n/files/prisma/schema/i18n.prisma`, `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts`, `registry/addons/i18n/files/src/common/i18n/` | `nestjs-libs/modx-maintainer` | `modx#28`（已合入，R8 依 `#c5ced143 B` 豁免） | 5 |
-| S3 | 6 | Ready | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:designer`（跨塊分派開發席）＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 8 |
+| S3 | 6 | 已在測試環境，待正式環境發版 | `calo-contract:prisma/schema/infra/i18n.prisma`, `calo-server:src/infrastructure/i18n/`, `calo-server:src/common/exceptions/calo-exception.filter.ts` | `calo:designer`（跨塊分派開發席）＋Calo 產品驗收 | 跨 2 倉 2 PR（`calo-contract` 先、`calo-server` 後，`timing`） | 8 |
 | S4 | 7 | Ready | `unee-contract:prisma/schema/infra/i18n.prisma`, `unee-server:src/generic/i18n/`, `unee-server:src/env.ts` | `unee:developer`＋`nestjs-libs/modx-maintainer` | 跨 2 倉 2 PR（`unee-contract` 先、`unee-server` 後，`timing`） | 5 |
-| S5 | 3 | Ready | `nest/src/exceptions/oops.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/common/i18n.interface.ts` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 把關合併） | libs 1 PR | 4 |
-| S6 | 4 | Design convergence | `registry/addons/i18n/` | `nestjs-libs/modx-maintainer` | modx 1 PR（S5 合入後） | 6 |
+| S5 | 3 | Done (`main@ec705bc1`) | `nest/src/exceptions/oops.ts`, `nest/src/exceptions/any-exception.filter.ts`, `nest/src/common/i18n.interface.ts` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 把關合併） | `nestjs-libs#161`（已合入） | 4 |
+| S6 | 4 | Done (`main@e25e5105`) | `registry/addons/i18n/` | `nestjs-libs/modx-maintainer` | `modx#29`、`modx#30`（已合入） | 6 |
+| S7 | 8 | Ready | `nestjs-libs:scripts/check-modx-files.ts`, `modx:src/core/addon-installer.ts`, `modx:src/core/config.ts` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 合併） | 跨 2 倉 2 PR（libs 先、modx 後） | 3 |
+| S8 | 8 | Ready | `modx:registry/addons/i18n-errors/`, `modx:registry/addons/i18n/` | `nestjs-libs/modx-maintainer`（`nestjs-libs/architect` 合併） | modx 2 PR（S8.1 拆分、S8.2 收進做法，分開才看得出哪個改變行為） | 5 |
+| S9 | 9 | Ready（等 Calo 正式環境發版） | `calo-server:modx.json`, `calo-server:src/generic/i18n/`, `calo-server:src/common/i18n/`, `calo-server:src/infrastructure/i18n/` | `nestjs-libs/modx-maintainer`（`calo:designer` 合併） | calo-server 1 PR | 3 |
 
 ### Surface-Landing Index
 
@@ -1245,6 +1248,8 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | `registry/addons/i18n/files/prisma/schema/i18n.prisma#I18nMessage` | S2 | 2 |
 | `registry/addons/i18n/files/src/generic/i18n/i18n.service.ts#I18nService` | S2 | 2 |
 | `src/infrastructure/i18n/error-messages.ts#ERROR_MESSAGES` | S3 | 3 |
+| `scripts/check-modx-files.ts`（nestjs-libs，新增）、`modx.json#installed.*.fileHashes`（modx，新增） | S7 | 8 |
+| `registry/addons/i18n-errors/`（modx，新增）：`ErrorTranslationService`、`translateTemplate` | S8 | 8 |
 
 ## 驗收條件（單元測試以外之完成判準，`VER-01`）
 
