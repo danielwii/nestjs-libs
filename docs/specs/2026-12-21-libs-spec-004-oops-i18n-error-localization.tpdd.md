@@ -23,7 +23,7 @@ priority:
   revisit: null
 efforts:
   open: false
-  note: "單一透明初估（Fibonacci）：P1 = 8 點（S1 = 3 [S1.1:1, S1.2:2]；S2 = 5 [S2.1:2, S2.2:3]），P2 = 5 點（S3 = 3 [S3.1:3]；S4 = 2 [S4.1:2]），原核准合計 13 點；2026-12-22 依 Daniel #ba54ec28／#17de3872 新增 P3 = 10 點（S5 = 4 [S5.1:1, S5.2:3]；S6 = 6 [S6.1:3, S6.2:3]）與 P2 增補 8 點（S3.2:5, S4.2:3），現合計 31 點；依獨立審查三輪後的範圍重估。對標 nestjs-libs#156（Fetch Headers＋測試約 2 點）與 modx#28（i18n addon 改版約 3–5 點）；最大不確定性為 S3/S4 線上 DB 歷史列與 Unee 巢狀回傳遷移；待架構席 e81e1c97 缺口複核放行後連同推導依據正式報 Daniel 確認。"
+  note: "單一透明初估（Fibonacci）：P1 = 8 點（S1 = 3 [S1.1:1, S1.2:2]；S2 = 5 [S2.1:2, S2.2:3]），P2 = 5 點（S3 = 3 [S3.1:3]；S4 = 2 [S4.1:2]），原核准合計 13 點；2026-12-22 依 Daniel #ba54ec28／#17de3872 新增 P3 = 10 點（S5 = 4 [S5.1:1, S5.2:3]；S6 = 6 [S6.1:3, S6.2:3]）與 P2 增補 8 點（S3.2:5, S4.2:3），現合計 31 點；依獨立審查三輪後的範圍重估。對標 nestjs-libs#156（Fetch Headers＋測試約 2 點）與 modx#28（i18n addon 改版約 3–5 點）；最大不確定性為 S3/S4 線上 DB 歷史列與 Unee 巢狀回傳遷移；2026-12-24 新增 P4 = 11 點（S7 = 3 [S7.1:1, S7.2:2]；S8 = 5 [S8.1:2, S8.2:3]；S9 = 3），合計 42 點；對照 modx#29（改同一支服務與檢查腳本，6 點）。"
 depends_on:
   - ref: CALO-SPEC-122
     scope: "S0 (@app/utils/locale)"
@@ -75,7 +75,11 @@ decisions:
     decided_by: Daniel
   - id: "inbound:bb624cc3"
     kind: cited
-    source: "inbound:bb624cc3-a55a-47fb-993d-4d663691e7db + inbound:5ec38b6a-2496-4701-8681-693cdc025eaa (維持 libs 契約層與 modx 插件層分工，沿用 modx 收斂)"
+    source: "引用「把這段翻譯引擎直接收進 nestjs-libs」的提議後，inbound:bb624cc3-a55a-47fb-993d-4d663691e7db「因为当时没套用modx导致的，还有个问题就是libs和modx设计的层不同。」；inbound:5ec38b6a-2496-4701-8681-693cdc025eaa「我不确定能不能收进去。我是希望还是使用 modx 的。」"
+    decided_by: Daniel
+  - id: "inbound:8c3ed38e"
+    kind: cited
+    source: "inbound:8c3ed38e-863c-4b82-b625-0ba1980a86dd「跟他说一下，他和modx的职责就是标准化，契约优先。识别清理债务，抽象，dry，solid。」"
     decided_by: Daniel
   - id: "#0447c41f"
     kind: cited
@@ -110,7 +114,7 @@ problem:
     why_not_y:
       - "單靠 `if (target === defaultLocale) return raw` 遇混寫中文（如 libs GN09 或漏改產品文案）時，英文用戶仍直接看到中文。"
       - "靠字元正則猜語言對混合文字（如含中文產品名的英文錯句）必然誤判，寫入錯誤快取槽位。"
-      - "將 DB/LLM 翻譯引擎塞進 nestjs-libs 會打破 libs（契約／攔截／純工具）與 modx（帶儲存與應用的插件）既有分層（Daniel bb624cc3 / 5ec38b6a）。"
+      - "將 DB/LLM 翻譯引擎塞進 nestjs-libs 會打破 libs（契約／攔截／純工具）與 modx（帶儲存與應用的插件）既有分層；Daniel 希望翻譯引擎沿用 modx（bb624cc3、5ec38b6a，原話見 decisions）。"
   scope: |
     In-Scope:
       - S1（nestjs-libs）：保留 PR #156 的 Fetch Headers 讀取與去除 II18nService Prisma 耦合；私有化不可按碼動態快取清單（0x0101GN01、0x0101GN02、0x0101VALIDATION_ERROR、0x0305AI04）並僅匯出純判斷函式 `isCodeCacheableErrorKey(key)`（只判框架是否禁止，絕不授予表外鍵補譯資格）；新增 optional `cacheableByCode`（僅能額外收緊為 false、絕不可解禁黑名單或表外鍵）；新增 `UNKNOWN_ERROR_I18N_KEY = 'errors.0x0405GN99'`（僅作內部翻譯鍵，非 wire code）；維持 gRPC 不翻譯、內部細節照常進日誌與 Sentry。
@@ -176,7 +180,9 @@ alternatives: |
   - **存量命名債務收斂**：採業界標準「棄用標記（deprecation）＋雙基線基準清單棘輪（ratchet）＋客戶端雙收（Expand-and-Contract）」，獨立追蹤於 `NESTLIBS-TASK-41`。
   - **參數化訊息**：固定文案沿用 `calo-server` 既有的平面靜態目錄結構；若錯誤訊息含動態變數／複數，採用業界標準 `intl-messageformat`（ICU MessageFormat），不手寫佔位符替換。
   - **不採用 `i18next` / `@formatjs/intl` 整套框架**：本規格僅涵蓋伺服器端「有限錯誤集合對照＋表內缺語 LLM 補譯快取」，引入整套前端 i18n runtime 與抽提 CLI 反而增加 bundle 與概念冗餘。
-  - **不將翻譯引擎收進 `nestjs-libs`**：依 Daniel 拍板（`bb624cc3` / `5ec38b6a`），`nestjs-libs` 維持契約／攔截／純工具層，帶 DB 與快取的翻譯引擎留在 `modx` 插件層；不保留 PR #28 的 `error-source.ts` 單一源語假設方案。
+  - **不將翻譯引擎收進 `nestjs-libs`**：Daniel 的原話是「我不确定能不能收进去。我是希望还是使用 modx 的。」（`5ec38b6a`）。這是偏好，不是禁令；本規格照偏好走，`nestjs-libs` 維持契約／攔截／純工具層，帶 DB 與快取的翻譯引擎留在 `modx` 插件層；
+  - **消除三份翻譯服務（P4）比過的做法**：① 引擎放 `nestjs-libs`：沒有副本，但違反上一條。② `modx` 改成被引用的套件：也沒有副本；每個產品要多一個子模組或私有套件，CI 多一把部署金鑰，`modx` 要多養一種發布方式，現在只有這一個插件需要，所以不選；第二個插件也常走樣時重新評估。③ 維持現狀：同一改動要做兩三遍，已發生三次。④ 選用：照 `modx` 現有方式安裝，加上雜湊檢查擋住私改（R12）。
+  - 不保留 PR #28 的 `error-source.ts` 單一源語假設方案。
 
 design: |
   ### 消費者鏈（Consumer Chain）
@@ -554,6 +560,13 @@ phases:
       - "帶變數句子的登記（NESTLIBS-TASK-42）"
       - "編譯期擋外部原話、來源標記、登記表、清存量（LIBS-SPEC-005）"
     status: planned
+  - id: P4
+    goal: "翻譯服務只剩 modx 一份來源：裝進產品的插件檔被私改就紅（S7），翻譯插件拆成產品裝得下的大小（S8），calo-server 改用裝來的插件並刪掉自己那份（S9）。"
+    not_in_phase:
+      - "unee-server 換裝：Unee 依 Daniel 指示暫停（inbound 61f886c4）；重開時要先在 unee-contract 補 is_manual_override、source_hash 兩欄"
+      - "把翻譯引擎放進 nestjs-libs，或把 modx 改成被引用的套件"
+      - "已安裝但沒有雜湊的舊插件（Unee 兩倉的 redis）補登雜湊"
+    status: planned
 
 requirements:
   - id: R1
@@ -655,6 +668,42 @@ requirements:
     who: code
     scenario: "Calo 宣告 en 後，有人新增中文 userMessage。"
     why: "宣告填錯時沒有東西會擋。"
+  - id: R12
+    text: "modx 安裝或升級插件時，在 modx.json 記下每個插件自有檔的雜湊；nestjs-libs 的 scripts/check-modx-files.ts 在產品 CI 比對，檔案被改或被刪就紅，訊息指明要改 modx。產品自有檔（skipIfExists、skipOnUpgrade、protectedFiles）與會被 patch 的檔不列入。沒有雜湊的舊安裝略過並印出未受保護，不紅，也不把現有內容補記成原版。"
+    level: Must
+    state: phase
+    phase: P4
+    source: "Daniel inbound:8c3ed38e + architect dab860cd 第 1、2 點"
+    who: code
+    scenario: "有人在 calo-server 直接修 src/generic/i18n 裡的插件檔，或產品跑了一次格式化。"
+    why: "複製進產品的檔沒有東西擋住私改，是三份翻譯服務分岔的來源。"
+  - id: R13
+    text: "modx 的 i18n 插件拆成兩個：i18n-errors（錯誤翻譯、帶變數範本、目錄驗證、語言比對、錯誤碼與句子檢查）與 i18n（一般訊息與管理網址，依賴前者）。i18n 的 I18nService 對外方法不變，內部持有錯誤翻譯服務並轉呼叫，不用繼承。"
+    level: Must
+    state: phase
+    phase: P4
+    source: "Daniel inbound:8c3ed38e、5ec38b6a + architect cb3d5359 第三節"
+    who: code
+    scenario: "calo-server 只需要錯誤翻譯；照裝現有插件會帶進約 450 行用不到的一般訊息功能與四個管理網址。"
+    why: "插件太大，產品就會自己抄一份需要的部分。"
+  - id: R14
+    text: "i18n-errors 收進 calo-server 較好的做法：translateTemplate；人工改過的句子不被 AI 譯文蓋掉；存量舊碼補譯文不算新增長碼。模型、預設語言、是否強制預設語言與備援紀錄由產品以函式傳入，插件不讀產品的設定名。寫庫不用原生 SQL，不寫死 schema。資料表檔已存在就不動。沒有呼叫端的 setManualErrorOverride 與 backfillLegacyManualOverrides 移除，回填 SQL 只留在遷移說明。"
+    level: Must
+    state: phase
+    phase: P4
+    source: "architect cb3d5359 第三節、dab860cd"
+    who: code
+    scenario: "Calo 的表在 infra schema 並由 calo-contract 管理，模型設定名是 APP_I18N_TRANSLATE_MODEL 且存在正式庫；人工改句子的同時 AI 譯文正要寫入。"
+    why: "插件寫死設定名、schema 或資料表位置，產品就裝不進去。"
+  - id: R15
+    text: "calo-server 建立 modx.json，安裝 i18n-errors，刪除 src/infrastructure/i18n 內的引擎與自己那份檢查腳本；錯誤目錄、名單、政策仍歸產品。每則錯誤顯示的文字、錯誤碼、狀態與資料庫內容不變，設定名不變，不需遷移。"
+    level: Must
+    state: phase
+    phase: P4
+    source: "Daniel inbound:8c3ed38e + architect dab860cd"
+    who: code
+    scenario: "Calo 用戶在換裝前後看到同一句錯誤；工單結果文字照常是用戶的語言。"
+    why: "S3 原定補套插件並移除自寫服務，實際交付成移植，兩份仍並存。"
 
 promises:
   - id: M1
@@ -689,6 +738,18 @@ promises:
     slice: S6
     title: modx 保證顯示用戶語言
     statement: modx i18n 範本依 R8 決定顯示內容；開關只管動態補譯；補譯只用目錄或預設句；getExternalMessage 刪除；CI 依 R11 檢查。
+  - id: M9
+    slice: S7
+    title: 插件檔被私改就紅
+    statement: modx.json 記錄插件自有檔的雜湊，libs 的檢查腳本在產品 CI 比對；格式化、被 patch 的檔、產品自有檔與沒有雜湊的舊安裝都不誤報。
+  - id: M10
+    slice: S8
+    title: 翻譯插件拆成兩個，收進 Calo 較好的做法
+    statement: i18n-errors 可單獨安裝，不帶一般訊息與管理網址；i18n 對外方法不變；設定由產品傳入，不依賴 schema 名稱；人工改過的句子在併發時不被蓋掉。
+  - id: M11
+    slice: S9
+    title: calo-server 只用裝來的翻譯插件
+    statement: calo-server 刪除自己的翻譯引擎，用戶看到的文字、錯誤碼、狀態、資料庫內容與設定名都不變。
 
 tests:
   - id: T1
@@ -787,6 +848,51 @@ tests:
     negative: true
     check: "CI 檢查逐條轉紅：新增固定內建例外文字未列 fixed；宣告 en 出現漢字、宣告 zh-Hans 沒有漢字；新增非字面 userMessage 未列基準；基準增加；宣告 en 而缺 0x0101GN02 或 0x0305AI04；預設句缺任一語言。未宣告時漢字規則不生效。報錯文字寫「有沒有漢字」。"
 
+  - id: T20
+    covers: [M9]
+    slice: S7
+    negative: true
+    check: "改掉、刪掉一個插件自有檔，檢查腳本以非零碼結束並指出檔名與插件名；還原後通過。"
+  - id: T21
+    covers: [M9]
+    slice: S7
+    negative: false
+    check: "產品有自己的 prettier 設定：安裝時照該設定格式化後才寫檔與記雜湊，之後產品再跑一次格式化，檢查仍通過。"
+  - id: T22
+    covers: [M9]
+    slice: S7
+    negative: false
+    check: "被其他插件 patch 的檔（generic.domain.ts、env.ts）與產品自有檔改動後仍通過；一個檔安裝後才被別的插件 patch，雜湊隨即移除。"
+  - id: T23
+    covers: [M9]
+    slice: S7
+    negative: false
+    check: "沒有雜湊的舊安裝：印出未受保護與插件名、結束碼 0，modx.json 不變。modx 的測試直接讀 libs 子模組內同一份範例檔，格式一邊改了另一邊就紅。"
+  - id: T24
+    covers: [M10]
+    slice: S8
+    negative: false
+    check: "只裝 i18n-errors 的專案能啟動並翻譯錯誤，沒有 /i18n 網址與一般訊息程式；五個模板 verify 與 doctor 通過，i18n 既有測試不改斷言仍通過。"
+  - id: T25
+    covers: [M10]
+    slice: S8
+    negative: true
+    check: "人工改過的句子不被蓋掉：在讀取之後、寫入之前插入人工改寫，最後留下人工的句子並回給用戶；記錄實際送出的 SQL，確認條件寫在同一句更新裡。用真的 Postgres 或 PGlite 跑，不用替身。"
+  - id: T26
+    covers: [M10]
+    slice: S8
+    negative: false
+    check: "translateTemplate 只插值一次，變數值裡的大括號原樣輸出；缺佔位符的譯文不採用。模型、預設語言由函式讀取，執行中改設定，下一次呼叫就生效。"
+  - id: T27
+    covers: [M11]
+    slice: S9
+    negative: true
+    check: "換裝前後對照：對 calo-server 現有目錄的每個鍵與名單的每一句，以三種語言經真的例外過濾器各取一次，換裝前存成基準，換裝後逐字相同，含未登錄、內建例外、Zod 與未知錯誤；工單結果文字同樣對照。"
+  - id: T28
+    covers: [M11]
+    slice: S9
+    negative: false
+    check: "測試環境驗收：映像含換裝提交、15 分鐘內翻譯錯誤日誌為 0；登入錯誤句、不存在的路徑、不存在的提醒三種語言與換裝前相同；i18n_messages 列數不因換裝減少，已存譯文不重翻。任一不符即退回上一版映像。"
 
 slices:
   - id: S1
@@ -833,8 +939,8 @@ slices:
     depends_on: [S1, S2]
     note: "因 schema 位於 calo-contract 與實作 calo-server 分屬兩倉，拆兩支 PR：PR1 calo-contract 新增欄位與 fail-safe 回填 SQL；PR2 calo-server 基於 dev 配套鎖版（libs@30009bec、modx@ed8088d）補套新版插件、保留 ErrorMessageDef（150 長碼標 deprecated）與工單 translateTemplate，移除舊 266 行自寫服務。"
     tasks:
-      - { id: S3.1, text: "calo-contract 遷移 PR＋calo-server 配套接入新版 libs＋modx 插件、遷移靜態 ERROR_MESSAGES（150 長碼標 deprecated）、保留 translateTemplate 並驗證 T10", requirements: [R7], points: 3, done: false }
-      - { id: S3.2, text: "calo-server 同步 S6 範本並鎖新 libs（含 #158、#160），calo-agents、calo-voice 同步 contract；整理 29 處漢字 userMessage 後宣告 en；產生 fixed 清單（約 334 句）與 verbatim（Email already registered、device limit）；人工看完非字面 userMessage；管理端 IP 錯誤不再帶 IP；calo-agents 會傳來的碼補進目錄；更新 AGENTS.md 範例；完成 T12 後才發 Prod", requirements: [R7, R8, R9, R11], points: 5, done: false }
+      - { id: S3.1, text: "calo-contract 遷移 PR＋calo-server 配套接入新版 libs＋modx 插件、遷移靜態 ERROR_MESSAGES（150 長碼標 deprecated）、保留 translateTemplate 並驗證 T10（calo-contract 遷移與 calo-server#1191 已交付；插件是移植進產品，不是安裝，未做到的部分移到 S9）", requirements: [R7], points: 3, done: true }
+      - { id: S3.2, text: "calo-server 同步 S6 範本並鎖新 libs（含 #158、#160），calo-agents、calo-voice 同步 contract；整理 29 處漢字 userMessage 後宣告 en；產生 fixed 清單（約 334 句）與 verbatim（Email already registered、device limit）；人工看完非字面 userMessage；管理端 IP 錯誤不再帶 IP；calo-agents 會傳來的碼補進目錄；更新 AGENTS.md 範例；完成 T12 後才發 Prod", requirements: [R7, R8, R9, R11], points: 5, done: true }
   - id: S4
     phase: P2
     kind: debt
@@ -865,8 +971,8 @@ slices:
     depends_on: [S1]
     note: "新增 nest/src/exceptions/preset-error-source.ts 與 public-error.ts。libs 只放中文原文，不含譯文、儲存、快取與模型。介面一次定好，LIBS-SPEC-005 P1 沿用。PR 由 nestjs-libs/architect 把關合併。"
     tasks:
-      - { id: S5.1, text: "PRESET_ERROR_SOURCE 與 PRESET_HTTP_SOURCE；工廠文案不變的對照測試；T14", requirements: [R9], points: 1, done: false }
-      - { id: S5.2, text: "toPublicError、可公開文字清單與裝置路由標記、AnyExceptionFilter 兩個出口與 errors 欄位、ErrorTranslationRequest 可選 sourceLocale／fallbackKey／staticOnly、開關語意、約定與 MIGRATIONS；T15、T16", requirements: [R8, R9, R10], points: 3, done: false }
+      - { id: S5.1, text: "PRESET_ERROR_SOURCE 與 PRESET_HTTP_SOURCE；工廠文案不變的對照測試；T14", requirements: [R9], points: 1, done: true }
+      - { id: S5.2, text: "toPublicError、可公開文字清單與裝置路由標記、AnyExceptionFilter 兩個出口與 errors 欄位、ErrorTranslationRequest 可選 sourceLocale／fallbackKey／staticOnly、開關語意、約定與 MIGRATIONS；T15、T16", requirements: [R8, R9, R10], points: 3, done: true }
   - id: S6
     phase: P3
     kind: core
@@ -883,8 +989,52 @@ slices:
     depends_on: [S2, S5]
     note: "譯文留在 modx 預設目錄；addon.config.ts 提高最低 libs 版本。"
     tasks:
-      - { id: S6.1, text: "R8 顯示規則、開關只管動態補譯、補譯只用目錄或預設句、刪 getExternalMessage、可選 ERROR_SOURCE_LOCALE、預設句譯文；T17、T18", requirements: [R8, R9, R10], points: 3, done: false }
-      - { id: S6.2, text: "fixed 清單掃描與產生、漢字檢查、非字面基準、預設句完整性；T19", requirements: [R11], points: 3, done: false }
+      - { id: S6.1, text: "R8 顯示規則、開關只管動態補譯、補譯只用目錄或預設句、刪 getExternalMessage、可選 ERROR_SOURCE_LOCALE、預設句譯文；T17、T18", requirements: [R8, R9, R10], points: 3, done: true }
+      - { id: S6.2, text: "fixed 清單掃描與產生、漢字檢查、非字面基準、預設句完整性；T19", requirements: [R11], points: 3, done: true }
+  - id: S7
+    phase: P4
+    kind: core
+    stage: Ready
+    merge_mode: timing
+    impl_paths:
+      - scripts/check-modx-files.ts
+      - src/core/addon-installer.ts
+      - src/core/config.ts
+    condition: "無；與 S8 互不相依"
+    depends_on: []
+    note: "分屬兩倉，兩支 PR：先 nestjs-libs（檢查腳本與範例 modx.json），再 modx（記錄雜湊，升 libs 子模組後用同一份範例檔測試）。腳本不隨插件複製進產品，否則它自己也會被私改。雜湊只防誤改，不防連雜湊一起改。"
+    tasks:
+      - { id: S7.1, text: "nestjs-libs scripts/check-modx-files.ts 與範例檔；T20、T23", requirements: [R12], points: 1, done: false }
+      - { id: S7.2, text: "modx 安裝、升級、移除與 patch 時維護雜湊，照產品的 prettier 設定格式化後才記；T21、T22、T23", requirements: [R12], points: 2, done: false }
+  - id: S8
+    phase: P4
+    kind: debt
+    stage: Ready
+    merge_mode: timing
+    impl_paths:
+      - registry/addons/i18n-errors/
+      - registry/addons/i18n/
+    condition: "無；與 S7 互不相依"
+    depends_on: [S6]
+    note: "沒有產品透過 modx.json 安裝過 i18n，拆開不影響既有安裝。併發保護預定用 Prisma updateMany 帶 isManualOverride: false，沒更新到再 createMany skipDuplicates；T25 通過前視為未驗證，通不過就停下改設計。"
+    tasks:
+      - { id: S8.1, text: "拆出 i18n-errors，i18n 改為依賴並持有它；資料表檔改成已存在就不動；模板同步；T24", requirements: [R13], points: 2, done: false }
+      - { id: S8.2, text: "收進 translateTemplate、併發保護、設定由函式傳入、舊碼補譯門禁，移除沒有呼叫端的方法；T25、T26", requirements: [R14], points: 3, done: false }
+  - id: S9
+    phase: P4
+    kind: debt
+    stage: Ready
+    merge_mode: timing
+    impl_paths:
+      - modx.json
+      - src/generic/i18n/
+      - src/common/i18n/
+      - src/infrastructure/i18n/
+    condition: "calo-server 這次正式環境發版完成後才開工，不進這一批"
+    depends_on: [S7, S8]
+    note: "合進 dev 會自動上測試環境。引擎測試移到 modx，產品只留自己的行為測試；引用路徑約 17 處（多為測試）一起改。退回方式：退回上一版映像，資料庫不用動。"
+    tasks:
+      - { id: S9.1, text: "建 modx.json、安裝 i18n-errors、搬目錄與名單、刪引擎與檢查腳本副本、CI 加檢查；T27、T28", requirements: [R15], points: 3, done: false }
 
 destinations:
   - item: "帶變數的錯誤句子（0x0103PH13、0x0105PH12、0x0105PH17）無法登記，非原文語言用戶只看到類型原文的譯文"
@@ -907,13 +1057,21 @@ destinations:
     kind: 验收
     to: "validation:MODX-I18N-HANDOFF"
     detector: "NESTLIBS-TASK-40 首次跨倉驗收時主動通知 nestjs-libs/architect 復核"
+  - item: "unee-server 換裝新版翻譯插件（現有自己的 905 行）"
+    kind: 延后
+    to: "task:NESTLIBS-TASK-42"
+    detector: "Daniel 說 Unee 再開始；先在 unee-contract 補 is_manual_override、source_hash 兩欄"
+  - item: "LocalOnlyGuard 可被叢集內的人用假的 X-Forwarded-For 繞過"
+    kind: 延后
+    to: "task:NESTLIBS-TASK-62"
+    detector: "NESTLIBS-TASK-62 結案"
 
 verdicts: []
 ---
 
 # LIBS-SPEC-004 · Oops 錯誤多語言兩層契約與 modx i18n 插件重構：無源語假設、有限錯誤碼集合、靜態目錄優先與內容指紋快取
 
-狀態：**Ready（`P1`：`S1`、`S2` 已完成合併 `8/8`；`P2`：`S3`、`S4` 已完成四庫唯讀盤點並推進至 `Ready`）**。`P1` 已合入主幹（`nestjs-libs#156 @ 30009bec`、`modx#28 @ ed8088d`）；`P2`（5 點）已獲 Daniel `#d84ff4f6 A` 核准、完成 `ein/operations ec2a1250` 四庫唯讀盤點與兩倉核對（`calo/output-designer 159f7225`、`unee/developer 59f047f0`）。依 `ADR-0081 rule 1` 免額外規格 Codex 審查，程式碼 PR 仍走獨立 Codex 審查。本文件不授權合併、發布或部署。
+狀態：**Ready**。`P1`、`P3` 已合入主幹；`P2` 的 `S3` 已在 Calo 測試環境，正式環境隨下次發版，`S4`（Unee）依 Daniel 指示暫停；`P4` 可開工：`S7`、`S8` 並行，`S9` 等 Calo 正式環境發版後。
 
 ## 現狀事實
 
@@ -928,6 +1086,7 @@ verdicts: []
 | `modx` 主幹硬寫死中文直返並以正則猜源語言；舊 `unee-server`/`modx` 忽略 hint，舊 `calo-server` 先讀 DB 再查排除表 | `modx:registry/addons/i18n/files/src/generic/i18n/i18n.service.ts#detectLanguage` | 遠端基線 | `64da462b` 實讀 |
 | `calo-server` 未套 `modx`，自寫服務實為 **266 行**，含工單 `translateTemplate` 依賴 | `calo-server:src/infrastructure/i18n/i18n.service.ts#translateTemplate` | `dev@d91b69cc` / `#1178` | `64da462b` 實讀 |
 | `unee-server` `getMessagesByLocale` 回傳巢狀物件而非平面表 | `unee-server:src/generic/i18n/i18n.service.ts#getMessagesByLocale` | `dev@750eb686` | `64da462b` 實讀 |
+| 三份翻譯服務：`calo-server` 556 行、`modx` 1053 行、`unee-server` 905 行；Calo 與 `modx` 同一改動做兩遍三次（calo-server#1191／modx#28、#1211／#29、#1217／#30）；沒有產品的 `modx.json` 裝過 i18n | `calo-server:src/infrastructure/i18n/i18n.service.ts#translateTemplate`<br>`modx:registry/addons/i18n/files/src/generic/i18n/i18n.service.ts#translateMissingMessages` | `calo-server dev@3ee74883`、`modx main@d3e6ddb` | 2026-12-24 逐方法比對；`unee-server` 行數由架構席 `cb3d5359` 量 |
 | 三倉皆已安裝 `async-cache-dedupe: ^3.4.0`；五倉 dev `Oops.Validation`/`NotFound` 為 `unee-server` 8/1、`persona` 20/0、`voice` 0/0、`calo-server` 14/7、`agents` 19/0 | `modx:package.json#async-cache-dedupe`<br>`nest/src/exceptions/oops.ts#export function NotFound` | 遠端 dev 固定提交 | `64da462b` TS AST 掃描＋`package.json` |
 
 ## 假設與讀寫盤點
@@ -948,7 +1107,7 @@ verdicts: []
 | 未知 500 繞過翻譯與公開可變 `Set` 雙頭權威 | `S1` 改匯出 `isCodeCacheableErrorKey` 與僅作翻譯鍵之 `UNKNOWN_ERROR_I18N_KEY`（C1/C4） | `nestjs-libs`（`S1` 清零） |
 | `GN01`/`GN02`/`VALIDATION_ERROR`/`AI04` 動態快取與表外未知鍵外流／跨請求串句風險 | 嚴格封閉有限集（`staticCatalogKeys`）＋`isCodeCacheableErrorKey`＋雙版鎖版升級（C1/C4） | **`S1 + S2` 配套鎖版清零** |
 | 手寫 `Map` 快取與 `inflight` 併發鎖重複造輪子 | `S2` 改直接復用既有依賴 `async-cache-dedupe` | `modx`（`S2` 清零） |
-| Calo 自寫 266 行翻譯服務與 `modx` 分叉 | `S3` 配套鎖版補套新版 `modx` 插件並功能等價驗收後刪除 | `calo-server`（`S3` 清零） |
+| Calo、`modx`、Unee 三份翻譯服務並存 | `S3` 只做成移植。`S7` 擋私改、`S8` 拆插件、`S9` 換裝並刪除 Calo 那份；Unee 重開後換裝 | `calo-server`（`S9` 清零）；`unee-server`（NESTLIBS-TASK-42） |
 | 存量超長錯誤碼（靜態表 150／全倉拋錯點 412［52 表內＋360 表外］／Unee 2）命名混用債務 | 本規格落 CI 雙基線 8 位棘輪門禁＋標 `deprecated: true`；Wave 1/Wave 2 清零獨立追蹤 | `NESTLIBS-TASK-41` |
 | `modx` 遠端 Actions 帳單／額度阻塞（run `50672627238`） | 獨立列於 `destinations`，不擋規格設計 | Daniel（GitHub `Billing & plans`） |
 
@@ -999,6 +1158,7 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | P1 | 完成兩層契約與插件改造（nestjs-libs S1 + modx S2），並以離線故障注入、混合版本邊界測試、嚴格封閉有限集與雙基線 8 位棘輪門禁驗證無源語假設與全部破口收口。 | calo-server 與 unee-server 實際補套升級（見 P2）；存量超長碼（靜態表 150／全倉拋錯點 412［52 表內＋360 表外］／Unee 2）Wave 1 換碼與 Wave 2 客戶端雙收退場（見 NESTLIBS-TASK-41）；CALO-SPEC-122 Phase 2 繁體產品文案編寫；GitHub Billing & plans 帳單修復與 modx 遠端 CI 重跑 | 8 | planned |
 | P2 | 完成 calo-server 配套鎖版補套 modx 插件收斂重複實作（S3）與 unee-server 升級及 GN01/GN02 清債評估（S4）。 | gRPC 內部契約翻譯；一般 AI 對話與非錯誤業務文案 | 13 | planned |
 | P3 | 用戶看到的錯誤都是自己的語言：沒有譯文時換成 libs 同類型的原文（S5），再經 modx i18n 轉譯（S6）；P2 的 S3.2、S4.2 同步後 Unee #364 與 Calo 才上線。 | 每則錯誤自帶語言標記；帶變數句子的登記（NESTLIBS-TASK-42）；編譯期擋外部原話、來源標記、登記表、清存量（LIBS-SPEC-005） | 10 | planned |
+| P4 | 翻譯服務只剩 modx 一份來源：裝進產品的插件檔被私改就紅（S7），翻譯插件拆成產品裝得下的大小（S8），calo-server 改用裝來的插件並刪掉自己那份（S9）。 | unee-server 換裝：Unee 依 Daniel 指示暫停（inbound 61f886c4）；重開時要先在 unee-contract 補 is_manual_override、source_hash 兩欄；把翻譯引擎放進 nestjs-libs，或把 modx 改成被引用的套件；已安裝但沒有雜湊的舊插件（Unee 兩倉的 redis）補登雜湊 | 11 | planned |
 
 | ID | 需求 | Level | State／Phase | Revisit／Reason | 出處 | 誰做 | 場景 | 為什麼 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1013,6 +1173,10 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
 | R9 | nestjs-libs 只放原文：每個 ErrorCodes 值一句（PRESET_ERROR_SOURCE）與每個 HTTP 狀態一句（400、401、403、404、409、413、422、429、其他 4xx、5xx；PRESET_HTTP_SOURCE），中文，漏寫即型別錯誤；既有 Oops 工廠文案不變。譯文由 modx 預設目錄提供（鍵 errors.<errorCode>、errors.http.<狀態>，不上 wire），其他語言走既有補譯並存庫。對外的 code、HTTP 狀態、欄位結構不變；errors 欄位保留結構與 path，文字用同一套規則；gRPC 內容不變；原文連同請求路徑照樣進日誌，欄位驗證的每一條（最多 10 條）也要進，因為回應不再寫出欄位名。 | Must | phase P3 | — | Daniel inbound:6f1ea380「libs的是原文啊，给用户输出的是走我们的 i18n 转译的啊。」+ 獨立審查 1、5、R2-4 | code | 404 現在對到 0x0103（身分驗證類），若依 code 選句，用戶打開已刪除的內容會看到「验证未通过」。 | 原文歸 libs、轉譯歸 i18n；固定句不含用戶或外部內容，可以安全補譯。 |
 | R10 | I18N_EXCEPTION_ENABLED 只管動態補譯：關閉時靜態目錄照樣查，只停資料庫與模型。補譯只用目錄、預設句或程式碼裡寫死的句子當原文，會變的文字（可能帶用戶輸入或外部內容）不送模型也不存庫；刪除會把供應商原話存庫並送模型的 getExternalMessage。 | Must | phase P3 | — | 獨立審查 13、R2-2、R2-3 + architect 059961aa | code | 線上止血關掉開關，英文用戶立刻看到中文預設句。 | 止血開關不能變成換語言或外露的開關。 |
 | R11 | CI 把關：fixed 清單由程式碼掃出、只減不增，語言不符產品宣告的句子不列入（改顯示預設句）；產品宣告 en 時字面 userMessage 出現漢字即紅，宣告 zh-Hans 時沒有漢字即紅；非字面 userMessage 記入基準，只減不增；宣告 en 時 0x0101GN02 與 0x0305AI04 必須登錄；預設句的 en 與 zh-Hans 譯文缺一即紅。漢字規則分不出英文與法文、簡中與繁中，報錯文字照實寫。 | Need | phase P3 | — | architect 1fafc8f0、9abb6fc5 + 獨立審查 R3-1 | code | Calo 宣告 en 後，有人新增中文 userMessage。 | 宣告填錯時沒有東西會擋。 |
+| R12 | modx 安裝或升級插件時，在 modx.json 記下每個插件自有檔的雜湊；nestjs-libs 的 scripts/check-modx-files.ts 在產品 CI 比對，檔案被改或被刪就紅，訊息指明要改 modx。產品自有檔（skipIfExists、skipOnUpgrade、protectedFiles）與會被 patch 的檔不列入。沒有雜湊的舊安裝略過並印出未受保護，不紅，也不把現有內容補記成原版。 | Must | phase P4 | — | Daniel inbound:8c3ed38e + architect dab860cd 第 1、2 點 | code | 有人在 calo-server 直接修 src/generic/i18n 裡的插件檔，或產品跑了一次格式化。 | 複製進產品的檔沒有東西擋住私改，是三份翻譯服務分岔的來源。 |
+| R13 | modx 的 i18n 插件拆成兩個：i18n-errors（錯誤翻譯、帶變數範本、目錄驗證、語言比對、錯誤碼與句子檢查）與 i18n（一般訊息與管理網址，依賴前者）。i18n 的 I18nService 對外方法不變，內部持有錯誤翻譯服務並轉呼叫，不用繼承。 | Must | phase P4 | — | Daniel inbound:8c3ed38e、5ec38b6a + architect cb3d5359 第三節 | code | calo-server 只需要錯誤翻譯；照裝現有插件會帶進約 450 行用不到的一般訊息功能與四個管理網址。 | 插件太大，產品就會自己抄一份需要的部分。 |
+| R14 | i18n-errors 收進 calo-server 較好的做法：translateTemplate；人工改過的句子不被 AI 譯文蓋掉；存量舊碼補譯文不算新增長碼。模型、預設語言、是否強制預設語言與備援紀錄由產品以函式傳入，插件不讀產品的設定名。寫庫不用原生 SQL，不寫死 schema。資料表檔已存在就不動。沒有呼叫端的 setManualErrorOverride 與 backfillLegacyManualOverrides 移除，回填 SQL 只留在遷移說明。 | Must | phase P4 | — | architect cb3d5359 第三節、dab860cd | code | Calo 的表在 infra schema 並由 calo-contract 管理，模型設定名是 APP_I18N_TRANSLATE_MODEL 且存在正式庫；人工改句子的同時 AI 譯文正要寫入。 | 插件寫死設定名、schema 或資料表位置，產品就裝不進去。 |
+| R15 | calo-server 建立 modx.json，安裝 i18n-errors，刪除 src/infrastructure/i18n 內的引擎與自己那份檢查腳本；錯誤目錄、名單、政策仍歸產品。每則錯誤顯示的文字、錯誤碼、狀態與資料庫內容不變，設定名不變，不需遷移。 | Must | phase P4 | — | Daniel inbound:8c3ed38e + architect dab860cd | code | Calo 用戶在換裝前後看到同一句錯誤；工單結果文字照常是用戶的語言。 | S3 原定補套插件並移除自寫服務，實際交付成移植，兩份仍並存。 |
 
 <!-- spec-header:tables end -->
 
@@ -1100,6 +1264,10 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
    - **`calo-server` 端到端與產品驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；查證 `calo-admin-web` 是否存在寫入口；在真實 HTTP／GraphQL／gRPC 與工單 `translateTemplate` 請求下確認舊 266 行 `I18nService` 移除後行為等價（`ERROR_MESSAGES` 150 長碼標 `deprecated: true` 保留），並取得 Calo 產品側 UAT 簽收。
    - **`unee-server` 端到端與設定驗收**：核對鎖版檔同時升級 `libs@30009bec` 與新版 `modx@ed8088d` 插件；以實際呼叫確認巢狀 `getMessagesByLocale` 與 `LocalOnlyGuard` 不破壞、`A5`（`APP_I18N_DEFAULT_LOCALE` 與 `I18nLanguage.isEnabled`）對齊後一般訊息語言正確、已去除中文直返／正則並完成 9 處 Oops 評估及 `T11`。
    - **跨倉協作與 Prompt 檢查**：首次跨倉驗收完成時主動通知 `nestjs-libs/architect` 復核 `MODX-I18N-HANDOFF`；交付前以實際 Rendered Prompt 檢查 `L4` LLM 補譯輸入：確認僅含可執行生成指令與 `targetLocale`/`key`/`sourceMessage`，不含維護註釋、源語言假設與用戶個資。
+4. **S7–S9（P4）完成判準**：
+   - S7：在一個真的產生出來的模板專案裡改一個插件檔，產品 CI 用的指令轉紅，還原後轉綠。
+   - S8：五個模板的 `verify` 與 `modx doctor` 通過；只裝 `i18n-errors` 的專案實際啟動，對 `/i18n/download-messages` 得到 404。
+   - S9：T27 的對照零差異才可合併；上測試環境後照 T28 驗收並記下提交號與時間。
 
 ## 作者 Ready 前 `spec-review` 自檢紀錄
 
@@ -1124,3 +1292,5 @@ libs 只放中文原文（S5）；譯文在 modx 預設目錄（S6）。標「�
   - **P3 依 Daniel 兩次更正重寫（2026-12-22，`inbound:6f1ea380`、`#49d712f1`）**：前一版把它當成「缺譯文」，並把雙語文案放進 libs，兩者都錯。正確的規則是外部服務傳來的內容本來就不該給用戶看；libs 只放原文，轉譯歸 i18n。前一版的「宣告原文語言相同就顯示原文」會讓中文用戶看到供應商中文原話，已排除外部類型。
   - **P3 收斂為 i18n 優先（2026-12-22，`#643d6bdd`）**：Daniel 定「方案定了就沉淀到spec吧，然后我想了下还是 i18n 优先做。」P3 只留讓用戶看到自己語言所需的部分，採獨立審查三輪後的出口規則；編譯期擋外部原話、來源標記、登記表與清存量移到 LIBS-SPEC-005。原 R10 拆成 R10（開關語意）與 R11（CI）。
   - **P2 Ready 前 `spec-review` 自檢補強（回饋 `VER-01:Q1` / `VER-07:Q1`）**：① 已於 `驗收條件` 第 3 項補齊單元測試以外的可觀測完成判準（實庫 `prisma migrate diff` 與 STG 回填前後計數對齊 `ec2a1250`、`calo-admin-web` 寫入口核查、真實 HTTP/GraphQL/gRPC/`translateTemplate`/產品 UAT 簽收、Unee `A5` 設定與 `LocalOnlyGuard` 實測、Rendered Prompt 檢查），並納入後續 Ready 前自檢必查項「**是否明列單元測試以外之實庫／端到端／UAT 驗收依據**」；② 已於 `工作量估算與推導依據` 表將 `S3` 拆為 `1 + 2 = 3`（`calo-contract` 遷移＋`calo-server` 接入回歸）及 `S4` 拆為 `1 + 1 = 2`（`unee-contract` 遷移＋`unee-server` 升級回歸），逐項引用 `ec2a1250`、`159f7225`、`59f047f0` 盤點依據。
+- **2026-12-24（P4 新增 · 架構席 `cb3d5359`、`dab860cd`）**：第一版提案把引擎放進 `nestjs-libs`，與 R2 相反且沒有引用 Daniel 原話，已撤回。找回原話後改為照 `modx` 安裝並擋私改。方案審查判斷：沒有產品裝過 i18n 插件，不改別人在用的介面，不動資料表，隨時能退回，架構席同意不必先審方案。同步把已交付的 `S3`、`S5`、`S6` 任務標成完成，`S3` 沒做到的部分寫明移到 `S9`。
+- **P4 `plan-review` 自查**：現成做法：沿用 `modx` 的安裝、`diff`、`doctor` 與產品的 prettier 設定，只補雜湊。最小正交解：擋私改、拆插件、換裝三件各自可退。長期方案：擋的是「複製檔被私改」這一類，不是只修 Calo；仍是複製，所以靠 CI 偵測（C4），做到 C1 要改成引用，代價見 alternatives。債務與熵：刪掉 Calo 約 1,500 行引擎與腳本副本，新增一支檢查腳本。
