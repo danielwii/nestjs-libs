@@ -5,9 +5,6 @@ id: LIBS-SPEC-003
 name: sentry-framework-reporting
 title: Sentry 錯誤上報框架契約：全入口約定捕獲、零配置元數據、退出必刷出與真回執連通探針
 keywords: [sentry, error-reporting, convention-over-configuration, flush, sentry-debug, afterSendEvent, task-registry, lifecycle, any-exception-filter]
-author:
-  role: nestjs-libs/architect
-  session: m3/s-6a31f59c-193b-47f8-b5b1-2339866170d5
 mode: full
 current_step: null
 status: Accepting

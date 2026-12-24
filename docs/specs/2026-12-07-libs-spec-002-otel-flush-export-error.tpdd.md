@@ -5,9 +5,6 @@ id: LIBS-SPEC-002
 name: otel-flush-export-error
 title: 追蹤送不出去時，呼叫端不能再把這次關閉當成成功
 keywords: [otel, flush, langfuse, shutdown, export error, __otelFlush]
-author:
-  role: nestjs-libs/architect
-  session: m3/s-01a2512e-91e9-76d8-9c91-21fc9899aaf2
 mode: full
 current_step: null
 status: Ready
