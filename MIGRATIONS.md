@@ -1,5 +1,10 @@
 # Migrations
 
+## New `scripts/check-modx-files.ts` for products that install modx addons
+
+`bun libs/scripts/check-modx-files.ts` fails when a file that a modx addon owns was edited or deleted. Add it to the product's CI once
+`modx.json` contains `fileHashes`. Addons installed before that are reported as unprotected and do not fail.
+
 ## A model the provider no longer serves (404) now goes to its fallback
 
 `?fallback=` did not apply to HTTP 404, which is what a withdrawn model answers, so the call failed although a fallback was configured.
