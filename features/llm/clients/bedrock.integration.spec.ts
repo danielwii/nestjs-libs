@@ -321,7 +321,12 @@ describe('bedrock client', () => {
         getBedrockProvider();
         process.exit(2);
       } catch (err) {
-        console.log(JSON.stringify({ name: err?.name, message: err?.message, oopsCode: err?.oopsCode ?? null }));
+        console.log(JSON.stringify({
+          name: err?.name,
+          message: err?.message,
+          oopsCode: err?.oopsCode ?? null,
+          causeMessage: err?.cause instanceof Error ? err.cause.message : null,
+        }));
         process.exit(0);
       }
     `;
@@ -343,12 +348,117 @@ describe('bedrock client', () => {
       proc.exited,
     ]);
     expect(exitCode, `stderr: ${stderr}`).toBe(0);
-    const result = JSON.parse(stdout.trim()) as { name?: string; message?: string; oopsCode?: string | null };
+    const result = JSON.parse(stdout.trim()) as {
+      name?: string;
+      message?: string;
+      oopsCode?: string | null;
+      causeMessage?: string | null;
+    };
     expect(result.name).toBe('Panic');
     expect(result.oopsCode).toBe('GN11');
     expect(result.message).toContain('@aws-sdk/credential-providers');
     expect(result.message).toContain('bun add @aws-sdk/credential-providers');
     expect(result.message).toContain('EKS Pod Identity/IRSA/ECS');
+    expect(result.causeMessage).toBe("Cannot find module '@aws-sdk/credential-providers'");
+    expect(stderr).not.toContain('[bedrock:init]');
+  });
+
+  it('M6/chain: non-MODULE_NOT_FOUND load failure preserves cause and avoids install hint', async () => {
+    const script = `
+      import { mock } from 'bun:test';
+      mock.module('@aws-sdk/credential-providers', () => {
+        throw new SyntaxError('broken peer bundle');
+      });
+      const { getBedrockProvider, resetLLMClients } = await import(${JSON.stringify(new URL('./llm.clients.ts', import.meta.url).pathname)});
+      resetLLMClients();
+      try {
+        getBedrockProvider();
+        process.exit(2);
+      } catch (err) {
+        console.log(JSON.stringify({
+          name: err?.name,
+          message: err?.message,
+          oopsCode: err?.oopsCode ?? null,
+          causeMessage: err?.cause instanceof Error ? err.cause.message : null,
+        }));
+        process.exit(0);
+      }
+    `;
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: {
+        ...process.env,
+        AI_BEDROCK_API_KEY: '',
+        AWS_BEARER_TOKEN_BEDROCK: '',
+        AWS_ACCESS_KEY_ID: '',
+        AWS_SECRET_ACCESS_KEY: '',
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, `stderr: ${stderr}`).toBe(0);
+    const result = JSON.parse(stdout.trim()) as {
+      name?: string;
+      message?: string;
+      oopsCode?: string | null;
+      causeMessage?: string | null;
+    };
+    expect(result.name).toBe('Panic');
+    expect(result.oopsCode).toBe('GN11');
+    expect(result.message).toContain('failed to load optional peer "@aws-sdk/credential-providers"');
+    expect(result.message).toContain('broken peer bundle');
+    expect(result.message).not.toContain('bun add');
+    expect(result.causeMessage).toBe('broken peer bundle');
+    expect(stderr).not.toContain('[bedrock:init]');
+  });
+
+  it('M6/chain: passes resolved AI_BEDROCK_REGION as clientConfig.region to fromNodeProviderChain for IRSA', async () => {
+    const script = `
+      import { mock } from 'bun:test';
+      let capturedInit = null;
+      mock.module('@aws-sdk/credential-providers', () => ({
+        fromNodeProviderChain(init) {
+          capturedInit = init ?? null;
+          return async () => ({
+            accessKeyId: 'ASIAIRSATEST',
+            secretAccessKey: 'mock-secret',
+            sessionToken: 'mock-token',
+          });
+        },
+      }));
+      const { SysEnv } = await import(${JSON.stringify(new URL('../../../env/src/index.ts', import.meta.url).pathname)});
+      const { getBedrockProvider, resetLLMClients } = await import(${JSON.stringify(new URL('./llm.clients.ts', import.meta.url).pathname)});
+      delete SysEnv.AI_BEDROCK_API_KEY;
+      SysEnv.AI_BEDROCK_REGION = 'ap-northeast-1';
+      resetLLMClients();
+      getBedrockProvider();
+      console.log(JSON.stringify(capturedInit));
+    `;
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: {
+        ...process.env,
+        AI_BEDROCK_API_KEY: '',
+        AWS_BEARER_TOKEN_BEDROCK: '',
+        AWS_ACCESS_KEY_ID: '',
+        AWS_SECRET_ACCESS_KEY: '',
+        AWS_REGION: '',
+        AWS_WEB_IDENTITY_TOKEN_FILE: '/var/run/secrets/eks.amazonaws.com/serviceaccount/token',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, `stderr: ${stderr}`).toBe(0);
+    expect(JSON.parse(stdout.trim())).toEqual({ clientConfig: { region: 'ap-northeast-1' } });
   });
 
   it('M6/S2: SigV4 env credentials alone are accepted and used for signing', async () => {

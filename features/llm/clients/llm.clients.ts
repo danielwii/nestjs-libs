@@ -93,43 +93,64 @@ let _bedrock: ReturnType<typeof createAmazonBedrock> | null = null;
 let _createAmazonBedrock: typeof createAmazonBedrock | null = null;
 let _fromNodeProviderChain: typeof fromNodeProviderChain | null = null;
 
-function loadBedrockFactory(): typeof createAmazonBedrock {
-  if (!_createAmazonBedrock) {
-    try {
-      const req = createRequire(import.meta.url);
-      const mod = req('@ai-sdk/amazon-bedrock') as { createAmazonBedrock: typeof createAmazonBedrock };
-      _createAmazonBedrock = mod.createAmazonBedrock;
-    } catch {
-      throw Oops.Panic.Config(
-        'bedrock:* models require the optional peer "@ai-sdk/amazon-bedrock". Install it first (e.g. bun add @ai-sdk/amazon-bedrock).',
-      );
-    }
+const clientLogger = getAppLogger('features', 'LLM', 'clients');
+
+function describeLoadError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isMissingPackageError(err: unknown, pkgName: string): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
+    return err.message.includes(pkgName);
   }
+  return err.name === 'ResolveMessage' && err.message.includes(pkgName);
+}
+
+function loadOptionalPeerExport<T>(pkgName: string, exportName: string, missingMessage: string, label: string): T {
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req(pkgName) as Record<string, unknown>;
+    const value = mod[exportName];
+    if (value === undefined) {
+      throw new Error(`Export "${exportName}" was not found in "${pkgName}".`);
+    }
+    return value as T;
+  } catch (err) {
+    const errorDesc = describeLoadError(err);
+    const missing = isMissingPackageError(err, pkgName);
+    clientLogger.error`[bedrock:peer-load-failed] pkg=${pkgName}, missing=${missing}, error=${errorDesc}`;
+    if (missing) {
+      throw Oops.Panic.Config(missingMessage, { cause: err });
+    }
+    throw Oops.Panic.Config(`${label} failed to load optional peer "${pkgName}": ${errorDesc}`, { cause: err });
+  }
+}
+
+function loadBedrockFactory(): typeof createAmazonBedrock {
+  _createAmazonBedrock ??= loadOptionalPeerExport<typeof createAmazonBedrock>(
+    '@ai-sdk/amazon-bedrock',
+    'createAmazonBedrock',
+    'bedrock:* models require the optional peer "@ai-sdk/amazon-bedrock". Install it first (e.g. bun add @ai-sdk/amazon-bedrock).',
+    'bedrock:* models',
+  );
   return _createAmazonBedrock;
 }
 
 /**
- * `@aws-sdk/credential-providers` 是 optional peer，仅在进入 credential chain 分支時才惰性載入，
- * 避免 API key / bearer token / 靜態 SigV4 使用者承擔額外依賴解析成本。
+ * `@aws-sdk/credential-providers` 是 optional peer，仅在进入 credential chain 分支时才惰性加载，
+ * 避免 API key / bearer token / 静态 SigV4 使用者承担额外依赖解析成本。
  */
 function loadAwsCredentialProvider(): typeof fromNodeProviderChain {
-  if (!_fromNodeProviderChain) {
-    try {
-      const req = createRequire(import.meta.url);
-      const mod = req('@aws-sdk/credential-providers') as {
-        fromNodeProviderChain: typeof fromNodeProviderChain;
-      };
-      _fromNodeProviderChain = mod.fromNodeProviderChain;
-    } catch {
-      throw Oops.Panic.Config(
-        'bedrock:* with AWS credential chain (EKS Pod Identity/IRSA/ECS) requires the optional peer "@aws-sdk/credential-providers". Install it first (e.g. bun add @aws-sdk/credential-providers).',
-      );
-    }
-  }
+  _fromNodeProviderChain ??= loadOptionalPeerExport<typeof fromNodeProviderChain>(
+    '@aws-sdk/credential-providers',
+    'fromNodeProviderChain',
+    'bedrock:* with AWS credential chain (EKS Pod Identity/IRSA/ECS) requires the optional peer "@aws-sdk/credential-providers". Install it first (e.g. bun add @aws-sdk/credential-providers).',
+    'bedrock:* with AWS credential chain',
+  );
   return _fromNodeProviderChain;
 }
-
-const clientLogger = getAppLogger('features', 'LLM', 'clients');
 
 /**
  * 單一真理源：判斷目前進程是否配置了 AWS credential chain（EKS Pod Identity / IRSA / ECS）環境變數。
@@ -385,13 +406,16 @@ function getBedrock() {
         : hasSigV4
           ? 'aws-sigv4-env'
           : 'aws-credential-chain';
-    clientLogger.info`[bedrock:init] region=${region}, auth=${auth}, baseURL=default`;
-    _bedrock = loadBedrockFactory()({
+    const createBedrock = loadBedrockFactory();
+    const credentialProvider =
+      auth === 'aws-credential-chain' ? loadAwsCredentialProvider()({ clientConfig: { region } }) : undefined;
+    _bedrock = createBedrock({
       ...(apiKey ? { apiKey } : {}),
-      ...(auth === 'aws-credential-chain' ? { credentialProvider: loadAwsCredentialProvider()() } : {}),
+      ...(credentialProvider ? { credentialProvider } : {}),
       region,
       fetch: ApiFetcher.fetch,
     });
+    clientLogger.info`[bedrock:init] region=${region}, auth=${auth}, baseURL=default`;
   }
   return _bedrock;
 }
