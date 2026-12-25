@@ -58,7 +58,9 @@ import { isBedrockConfigured, resolveBedrockAuthMode } from '../types/bedrock-au
 import { openRouterStrictToolsMiddleware } from './openrouter-strict-tools.middleware';
 import { createVertexFetch } from './vertex.fetch';
 
+import { lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createVertex } from '@ai-sdk/google-vertex';
@@ -97,11 +99,55 @@ function describeLoadError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const INSTALLED_PACKAGE_ERROR_CODES = new Set([
+  'ERR_PACKAGE_PATH_NOT_EXPORTED',
+  'ERR_INVALID_PACKAGE_CONFIG',
+  'ERR_INVALID_PACKAGE_TARGET',
+]);
+
+/**
+ * Determines whether a package directory/entry exists in `node_modules` even when
+ * `req.resolve(pkgName)` fails (for example, broken `main`, missing `"."` export, or corrupt `package.json`).
+ * Fails closed (`true`) on unexpected filesystem errors so a broken install is never misreported as missing.
+ */
+function isPeerPackagePresent(req: NodeJS.Require, pkgName: string, err: unknown): boolean {
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && INSTALLED_PACKAGE_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
+  const parts = pkgName.split('/');
+  for (const searchDir of req.resolve.paths(pkgName) ?? []) {
+    try {
+      lstatSync(join(searchDir, ...parts));
+      return true;
+    } catch (statErr) {
+      const code = (statErr as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function failPeerLoad(pkgName: string, missing: boolean, message: string, cause: unknown): never {
+  const errorDesc = describeLoadError(cause);
+  clientLogger.error('[bedrock:peer-load-failed] Failed to load optional peer {pkg}', {
+    pkg: pkgName,
+    missing,
+    error: errorDesc,
+  });
+  throw Oops.Panic.Config(message, { cause });
+}
+
 /**
  * Loads a function export from an optional peer dependency using native module resolution:
- * - Phase 1 (`req.resolve`): package itself is absent -> `missing: true` with install hint.
- * - Phase 2 (`req` + `typeof !== 'function'`): package exists but failed to load (e.g. broken entry,
- *   missing transitive dependency, or wrong export shape) -> `missing: false`, never suggests `bun add`.
+ * - Phase 1 (`req.resolve`): absent package -> `missing: true` with install hint; present but
+ *   unresolvable package (broken `main`, missing `"."` export, corrupt manifest) -> `missing: false`.
+ * - Phase 2 (`req` + `typeof !== 'function'`): load failure, missing transitive dependency, or
+ *   wrong export shape -> `missing: false`, never suggests `bun add`.
  *
  * Relies on the native Node/Bun module cache plus `_bedrock` singleton (no duplicate factory cache).
  */
@@ -111,13 +157,10 @@ function loadOptionalPeerExport<T>(pkgName: string, exportName: string, missingM
   try {
     resolvedPath = req.resolve(pkgName);
   } catch (err) {
-    const errorDesc = describeLoadError(err);
-    clientLogger.error('[bedrock:peer-load-failed] Failed to resolve optional peer {pkg}', {
-      pkg: pkgName,
-      missing: true,
-      error: errorDesc,
-    });
-    throw Oops.Panic.Config(missingMessage, { cause: err });
+    if (!isPeerPackagePresent(req, pkgName, err)) {
+      failPeerLoad(pkgName, true, missingMessage, err);
+    }
+    failPeerLoad(pkgName, false, `${label} failed to load optional peer "${pkgName}": ${describeLoadError(err)}`, err);
   }
 
   try {
@@ -130,13 +173,7 @@ function loadOptionalPeerExport<T>(pkgName: string, exportName: string, missingM
     }
     return value as T;
   } catch (err) {
-    const errorDesc = describeLoadError(err);
-    clientLogger.error('[bedrock:peer-load-failed] Failed to load optional peer {pkg}', {
-      pkg: pkgName,
-      missing: false,
-      error: errorDesc,
-    });
-    throw Oops.Panic.Config(`${label} failed to load optional peer "${pkgName}": ${errorDesc}`, { cause: err });
+    failPeerLoad(pkgName, false, `${label} failed to load optional peer "${pkgName}": ${describeLoadError(err)}`, err);
   }
 }
 

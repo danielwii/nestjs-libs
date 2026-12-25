@@ -2289,6 +2289,7 @@ export function getModelsEligibleForNewDefault(provider: LLMProviderType): strin
  */
 interface ProviderConfigRequirement {
   envVar: string;
+  configHint?: string;
   configured: () => boolean;
 }
 
@@ -2313,6 +2314,8 @@ const providerConfigRequirements: Partial<Record<string, ProviderConfigRequireme
   bedrock: {
     // 认证优先级：AI_BEDROCK_API_KEY > AWS_BEARER_TOKEN_BEDROCK > SigV4 静态凭证 > AWS credential chain（EKS Pod Identity / IRSA / ECS；单独设 AWS_PROFILE 不触发链，启用后 SDK 走含 fromIni() 的默认链）
     envVar: 'AI_BEDROCK_API_KEY',
+    configHint:
+      'AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or an AWS credential chain (AWS_CONTAINER_CREDENTIALS_FULL_URI / AWS_CONTAINER_CREDENTIALS_RELATIVE_URI / AWS_WEB_IDENTITY_TOKEN_FILE)',
     configured: isBedrockConfigured,
   },
   openai: {
@@ -2373,7 +2376,7 @@ export function validateModelKey(modelKey: string): { valid: boolean; error?: st
       const requirement = providerConfigRequirements[provider];
       return {
         valid: false,
-        error: `Provider "${provider}" for model "${modelKey}" is not configured. Set ${requirement?.envVar ?? provider}.`,
+        error: `Provider "${provider}" for model "${modelKey}" is not configured. Set ${requirement?.configHint ?? requirement?.envVar ?? provider}.`,
       };
     }
   }
@@ -2537,7 +2540,7 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
         ...warnings,
         {
           code: 'PROVIDER_NOT_CONFIGURED',
-          message: `Provider "${parsed.provider}" for model "${spec}" is not configured. Set ${requirement?.envVar ?? parsed.provider}.`,
+          message: `Provider "${parsed.provider}" for model "${spec}" is not configured. Set ${requirement?.configHint ?? requirement?.envVar ?? parsed.provider}.`,
         },
       ],
     };
@@ -2593,7 +2596,7 @@ export function validateLLMConfiguration(): LLMConfigurationValidationResult {
   const providerStatus = getProviderStatus();
   const unconfiguredProviders = Object.entries(providerStatus)
     .filter(([, status]) => !status.configured)
-    .map(([provider, status]) => `${provider} (${status.envVar})`);
+    .map(([provider, status]) => `${provider} (${providerConfigRequirements[provider]?.configHint ?? status.envVar})`);
 
   if (unconfiguredProviders.length > 0) {
     warnings.push(`Unconfigured providers: ${unconfiguredProviders.join(', ')}`);

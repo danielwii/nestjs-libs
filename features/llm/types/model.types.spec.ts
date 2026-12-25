@@ -973,10 +973,17 @@ describe('bedrock model keys', () => {
     expect(result.fallbackModels).toEqual(['bedrock:claude-haiku-4.5']);
   });
 
+  class TestBedrockConfig {
+    @LLMModelField()
+    BEDROCK_CHAIN_TEST_MODEL?: string;
+  }
+  void TestBedrockConfig;
+
   const withIsolatedBedrockEnv = (fn: () => void): void => {
     const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
     const savedSysKey = sysEnvMut.AI_BEDROCK_API_KEY;
     const keys = [
+      'BEDROCK_CHAIN_TEST_MODEL',
       'AWS_BEARER_TOKEN_BEDROCK',
       'AWS_ACCESS_KEY_ID',
       'AWS_SECRET_ACCESS_KEY',
@@ -1004,27 +1011,30 @@ describe('bedrock model keys', () => {
 
   it('M13: validateModelKey should fail a bedrock key when no credentials are configured', () => {
     withIsolatedBedrockEnv(() => {
-      class TestBedrockConfig {
-        @LLMModelField()
-        BEDROCK_CHAIN_TEST_MODEL?: string;
-      }
-      void TestBedrockConfig;
       process.env.BEDROCK_CHAIN_TEST_MODEL = 'bedrock:claude-haiku-4.5';
-      try {
-        expect(isProviderConfigured('bedrock')).toBe(false);
-        const result = validateModelKey('bedrock:claude-haiku-4.5');
-        expect(result.valid).toBe(false);
-        expect(result.error).toContain('bedrock');
-        expect(result.error).toContain('AI_BEDROCK_API_KEY');
-        const specResult = validateModelSpec('bedrock:claude-haiku-4.5');
-        expect(specResult.ok).toBe(false);
-        const configResult = validateLLMConfiguration();
-        expect(configResult.valid).toBe(false);
-        expect(configResult.errors.join('\n')).toContain('BEDROCK_CHAIN_TEST_MODEL');
-        expect(configResult.warnings.join('\n')).toContain('bedrock');
-      } finally {
-        delete process.env.BEDROCK_CHAIN_TEST_MODEL;
+      expect(isProviderConfigured('bedrock')).toBe(false);
+      const result = validateModelKey('bedrock:claude-haiku-4.5');
+      expect(result.valid).toBe(false);
+      expect(result.error).toContain('bedrock');
+      expect(result.error).toContain('AI_BEDROCK_API_KEY');
+      expect(result.error).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+      const specResult = validateModelSpec('bedrock:claude-haiku-4.5');
+      expect(specResult.ok).toBe(false);
+      if (!specResult.ok) {
+        const specMessages = specResult.issues.map((i) => i.message).join('\n');
+        expect(specMessages).toContain('AI_BEDROCK_API_KEY');
+        expect(specMessages).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
       }
+      const configResult = validateLLMConfiguration();
+      expect(configResult.valid).toBe(false);
+      const errorText = configResult.errors.join('\n');
+      expect(errorText).toContain('BEDROCK_CHAIN_TEST_MODEL');
+      expect(errorText).toContain('AI_BEDROCK_API_KEY');
+      expect(errorText).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+      const warningText = configResult.warnings.join('\n');
+      expect(warningText).toContain('bedrock');
+      expect(warningText).toContain('AI_BEDROCK_API_KEY');
+      expect(warningText).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
     });
   });
 
@@ -1058,23 +1068,19 @@ describe('bedrock model keys', () => {
     for (const [key, validValue] of chainVars) {
       withIsolatedBedrockEnv(() => {
         process.env.BEDROCK_CHAIN_TEST_MODEL = 'bedrock:claude-haiku-4.5';
-        try {
-          process.env[key] = validValue;
-          expect(isProviderConfigured('bedrock')).toBe(true);
-          expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(true);
-          expect(validateModelSpec('bedrock:claude-haiku-4.5').ok).toBe(true);
-          const validConfig = validateLLMConfiguration();
-          expect(validConfig.valid).toBe(true);
-          expect(validConfig.errors).toEqual([]);
-          expect(validConfig.warnings.join('\n')).not.toContain('bedrock');
+        process.env[key] = validValue;
+        expect(isProviderConfigured('bedrock')).toBe(true);
+        expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(true);
+        expect(validateModelSpec('bedrock:claude-haiku-4.5').ok).toBe(true);
+        const validConfig = validateLLMConfiguration();
+        expect(validConfig.valid).toBe(true);
+        expect(validConfig.errors).toEqual([]);
+        expect(validConfig.warnings.join('\n')).not.toContain('bedrock');
 
-          process.env[key] = '   ';
-          expect(isProviderConfigured('bedrock')).toBe(false);
-          expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(false);
-          expect(validateLLMConfiguration().valid).toBe(false);
-        } finally {
-          delete process.env.BEDROCK_CHAIN_TEST_MODEL;
-        }
+        process.env[key] = '   ';
+        expect(isProviderConfigured('bedrock')).toBe(false);
+        expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(false);
+        expect(validateLLMConfiguration().valid).toBe(false);
       });
     }
   });

@@ -329,10 +329,14 @@ describe('bedrock client', () => {
     logs: PeerLogRecord[];
   }
 
+  type PeerFailureMode = 'missing' | 'broken-main' | 'no-root-export' | 'transitive-missing' | 'null-export';
+  type PeerStageMode = PeerFailureMode | 'factory-throws';
+
   function stageTempPeerRepo(
     pkgName: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers',
-    mode: 'missing' | 'transitive-missing' | 'null-export',
+    mode: PeerStageMode,
     exportName: string,
+    factoryErrorMessage?: string,
   ): string {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'bedrock-peer-'));
     // Copy llm.clients.ts so createRequire(import.meta.url) resolves from tmpRoot/node_modules.
@@ -371,14 +375,56 @@ describe('bedrock client', () => {
     if (mode !== 'missing') {
       const pkgDir = join(tmpNm, scope, pkgLeaf);
       mkdirSync(pkgDir, { recursive: true });
-      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'index.cjs' }), 'utf8');
-      if (mode === 'transitive-missing') {
-        writeFileSync(join(pkgDir, 'index.cjs'), "module.exports = require('./missing-dependency.cjs');\n", 'utf8');
+      if (mode === 'broken-main') {
+        writeFileSync(
+          join(pkgDir, 'package.json'),
+          JSON.stringify({ name: pkgName, main: 'does-not-exist.cjs' }),
+          'utf8',
+        );
+      } else if (mode === 'no-root-export') {
+        writeFileSync(
+          join(pkgDir, 'package.json'),
+          JSON.stringify({ name: pkgName, exports: { './sub': './sub.cjs' } }),
+          'utf8',
+        );
+        writeFileSync(join(pkgDir, 'sub.cjs'), 'module.exports = {};\n', 'utf8');
       } else {
-        writeFileSync(join(pkgDir, 'index.cjs'), `module.exports = { ${exportName}: null };\n`, 'utf8');
+        writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'index.cjs' }), 'utf8');
+        if (mode === 'transitive-missing') {
+          writeFileSync(join(pkgDir, 'index.cjs'), "module.exports = require('./missing-dependency.cjs');\n", 'utf8');
+        } else if (mode === 'null-export') {
+          writeFileSync(join(pkgDir, 'index.cjs'), `module.exports = { ${exportName}: null };\n`, 'utf8');
+        } else {
+          const msg = JSON.stringify(factoryErrorMessage ?? 'factory boom');
+          writeFileSync(
+            join(pkgDir, 'index.cjs'),
+            `module.exports = { ${exportName}: () => { throw new Error(${msg}); } };\n`,
+            'utf8',
+          );
+        }
       }
     }
     return tmpRoot;
+  }
+
+  function expectStructuredPeerFailureLog(
+    result: PeerProbeResult,
+    pkg: string,
+    expectedMissing: boolean,
+    errorKeyword: string,
+  ): void {
+    expect(result.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(0);
+    const failureLog = result.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
+    expect(failureLog).toBeDefined();
+    expect(failureLog!.level).toBe('error');
+    expect(failureLog!.properties.pkg).toBe(pkg);
+    expect(failureLog!.properties.missing).toBe(expectedMissing);
+    expect(String(failureLog!.properties.error)).toContain(errorKeyword);
+    const parsedFormatted = JSON.parse(failureLog!.formatted) as Record<string, unknown>;
+    expect(parsedFormatted.pkg).toBe(pkg);
+    expect(parsedFormatted.missing).toBe(expectedMissing);
+    expect(String(parsedFormatted.error)).toContain(errorKeyword);
+    expect(result.causeMessage ?? '').toContain(errorKeyword);
   }
 
   async function runPeerProbeInSubprocess(
@@ -459,60 +505,53 @@ describe('bedrock client', () => {
     return JSON.parse(probeLine!.slice('__PROBE__'.length)) as PeerProbeResult;
   }
 
-  it('M6/chain: LogTape sink captures [bedrock:init] on success and omits it on peer failure (with structured properties)', async () => {
+  it('M6/chain: LogTape sink captures exactly one [bedrock:init] on success', async () => {
     const okResult = await runPeerProbeInSubprocess(repoRoot, { AI_BEDROCK_API_KEY: 'probe-api-key' });
     expect(okResult.ok).toBe(true);
     expect(okResult.initialized).toBe(true);
-    expect(okResult.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(true);
+    expect(okResult.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(1);
+  });
 
+  it('M6/chain: high-priority credentials (api-key, bearer, static SigV4) bypass missing @aws-sdk/credential-providers', async () => {
     const tmpRoot = stageTempPeerRepo('@aws-sdk/credential-providers', 'missing', 'fromNodeProviderChain');
     try {
-      const failResult = await runPeerProbeInSubprocess(tmpRoot, {
-        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-      });
-      expect(failResult.ok).toBe(false);
-      expect(failResult.initialized).toBe(false);
-      expect(failResult.errorName).toBe('Panic');
-      expect(failResult.oopsCode).toBe('GN11');
-      expect(failResult.errorMessage).toContain('@aws-sdk/credential-providers');
-      expect(failResult.errorMessage).toContain('bun add @aws-sdk/credential-providers');
-      expect(failResult.errorMessage).toContain('EKS Pod Identity/IRSA/ECS');
-      expect(
-        failResult.causeCode === 'MODULE_NOT_FOUND' ||
-          failResult.causeCode === 'ERR_MODULE_NOT_FOUND' ||
-          failResult.causeName === 'ResolveMessage',
-      ).toBe(true);
-      expect(failResult.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(false);
-      const failureLog = failResult.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
-      expect(failureLog).toBeDefined();
-      expect(failureLog!.properties.pkg).toBe('@aws-sdk/credential-providers');
-      expect(failureLog!.properties.missing).toBe(true);
-      expect(typeof failureLog!.properties.error).toBe('string');
-      const parsedFormatted = JSON.parse(failureLog!.formatted) as Record<string, unknown>;
-      expect(parsedFormatted.pkg).toBe('@aws-sdk/credential-providers');
-      expect(parsedFormatted.missing).toBe(true);
+      const highPriorityCases: ReadonlyArray<{ name: string; env: Record<string, string> }> = [
+        {
+          name: 'api-key',
+          env: {
+            AI_BEDROCK_API_KEY: 'override-key',
+            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+          },
+        },
+        {
+          name: 'bearer-token',
+          env: {
+            AWS_BEARER_TOKEN_BEDROCK: 'override-bearer-token',
+            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+          },
+        },
+        {
+          name: 'static-sigv4',
+          env: {
+            AWS_ACCESS_KEY_ID: 'OVERRIDEAKID',
+            AWS_SECRET_ACCESS_KEY: 'override-secret',
+            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+          },
+        },
+      ];
+      for (const testCase of highPriorityCases) {
+        const result = await runPeerProbeInSubprocess(tmpRoot, testCase.env);
+        expect(result.ok, testCase.name).toBe(true);
+        expect(result.initialized, testCase.name).toBe(true);
+        expect(result.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(1);
+      }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
-  it('M6/chain: high-priority api-key bypasses missing @aws-sdk/credential-providers', async () => {
-    const tmpRoot = stageTempPeerRepo('@aws-sdk/credential-providers', 'missing', 'fromNodeProviderChain');
-    try {
-      const result = await runPeerProbeInSubprocess(tmpRoot, {
-        AI_BEDROCK_API_KEY: 'override-key',
-        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-      });
-      expect(result.ok).toBe(true);
-      expect(result.initialized).toBe(true);
-      expect(result.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(true);
-    } finally {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('M6/chain: transitive missing dependency in either optional peer reports missing=false without install hint', async () => {
-    const cases: ReadonlyArray<{
+  it('M6/chain: both optional peers classify all 5 real filesystem failure modes accurately (10/10 matrix)', async () => {
+    const packages: ReadonlyArray<{
       pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
       exportName: string;
       env: Record<string, string>;
@@ -528,48 +567,166 @@ describe('bedrock client', () => {
         env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
       },
     ];
+    const modes: ReadonlyArray<{
+      mode: PeerFailureMode;
+      expectedMissing: boolean;
+      errorKeyword: (pkg: string) => string;
+      expectInstallHint: boolean;
+      expectedCauseName?: string;
+    }> = [
+      { mode: 'missing', expectedMissing: true, errorKeyword: (pkg) => pkg, expectInstallHint: true },
+      { mode: 'broken-main', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
+      { mode: 'no-root-export', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
+      {
+        mode: 'transitive-missing',
+        expectedMissing: false,
+        errorKeyword: () => './missing-dependency.cjs',
+        expectInstallHint: false,
+      },
+      {
+        mode: 'null-export',
+        expectedMissing: false,
+        errorKeyword: () => 'must be a function, got null',
+        expectInstallHint: false,
+        expectedCauseName: 'TypeError',
+      },
+    ];
+
+    for (const target of packages) {
+      for (const spec of modes) {
+        const tmpRoot = stageTempPeerRepo(target.pkg, spec.mode, target.exportName);
+        try {
+          const result = await runPeerProbeInSubprocess(tmpRoot, target.env);
+          const keyword = spec.errorKeyword(target.pkg);
+          expect(result.ok, `${target.pkg}/${spec.mode}`).toBe(false);
+          expect(result.initialized, `${target.pkg}/${spec.mode}`).toBe(false);
+          expect(result.errorName, `${target.pkg}/${spec.mode}`).toBe('Panic');
+          expect(result.oopsCode, `${target.pkg}/${spec.mode}`).toBe('GN11');
+          if (spec.expectInstallHint) {
+            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).toContain(`bun add ${target.pkg}`);
+            expect(
+              result.causeCode === 'MODULE_NOT_FOUND' ||
+                result.causeCode === 'ERR_MODULE_NOT_FOUND' ||
+                result.causeName === 'ResolveMessage',
+              `${target.pkg}/${spec.mode}`,
+            ).toBe(true);
+          } else {
+            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).toContain(
+              `failed to load optional peer "${target.pkg}"`,
+            );
+            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).not.toContain('bun add');
+            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).toContain(keyword);
+          }
+          if (spec.expectedCauseName) {
+            expect(result.causeName, `${target.pkg}/${spec.mode}`).toBe(spec.expectedCauseName);
+          }
+          expectStructuredPeerFailureLog(result, target.pkg, spec.expectedMissing, keyword);
+        } finally {
+          rmSync(tmpRoot, { recursive: true, force: true });
+        }
+      }
+    }
+  }, 30_000);
+
+  it('M6/chain: factory errors from either optional peer emit zero [bedrock:init] logs and leave initialized=false', async () => {
+    const cases: ReadonlyArray<{
+      pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
+      exportName: string;
+      env: Record<string, string>;
+      boom: string;
+    }> = [
+      {
+        pkg: '@ai-sdk/amazon-bedrock',
+        exportName: 'createAmazonBedrock',
+        env: { AI_BEDROCK_API_KEY: 'probe-api-key' },
+        boom: 'bedrock factory boom',
+      },
+      {
+        pkg: '@aws-sdk/credential-providers',
+        exportName: 'fromNodeProviderChain',
+        env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
+        boom: 'provider factory boom',
+      },
+    ];
 
     for (const c of cases) {
-      const tmpRoot = stageTempPeerRepo(c.pkg, 'transitive-missing', c.exportName);
+      const tmpRoot = stageTempPeerRepo(c.pkg, 'factory-throws', c.exportName, c.boom);
       try {
         const result = await runPeerProbeInSubprocess(tmpRoot, c.env);
-        expect(result.ok).toBe(false);
-        expect(result.initialized).toBe(false);
-        expect(result.errorName).toBe('Panic');
-        expect(result.oopsCode).toBe('GN11');
-        expect(result.errorMessage).toContain(`failed to load optional peer "${c.pkg}"`);
-        expect(result.errorMessage).not.toContain('bun add');
-        expect(result.causeMessage).toContain('./missing-dependency.cjs');
-        expect(result.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(false);
-        const failureLog = result.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
-        expect(failureLog).toBeDefined();
-        expect(failureLog!.properties.pkg).toBe(c.pkg);
-        expect(failureLog!.properties.missing).toBe(false);
-        expect(String(failureLog!.properties.error)).toContain('./missing-dependency.cjs');
+        expect(result.ok, c.pkg).toBe(false);
+        expect(result.initialized, c.pkg).toBe(false);
+        expect(result.errorMessage, c.pkg).toContain(c.boom);
+        expect(result.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(0);
       } finally {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
     }
   });
 
-  it('M6/chain: null export in optional peer fails with Panic GN11 and missing=false without install hint', async () => {
-    const tmpRoot = stageTempPeerRepo('@aws-sdk/credential-providers', 'null-export', 'fromNodeProviderChain');
-    try {
-      const result = await runPeerProbeInSubprocess(tmpRoot, {
+  it('M6/chain: Phase 1 req.resolve failure preserves exact original cause reference', async () => {
+    const script = `
+      import { mock } from 'bun:test';
+      import * as realMod from 'node:module';
+      const realCreateRequire = realMod.createRequire;
+      const originalResolveErr = Object.assign(new Error('sentinel-resolve-failure'), { code: 'MODULE_NOT_FOUND' });
+      mock.module('node:module', () => ({
+        ...realMod,
+        createRequire(url) {
+          const fakeReq = realCreateRequire(url);
+          const origResolve = fakeReq.resolve;
+          fakeReq.resolve = Object.assign(
+            (id) => {
+              if (id === '@aws-sdk/credential-providers') throw originalResolveErr;
+              return origResolve(id);
+            },
+            { paths: () => [] },
+          );
+          return fakeReq;
+        },
+      }));
+      const { getBedrockProvider, resetLLMClients } = await import(${JSON.stringify(new URL('./llm.clients.ts', import.meta.url).pathname)});
+      resetLLMClients();
+      try {
+        getBedrockProvider();
+        process.exit(2);
+      } catch (err) {
+        console.log(JSON.stringify({
+          name: err?.name,
+          oopsCode: err?.oopsCode ?? null,
+          causeSameRef: err?.cause === originalResolveErr,
+          causeMessage: err?.cause instanceof Error ? err.cause.message : null,
+        }));
+        process.exit(0);
+      }
+    `;
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: {
+        ...process.env,
+        AI_BEDROCK_API_KEY: '',
+        AWS_BEARER_TOKEN_BEDROCK: '',
+        AWS_ACCESS_KEY_ID: '',
+        AWS_SECRET_ACCESS_KEY: '',
         AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-      });
-      expect(result.ok).toBe(false);
-      expect(result.initialized).toBe(false);
-      expect(result.errorName).toBe('Panic');
-      expect(result.oopsCode).toBe('GN11');
-      expect(result.errorMessage).toContain('must be a function, got null');
-      expect(result.errorMessage).not.toContain('bun add');
-      const failureLog = result.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
-      expect(failureLog?.properties.missing).toBe(false);
-      expect(result.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(false);
-    } finally {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, `stderr: ${stderr}`).toBe(0);
+    const result = JSON.parse(stdout.trim()) as {
+      name?: string;
+      oopsCode?: string | null;
+      causeSameRef?: boolean;
+      causeMessage?: string | null;
+    };
+    expect(result.name).toBe('Panic');
+    expect(result.oopsCode).toBe('GN11');
+    expect(result.causeSameRef).toBe(true);
+    expect(result.causeMessage).toBe('sentinel-resolve-failure');
   });
 
   it('M6/chain: non-MODULE_NOT_FOUND load failure preserves exact original cause reference and avoids install hint', async () => {
