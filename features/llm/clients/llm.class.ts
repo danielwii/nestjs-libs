@@ -315,10 +315,20 @@ interface BaseParams {
   telemetry?: TelemetryOptions;
 }
 
-/** generateObject 参数 */
-interface GenerateObjectParams<T> extends BaseParams {
+/** 结构化对象生成基础参数（供 generateObject / streamObject / *ViaTool 共用） */
+interface BaseObjectParams<T> extends BaseParams {
   /** Zod Schema */
   schema: z.ZodType<T>;
+}
+
+/** generateObject 参数 */
+interface GenerateObjectParams<
+  T,
+  TOOLS extends ToolSet = ToolSet,
+  RUNTIME_CONTEXT extends Context = Context,
+> extends BaseObjectParams<T> {
+  /** AI SDK 原生参数（含 onLanguageModelCallEnd、runtimeContext 等），LLM 保留 model/providerOptions/output 并转译 prepareStep.llm */
+  ai?: LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>;
 }
 
 /** generateText 参数 */
@@ -360,7 +370,7 @@ interface StreamObjectParams<
   T,
   TOOLS extends ToolSet = ToolSet,
   RUNTIME_CONTEXT extends Context = Context,
-> extends GenerateObjectParams<T> {
+> extends BaseObjectParams<T> {
   /** AI SDK 原生参数（tools/toolChoice/stopWhen 均经此传入），LLM 保留 model/providerOptions/output 并转译 prepareStep.llm */
   ai?: LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>;
 }
@@ -1578,7 +1588,11 @@ export class LLM {
    * Internal throwing implementation used by the Result boundary adapter.
    * @see neverthrow-result-pattern skill
    */
-  private static async generateObjectCore<T>(params: GenerateObjectParams<T>): Promise<GenerateObjectResult<T>> {
+  private static async generateObjectCore<
+    T,
+    TOOLS extends ToolSet = ToolSet,
+    RUNTIME_CONTEXT extends Context = Context,
+  >(params: GenerateObjectParams<T, TOOLS, RUNTIME_CONTEXT>): Promise<GenerateObjectResult<T>> {
     const {
       model: modelSpec,
       id,
@@ -1592,14 +1606,19 @@ export class LLM {
       abortSignal,
       timeout: callerTimeout,
       maxRetries: callerMaxRetries,
-      telemetry = DEFAULT_TELEMETRY,
+      telemetry: callerTelemetry,
+      ai,
     } = params;
 
     const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
+    const telemetry = callerTelemetry ?? ai?.telemetry ?? DEFAULT_TELEMETRY;
 
-    return withFallback(id, 'generateObject', spec, async (modelKey, fb) => {
+    // Mirror generateTextCore: fallback only retries a whole call after 404 while nothing has been done yet.
+    let nothingDone = true;
+    const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
+      let actualModel = modelKey;
       const startTime = Date.now();
       // Per-key policy from original intent (not primary's already-fallback'd thinking)
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
@@ -1607,6 +1626,21 @@ export class LLM {
       LLM.logInputSummary(id, schema, messages, resolvedInstructions);
       LLM.captureRequest(id, 'generateObject', modelKey, schema, messages, resolvedInstructions);
 
+      const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
+        ai,
+        {
+          id,
+          method: 'generateObject',
+          modelSpec: modelKey,
+          onModelSelected: (selected, named) => {
+            actualModel = selected ?? modelKey;
+            if (named) nothingDone = false;
+          },
+          thinking: effectiveThinking,
+          openrouter: openrouterOptions,
+          initialInstructions: instructions,
+        },
+      );
       const languageModel = createLanguageModel(modelKey);
       const provider = getProvider(modelKey);
       const providerOptions = buildProviderOptions(
@@ -1617,31 +1651,57 @@ export class LLM {
         spec.bedrock,
       );
       const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
+      const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
 
-      const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal);
+      // Mirror generateTextCore: refuse forced tool choice before the network on models that reject it.
+      const requestedToolChoice = aiOptions?.toolChoice;
+      if (
+        requestedToolChoice !== undefined &&
+        (requestedToolChoice === 'required' || typeof requestedToolChoice === 'object') &&
+        !supportsForcedToolChoice(modelKey)
+      ) {
+        const refused = Oops.Panic.AIToolChoiceUnsupported(
+          modelKey,
+          typeof requestedToolChoice === 'string' ? requestedToolChoice : `tool:${requestedToolChoice.toolName}`,
+        );
+        LLM.logError(id, 'generateObject', modelKey, refused);
+        throw refused;
+      }
 
+      const { signal, cleanup } = createManagedSignal(spec.timeout, abortSignal ?? aiOptions?.abortSignal);
+      const runtimeContext = mergeProvenanceRuntimeContext<RUNTIME_CONTEXT>(aiOptions?.runtimeContext);
+
+      const output = Output.object({ schema });
       try {
-        const result = await generateText({
+        const result = await generateText<TOOLS, RUNTIME_CONTEXT, typeof output>({
+          ...(aiOptions ?? {}),
+          onStepEnd: async (step) => {
+            nothingDone = false;
+            // The SDK's own order; without it, setting onStepEnd here would silence a caller that uses the older name
+            // oxlint-disable-next-line typescript/no-deprecated -- callers may still use it
+            await (aiOptions?.onStepEnd ?? aiOptions?.onStepFinish)?.(step);
+          },
           model: languageModel,
-          output: Output.object({ schema }),
+          output,
           instructions: cachedInstructions(modelKey, resolvedInstructions),
+          prompt: undefined,
           messages,
           providerOptions,
-          headers: tierHeaders,
-          temperature,
-          maxOutputTokens,
+          headers,
+          ...(temperature !== undefined ? { temperature } : {}),
+          ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
           maxRetries: spec.maxRetries,
           abortSignal: signal,
           telemetry: withProvenanceTelemetry(telemetry),
-          runtimeContext: mergeProvenanceRuntimeContext(),
+          ...(runtimeContext !== undefined ? { runtimeContext } : {}),
           allowSystemInMessages: allowsSystemInMessages(modelKey),
-        });
+        } as Parameters<typeof generateText<TOOLS, RUNTIME_CONTEXT, typeof output>>[0]);
 
         cleanup();
         LLM.logEnd(
           id,
           'generateObject',
-          modelKey,
+          actualModel,
           startTime,
           withProviderUsage(result.usage, result.steps),
           fb,
@@ -1651,7 +1711,7 @@ export class LLM {
         );
 
         return {
-          model: modelKey,
+          model: actualModel,
           object: result.output,
           usage: withProviderUsage(result.usage, result.steps),
         };
@@ -1661,7 +1721,14 @@ export class LLM {
         LLM.logError(id, 'generateObject', modelKey, classified);
         throw classified;
       }
-    });
+    };
+    return withFallback(
+      id,
+      'generateObject',
+      spec,
+      execute,
+      (error) => isRetryableError(error) && (nothingDone || !isModelNotServed(error)),
+    );
   }
 
   /**
@@ -1677,7 +1744,9 @@ export class LLM {
    * return result.unwrapOr(fallback);
    * ```
    */
-  static safeGenerateObject<T>(params: GenerateObjectParams<T>): ResultAsync<GenerateObjectResult<T>, OopsError> {
+  static safeGenerateObject<T, TOOLS extends ToolSet = ToolSet, RUNTIME_CONTEXT extends Context = Context>(
+    params: GenerateObjectParams<T, TOOLS, RUNTIME_CONTEXT>,
+  ): ResultAsync<GenerateObjectResult<T>, OopsError> {
     return LLM.toResult(LLM.generateObjectCore(params), params.model);
   }
 
@@ -1687,7 +1756,9 @@ export class LLM {
    * 这是受支持的 Promise/throw 边界。内部编排应使用 `safeGenerateObject`；
    * 需要 Promise 契约的框架边界可使用本方法，将 Err(OopsError) 转为 throw。
    */
-  static async generateObject<T>(params: GenerateObjectParams<T>): Promise<GenerateObjectResult<T>> {
+  static async generateObject<T, TOOLS extends ToolSet = ToolSet, RUNTIME_CONTEXT extends Context = Context>(
+    params: GenerateObjectParams<T, TOOLS, RUNTIME_CONTEXT>,
+  ): Promise<GenerateObjectResult<T>> {
     return (await LLM.safeGenerateObject(params)).match(
       (value) => value,
       (error) => {
@@ -1700,7 +1771,7 @@ export class LLM {
    * generateObjectViaTool 的 Result 包装版
    */
   static safeGenerateObjectViaTool<T>(
-    params: GenerateObjectParams<T> & { toolName?: string; toolDescription?: string; parallelToolCalls?: boolean },
+    params: BaseObjectParams<T> & { toolName?: string; toolDescription?: string; parallelToolCalls?: boolean },
   ): ResultAsync<GenerateObjectResult<T>, OopsError> {
     return LLM.toResult(LLM.generateObjectViaToolCore(params), params.model);
   }
@@ -1712,7 +1783,7 @@ export class LLM {
    * 需要 Promise 契约的框架边界可使用本方法，将 Err(OopsError) 转为 throw。
    */
   static async generateObjectViaTool<T>(
-    params: GenerateObjectParams<T> & {
+    params: BaseObjectParams<T> & {
       toolName?: string;
       toolDescription?: string;
       parallelToolCalls?: boolean;
@@ -2353,7 +2424,7 @@ export class LLM {
    * Internal throwing implementation used by the Result boundary adapter.
    */
   private static async generateObjectViaToolCore<T>(
-    params: GenerateObjectParams<T> & {
+    params: BaseObjectParams<T> & {
       /** Tool 名称 */
       toolName?: string;
       /** Tool 描述（帮助 LLM 理解何时使用） */
@@ -2574,7 +2645,7 @@ export class LLM {
    * ```
    */
   static streamObjectViaTool<T>(
-    params: GenerateObjectParams<T> & {
+    params: BaseObjectParams<T> & {
       /** Tool 名称 */
       toolName?: string;
       /** Tool 描述（帮助 LLM 理解何时使用） */
@@ -2587,7 +2658,7 @@ export class LLM {
   }
 
   private static async *streamObjectViaToolCore<T>(
-    params: GenerateObjectParams<T> & {
+    params: BaseObjectParams<T> & {
       /** Tool 名称 */
       toolName?: string;
       /** Tool 描述（帮助 LLM 理解何时使用） */

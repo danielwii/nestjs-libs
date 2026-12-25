@@ -347,6 +347,91 @@ function assertStreamObjectMethodResult(result: ReturnType<typeof LLM.streamObje
   void result.fullStream;
 }
 
+const generateObjectSchema = z.object({ ok: z.boolean() });
+const generateObjectWithAi: Parameters<
+  typeof LLM.generateObject<{ ok: boolean }, typeof validTools, RuntimeContext>
+>[0] = {
+  id: 'generate-object-ai-contract',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  ai: {
+    onLanguageModelCallEnd: () => undefined,
+    runtimeContext: { tags: ['contract:v7'], requestId: 'request-1' },
+  },
+};
+
+const generateObjectTopLevelCallEnd: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-top-level-call-end',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error onLanguageModelCallEnd lives under ai, not at the top level
+  onLanguageModelCallEnd: () => undefined,
+};
+
+const generateObjectBannedOutput: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-output',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error output is owned by generateObject's schema parameter
+  ai: { output: undefined },
+};
+
+const generateObjectBannedInstructions: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-instructions',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error prompt ownership belongs to the wrapper top level
+  ai: { instructions: 'duplicate owner' },
+};
+
+const generateObjectBannedSystem: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-system',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error legacy prompt owner is not accepted under ai
+  ai: { system: 'legacy duplicate owner' },
+};
+
+const generateObjectBannedPrompt: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-prompt',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error prompt ownership belongs to the wrapper top level
+  ai: { prompt: 'duplicate owner' },
+};
+
+const generateObjectBannedMessages: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-messages',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error message ownership belongs to the wrapper top level
+  ai: { messages },
+};
+
+const generateObjectBannedOnFinish: Parameters<typeof LLM.generateObject<{ ok: boolean }>>[0] = {
+  id: 'generate-object-banned-on-finish',
+  model,
+  schema: generateObjectSchema,
+  instructions: validInstructions,
+  messages,
+  // @ts-expect-error onEnd is the only canonical completion callback
+  ai: { onFinish: () => undefined },
+};
+
 void legacySystem;
 void legacyTools;
 void legacyStopWhen;
@@ -376,3 +461,11 @@ void prepareStepRawString;
 void assertCanonicalResult;
 void assertStreamTextMethodResult;
 void assertStreamObjectMethodResult;
+void generateObjectWithAi;
+void generateObjectTopLevelCallEnd;
+void generateObjectBannedOutput;
+void generateObjectBannedInstructions;
+void generateObjectBannedSystem;
+void generateObjectBannedPrompt;
+void generateObjectBannedMessages;
+void generateObjectBannedOnFinish;
