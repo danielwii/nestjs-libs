@@ -109,7 +109,7 @@ async function invoke(
   return result.value;
 }
 
-describe('CALO-SPEC-107 S5.6 actual execution model', () => {
+describe('LLM actual execution model', () => {
   it('T-S5.6-root-1: primary success exposes the bare key through all generation and safe APIs', async () => {
     for (const method of METHODS)
       for (const safe of [false, true]) {

@@ -707,7 +707,7 @@ describe('readLocalTime (tz-d6: the one validate+project+render core)', () => {
   });
 });
 
-describe('CompiledInstructions nominal boundary (CALO-SPEC-113 S5a)', () => {
+describe('CompiledInstructions nominal boundary', () => {
   const samplePrompt = PromptBuilder.from({
     id: 'compiled-boundary-test',
     version: '1.0',

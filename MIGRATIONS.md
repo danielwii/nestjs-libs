@@ -909,28 +909,11 @@ The agent must not modify an embedded Libs checkout in place and then claim the
 consumer migrated. The parent repository's recorded gitlink is the version
 authority.
 
-### Registered-consumer migration baseline
+### Consumer migration checks
 
-Inventory date: 2026-07-23. Counts exclude embedded `libs`, contract checkouts,
-dependencies, generated output, dist, build, and coverage.
-
-| project_id        |             `Oops.NotFound` calls | old factory imports | direct Panic without `oopsCode` |
-| ----------------- | --------------------------------: | ------------------: | ------------------------------: |
-| `calo-server`     | 0 active (1 dated plan reference) |                   0 |                               5 |
-| `calo-agents`     |                                 0 |                   0 |                               0 |
-| `unee`            |                                 2 |                  14 |                               2 |
-| `unee-admin-web`  |                                 0 |                   0 |                               0 |
-| `unee-ai-persona` |                                 0 |                   7 |                               1 |
-| `mcp`             |                                 0 |                   0 |                               0 |
-| `marsgate`        |                                 4 |                   5 |                               1 |
-| `third-party`     |                                 4 |                   5 |                               1 |
-| **Total active**  |                            **10** |              **31** |                          **10** |
-
-This table estimates migration work; it is not a release gate for this Libs
-revision. Re-run the searches against the exact consumer head when that
-consumer advances its gitlink.
-
-Useful zero-reference checks:
+When a consumer repository advances its `libs` gitlink, run these searches
+against that consumer head (excluding embedded `libs`, contract checkouts,
+dependencies, generated output, dist, build, and coverage):
 
 ```sh
 rg "Oops\\.NotFound\\s*\\(" . --glob '!**/libs/**' --glob '!**/contract*/**' --glob '!**/node_modules/**'

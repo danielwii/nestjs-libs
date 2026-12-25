@@ -1033,7 +1033,7 @@ export interface LLMModelRegistry {
   // 'google:gemini-3.1-pro-preview': ModelConfig<'google'>; // 不考虑使用（output ≥ $10/M）
 
   // ==================== Vertex AI (Express Mode) ====================
-  // LIVE 2026-08-15 generateText + Doppler AI_GOOGLE_VERTEX_API_KEY（unee-server/stg）。
+  // LIVE 2026-08-15 generateText（STG Vertex API key 實測）。
   // TESTED disable → reasoning_tokens=0：2.5-flash/lite、3-flash-preview、3.1-flash-lite、3.5-flash/lite、3.6-flash、3.7-flash
   // TESTED thinkingLevel：3-preview 57 / 3.1-lite 58 / 3.5 55 / 3.5-lite 50 / 3.6 59 / 3.7 medium=60 high=107（low=0）
   // 2.5 thinkingLevel=low → 400 thinking_level is not supported（保持缺省 budget）
@@ -1056,7 +1056,7 @@ export interface LLMModelRegistry {
   // 'vertex:gemini-3.1-pro-preview': ModelConfig<'vertex'>; // 不考虑使用（output ≥ $10/M）
 
   // ==================== Vertex AI (project/global mode) ====================
-  // UNTESTED 2026-08-15：Doppler unee-server/stg 无 GOOGLE_VERTEX_PROJECT，未做 live generateText。
+  // UNTESTED 2026-08-15：測試環境無 GOOGLE_VERTEX_PROJECT，未做 live generateText。
   // 不得把上面 Express「可关 thinking」的结论套到这些 key。
   // 3.8-flash：2026-09-17 注册；与 3.6 一样保守 none→low。
   'vertex-global:gemini-2.5-flash': ModelConfig<'vertex-global'>;

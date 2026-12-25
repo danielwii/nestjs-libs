@@ -129,7 +129,7 @@ afterEach(() => {
   resetLLMClients();
 });
 
-describe('LLM CompiledInstructions & prepareStep guards (CALO-SPEC-113 T5)', () => {
+describe('LLM CompiledInstructions & prepareStep guards', () => {
   const schema = z.object({ ok: z.boolean() });
   const perTurn = PromptBuilder.from({
     id: 't5-per-turn',
