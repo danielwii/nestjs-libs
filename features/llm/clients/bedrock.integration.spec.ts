@@ -325,6 +325,7 @@ describe('bedrock client', () => {
     errorMessage?: string;
     causeMessage?: string | null;
     causeCode?: string | null;
+    causeName?: string | null;
     logs: PeerLogRecord[];
   }
 
@@ -425,6 +426,7 @@ describe('bedrock client', () => {
               errorMessage: err?.message,
               causeMessage: err?.cause instanceof Error ? err.cause.message : null,
               causeCode: err?.cause?.code ?? null,
+              causeName: err?.cause instanceof Error ? err.cause.name : null,
               logs,
             }),
         );
@@ -475,6 +477,11 @@ describe('bedrock client', () => {
       expect(failResult.errorMessage).toContain('@aws-sdk/credential-providers');
       expect(failResult.errorMessage).toContain('bun add @aws-sdk/credential-providers');
       expect(failResult.errorMessage).toContain('EKS Pod Identity/IRSA/ECS');
+      expect(
+        failResult.causeCode === 'MODULE_NOT_FOUND' ||
+          failResult.causeCode === 'ERR_MODULE_NOT_FOUND' ||
+          failResult.causeName === 'ResolveMessage',
+      ).toBe(true);
       expect(failResult.logs.some((entry) => entry.message.includes('[bedrock:init]'))).toBe(false);
       const failureLog = failResult.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
       expect(failureLog).toBeDefined();

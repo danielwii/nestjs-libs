@@ -54,7 +54,7 @@ import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
 
-import { hasAwsCredentialChainEnv, isBedrockConfigured } from '../types/bedrock-auth';
+import { isBedrockConfigured, resolveBedrockAuthMode } from '../types/bedrock-auth';
 import { openRouterStrictToolsMiddleware } from './openrouter-strict-tools.middleware';
 import { createVertexFetch } from './vertex.fetch';
 
@@ -389,23 +389,14 @@ export const vertexGlobal = (modelId: string): LanguageModel => getVertexGlobal(
  */
 function getBedrock() {
   if (!_bedrock) {
-    const apiKey = SysEnv.AI_BEDROCK_API_KEY;
-    const hasBearerToken = !!process.env.AWS_BEARER_TOKEN_BEDROCK;
-    const hasSigV4 = !!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY;
-    const hasCredentialChain = hasAwsCredentialChainEnv();
-    if (!apiKey && !hasBearerToken && !hasSigV4 && !hasCredentialChain) {
+    const auth = resolveBedrockAuthMode();
+    if (!auth) {
       throw Oops.Panic.Config(
         `AWS Bedrock credentials are not configured. Set AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or configure an AWS credential chain (EKS Pod Identity/IRSA/ECS via AWS_CONTAINER_CREDENTIALS_FULL_URI, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, or AWS_WEB_IDENTITY_TOKEN_FILE).${bedrockCredentialHint()}`,
       );
     }
+    const apiKey = auth === 'api-key' ? SysEnv.AI_BEDROCK_API_KEY : undefined;
     const region = SysEnv.AI_BEDROCK_REGION ?? process.env.AWS_REGION ?? 'us-east-1';
-    const auth = apiKey
-      ? 'api-key'
-      : hasBearerToken
-        ? 'aws-bearer-token-env'
-        : hasSigV4
-          ? 'aws-sigv4-env'
-          : 'aws-credential-chain';
     const createBedrock = loadBedrockFactory();
     const credentialProvider =
       auth === 'aws-credential-chain' ? loadAwsCredentialProvider()({ clientConfig: { region } }) : undefined;
