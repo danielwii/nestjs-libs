@@ -65,8 +65,9 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { wrapLanguageModel } from 'ai';
 
-// type-only：编译期即被擦除，不会触发运行时模块解析（optional peer 惰性加载见下方 loadBedrockFactory）
+// type-only：编译期即被擦除，不会触发运行时模块解析（optional peer 惰性加载见下方 loadBedrockFactory / loadAwsCredentialProvider）
 import type { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
+import type { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import type { LanguageModel } from 'ai';
 
 // ============================================================================
@@ -90,6 +91,7 @@ let _bedrock: ReturnType<typeof createAmazonBedrock> | null = null;
  * 因此改为首次使用 bedrock 时才经 require(esm) 同步加载（Node ≥22.12 / bun 均支持）。
  */
 let _createAmazonBedrock: typeof createAmazonBedrock | null = null;
+let _fromNodeProviderChain: typeof fromNodeProviderChain | null = null;
 
 function loadBedrockFactory(): typeof createAmazonBedrock {
   if (!_createAmazonBedrock) {
@@ -106,23 +108,47 @@ function loadBedrockFactory(): typeof createAmazonBedrock {
   return _createAmazonBedrock;
 }
 
+/**
+ * `@aws-sdk/credential-providers` 是 optional peer，仅在进入 credential chain 分支時才惰性載入，
+ * 避免 API key / bearer token / 靜態 SigV4 使用者承擔額外依賴解析成本。
+ */
+function loadAwsCredentialProvider(): typeof fromNodeProviderChain {
+  if (!_fromNodeProviderChain) {
+    try {
+      const req = createRequire(import.meta.url);
+      const mod = req('@aws-sdk/credential-providers') as {
+        fromNodeProviderChain: typeof fromNodeProviderChain;
+      };
+      _fromNodeProviderChain = mod.fromNodeProviderChain;
+    } catch {
+      throw Oops.Panic.Config(
+        'bedrock:* with AWS credential chain (EKS Pod Identity/IRSA/ECS) requires the optional peer "@aws-sdk/credential-providers". Install it first (e.g. bun add @aws-sdk/credential-providers).',
+      );
+    }
+  }
+  return _fromNodeProviderChain;
+}
+
 const clientLogger = getAppLogger('features', 'LLM', 'clients');
+
+/**
+ * 單一真理源：判斷目前進程是否配置了 AWS credential chain（EKS Pod Identity / IRSA / ECS）環境變數。
+ * 供 getBedrock() 與 getLLMClientStatus().bedrock.configured 共用，避免雙處條件漂移。
+ */
+function hasAwsCredentialChainEnv(): boolean {
+  return (
+    (process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim().length ?? 0) > 0 ||
+    (process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim().length ?? 0) > 0 ||
+    (process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim().length ?? 0) > 0
+  );
+}
 
 /**
  * Bedrock 凭证缺失时的场景化提示。
  *
- * credential chain（IRSA/ECS instance role、AWS CLI profile）目前未接线
- * （spec 明确 defer：`@aws-sdk/credential-providers` 为额外依赖），
- * 检测到这些环境时给出针对性指引而不是泛泛的“未配置”。
+ * AWS CLI profile（AWS_PROFILE）不自動解析；檢測到時給出導出靜態憑證或改用 API key 的指引。
  */
 function bedrockCredentialHint(): string {
-  if (
-    process.env.AWS_WEB_IDENTITY_TOKEN_FILE ??
-    process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI ??
-    process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI
-  ) {
-    return ' IAM role credentials detected (IRSA/ECS/EC2); credential chain support via @aws-sdk/credential-providers is intentionally not wired yet — use AI_BEDROCK_API_KEY or static SigV4 env keys for now.';
-  }
   if (process.env.AWS_PROFILE) {
     return ' AWS_PROFILE is set but the provider does not resolve CLI profiles; export static credentials (aws configure export-credentials --format env) or set AI_BEDROCK_API_KEY.';
   }
@@ -329,13 +355,13 @@ export const vertexGlobal = (modelId: string): LanguageModel => getVertexGlobal(
 /**
  * 获取 AWS Bedrock 客户端单例
  *
- * 认证优先级（与 @ai-sdk/amazon-bedrock 一致）：
+ * 认证优先级（向下兼容，高优先级胜出）：
  * 1. SysEnv.AI_BEDROCK_API_KEY（Bearer API key）
  * 2. AWS_BEARER_TOKEN_BEDROCK 环境变量（provider 自身 fallback）
  * 3. AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY（SigV4）
+ * 4. AWS credential chain（EKS Pod Identity / IRSA / ECS，经 @aws-sdk/credential-providers 惰性加载）
  *
- * 注意：provider 的 env fallback 只读 process env，不解析 AWS CLI profile；
- * 本地用 `aws configure export-credentials --profile <name> --format env` 导出。
+ * 注意：不解析 AWS CLI profile；本地用 `aws configure export-credentials --profile <name> --format env` 导出。
  *
  * Region 优先级：SysEnv.AI_BEDROCK_REGION > AWS_REGION > us-east-1；
  * `us.*` inference profile（Claude 全系）需美国区域端点。
@@ -345,16 +371,24 @@ function getBedrock() {
     const apiKey = SysEnv.AI_BEDROCK_API_KEY;
     const hasBearerToken = !!process.env.AWS_BEARER_TOKEN_BEDROCK;
     const hasSigV4 = !!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY;
-    if (!apiKey && !hasBearerToken && !hasSigV4) {
+    const hasCredentialChain = hasAwsCredentialChainEnv();
+    if (!apiKey && !hasBearerToken && !hasSigV4 && !hasCredentialChain) {
       throw Oops.Panic.Config(
-        `AWS Bedrock credentials are not configured. Set AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY.${bedrockCredentialHint()}`,
+        `AWS Bedrock credentials are not configured. Set AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or configure an AWS credential chain (EKS Pod Identity/IRSA/ECS via AWS_CONTAINER_CREDENTIALS_FULL_URI, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, or AWS_WEB_IDENTITY_TOKEN_FILE).${bedrockCredentialHint()}`,
       );
     }
     const region = SysEnv.AI_BEDROCK_REGION ?? process.env.AWS_REGION ?? 'us-east-1';
-    const auth = apiKey ? 'api-key' : hasBearerToken ? 'aws-bearer-token-env' : 'aws-sigv4-env';
+    const auth = apiKey
+      ? 'api-key'
+      : hasBearerToken
+        ? 'aws-bearer-token-env'
+        : hasSigV4
+          ? 'aws-sigv4-env'
+          : 'aws-credential-chain';
     clientLogger.info`[bedrock:init] region=${region}, auth=${auth}, baseURL=default`;
     _bedrock = loadBedrockFactory()({
       ...(apiKey ? { apiKey } : {}),
+      ...(auth === 'aws-credential-chain' ? { credentialProvider: loadAwsCredentialProvider()() } : {}),
       region,
       fetch: ApiFetcher.fetch,
     });
@@ -409,7 +443,8 @@ export function getLLMClientStatus() {
       configured:
         !!SysEnv.AI_BEDROCK_API_KEY ||
         !!process.env.AWS_BEARER_TOKEN_BEDROCK ||
-        (!!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY),
+        (!!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY) ||
+        hasAwsCredentialChainEnv(),
       initialized: !!_bedrock,
     },
 
@@ -430,6 +465,7 @@ export function resetLLMClients() {
   _vertexGlobal = null;
   _openai = null;
   _bedrock = null;
+  _fromNodeProviderChain = null;
 }
 
 // ============================================================================

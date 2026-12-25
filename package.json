@@ -42,6 +42,7 @@
     "@ai-sdk/otel": "^1.0.70",
     "@ai-sdk/provider": "^4.0.4",
     "@ai-sdk/provider-utils": "^5.0.16",
+    "@aws-sdk/credential-providers": "^3.0.0",
     "@langfuse/otel": "^6.2.0",
     "@logtape/logtape": "^2.0.5",
     "@nestjs/common": "^12.0.0",
@@ -97,6 +98,9 @@
       "optional": true
     },
     "@ai-sdk/provider-utils": {
+      "optional": true
+    },
+    "@aws-sdk/credential-providers": {
       "optional": true
     },
     "@langfuse/otel": {
@@ -186,6 +190,7 @@
     "@ai-sdk/otel": "^1.0.198",
     "@ai-sdk/provider": "^4.0.41",
     "@ai-sdk/provider-utils": "^5.0.93",
+    "@aws-sdk/credential-providers": "^3.1197.0",
     "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
     "@ianvs/prettier-plugin-sort-imports": "^4.7.1",

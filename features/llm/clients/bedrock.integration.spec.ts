@@ -15,7 +15,7 @@ import { ApiFetcher } from '@app/utils/fetch';
 import { registerModel } from '../types/model.types';
 import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
-import { resetLLMClients } from './llm.clients';
+import { getLLMClientStatus, resetLLMClients } from './llm.clients';
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
@@ -36,11 +36,16 @@ const AWS_ENV_KEYS = [
   'AWS_BEARER_TOKEN_BEDROCK',
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
   'AWS_REGION',
   'AWS_PROFILE',
+  'AWS_SHARED_CREDENTIALS_FILE',
+  'AWS_CONFIG_FILE',
   'AWS_WEB_IDENTITY_TOKEN_FILE',
   'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
   'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+  'AWS_CONTAINER_AUTHORIZATION_TOKEN',
+  'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE',
 ] as const;
 let savedAwsEnv: Record<string, string | undefined> = {};
 let savedBedrockApiKey: string | undefined;
@@ -123,10 +128,10 @@ describe('bedrock client', () => {
     expect(languageModel.modelId).toBe('us.anthropic.claude-haiku-4-5-20251001-v1:0');
   });
 
-  it('M6: LLM.model() fails fast with actionable error when no credentials exist', () => {
+  it('M6: error lists all four supported auth modes including credential chain when unset', () => {
     delete sysEnvMut.AI_BEDROCK_API_KEY;
     expect(() => LLM.model('bedrock:claude-haiku-4.5')).toThrow(
-      /AI_BEDROCK_API_KEY.*AWS_BEARER_TOKEN_BEDROCK.*AWS_ACCESS_KEY_ID/s,
+      /AI_BEDROCK_API_KEY.*AWS_BEARER_TOKEN_BEDROCK.*AWS_ACCESS_KEY_ID.*credential chain.*EKS Pod Identity\/IRSA\/ECS/s,
     );
   });
 
@@ -136,10 +141,214 @@ describe('bedrock client', () => {
     expect(() => LLM.model('bedrock:claude-haiku-4.5')).toThrow(/AWS_PROFILE.*export static credentials/s);
   });
 
-  it('M6: error names deferred credential chain when IRSA env is detected', () => {
+  it('M6/chain: EKS Pod Identity endpoint credentials are fetched via fromNodeProviderChain and used for SigV4 signing', async () => {
     delete sysEnvMut.AI_BEDROCK_API_KEY;
-    process.env.AWS_WEB_IDENTITY_TOKEN_FILE = '/var/run/secrets/eks.amazonaws.com/serviceaccount/token';
-    expect(() => LLM.model('bedrock:claude-haiku-4.5')).toThrow(/IAM role credentials detected.*not wired yet/s);
+    const mockAccessKeyId = 'ASIAPODIDENTITYTEST';
+    const mockSecretAccessKey = 'mock-pod-identity-secret-key';
+    const mockSessionToken = 'mock-pod-identity-session-token';
+    const mockAuthToken = 'test-pod-identity-auth-token';
+    const credentialRequests: Array<{ path: string; authorization: string | null }> = [];
+
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        credentialRequests.push({
+          path: new URL(req.url).pathname,
+          authorization: req.headers.get('authorization'),
+        });
+        return Response.json({
+          AccessKeyId: mockAccessKeyId,
+          SecretAccessKey: mockSecretAccessKey,
+          Token: mockSessionToken,
+          Expiration: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        });
+      },
+    });
+
+    try {
+      // Isolate local ~/.aws/{credentials,config} because fromNodeProviderChain runs fromIni() before remoteProvider().
+      process.env.AWS_SHARED_CREDENTIALS_FILE = '/nonexistent/aws/credentials';
+      process.env.AWS_CONFIG_FILE = '/nonexistent/aws/config';
+      process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = `http://127.0.0.1:${server.port}/v1/credentials`;
+      process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN = mockAuthToken;
+
+      await callIgnoringError(() =>
+        LLM.generateText({
+          id: 'bedrock-pod-identity',
+          model: 'bedrock:claude-haiku-4.5',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          maxRetries: 0,
+        }),
+      );
+
+      expect(credentialRequests.length).toBeGreaterThanOrEqual(1);
+      expect(credentialRequests[0]!.path).toBe('/v1/credentials');
+      expect(credentialRequests[0]!.authorization).toBe(mockAuthToken);
+
+      expect(capturedRequests.length).toBeGreaterThanOrEqual(1);
+      const authorization = capturedRequests[0]!.headers.get('authorization') ?? '';
+      expect(authorization).toContain('AWS4-HMAC-SHA256');
+      expect(authorization).toContain(mockAccessKeyId);
+      expect(capturedRequests[0]!.headers.get('x-amz-security-token')).toBe(mockSessionToken);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it('M6/chain: higher-priority credentials override EKS Pod Identity without hitting the credential endpoint', async () => {
+    let credentialHits = 0;
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch() {
+        credentialHits += 1;
+        return Response.json({
+          AccessKeyId: 'SHOULD_NOT_BE_USED',
+          SecretAccessKey: 'should-not-be-used',
+          Token: 'should-not-be-used',
+          Expiration: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        });
+      },
+    });
+
+    try {
+      process.env.AWS_SHARED_CREDENTIALS_FILE = '/nonexistent/aws/credentials';
+      process.env.AWS_CONFIG_FILE = '/nonexistent/aws/config';
+      const uri = `http://127.0.0.1:${server.port}/v1/credentials`;
+      const cases = [
+        {
+          name: 'AI_BEDROCK_API_KEY',
+          setup: () => {
+            sysEnvMut.AI_BEDROCK_API_KEY = 'override-api-key';
+          },
+          assertHeader: (headers: Headers) => expect(headers.get('authorization')).toBe('Bearer override-api-key'),
+        },
+        {
+          name: 'AWS_BEARER_TOKEN_BEDROCK',
+          setup: () => {
+            delete sysEnvMut.AI_BEDROCK_API_KEY;
+            process.env.AWS_BEARER_TOKEN_BEDROCK = 'override-bearer-token';
+          },
+          assertHeader: (headers: Headers) => expect(headers.get('authorization')).toBe('Bearer override-bearer-token'),
+        },
+        {
+          name: 'static SigV4',
+          setup: () => {
+            delete sysEnvMut.AI_BEDROCK_API_KEY;
+            delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+            process.env.AWS_ACCESS_KEY_ID = 'STATICAKIDOVERRIDE';
+            process.env.AWS_SECRET_ACCESS_KEY = 'static-secret-override';
+          },
+          assertHeader: (headers: Headers) => {
+            const auth = headers.get('authorization') ?? '';
+            expect(auth).toContain('AWS4-HMAC-SHA256');
+            expect(auth).toContain('STATICAKIDOVERRIDE');
+          },
+        },
+      ];
+
+      for (const testCase of cases) {
+        capturedRequests = [];
+        resetLLMClients();
+        process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = uri;
+        process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN = 'unused-token';
+        testCase.setup();
+
+        await callIgnoringError(() =>
+          LLM.generateText({
+            id: `bedrock-precedence-${testCase.name}`,
+            model: 'bedrock:claude-haiku-4.5',
+            instructions: TEST_INSTRUCTIONS,
+            messages: SIMPLE_MESSAGE,
+            maxRetries: 0,
+          }),
+        );
+
+        expect(capturedRequests.length).toBeGreaterThanOrEqual(1);
+        testCase.assertHeader(capturedRequests[0]!.headers);
+        expect(credentialHits).toBe(0);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it('M6/chain: getLLMClientStatus().bedrock.configured reflects credential chain env boundaries', () => {
+    delete sysEnvMut.AI_BEDROCK_API_KEY;
+    expect(getLLMClientStatus().bedrock.configured).toBe(false);
+
+    const chainCases: ReadonlyArray<readonly [(typeof AWS_ENV_KEYS)[number], string]> = [
+      ['AWS_CONTAINER_CREDENTIALS_FULL_URI', 'http://127.0.0.1:80/v1/credentials'],
+      ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', '/v2/credentials/abc'],
+      ['AWS_WEB_IDENTITY_TOKEN_FILE', '/var/run/secrets/eks.amazonaws.com/serviceaccount/token'],
+    ];
+
+    for (const [key, validValue] of chainCases) {
+      process.env[key] = validValue;
+      expect(getLLMClientStatus().bedrock.configured).toBe(true);
+
+      process.env[key] = '';
+      expect(getLLMClientStatus().bedrock.configured).toBe(false);
+
+      process.env[key] = '   ';
+      expect(getLLMClientStatus().bedrock.configured).toBe(false);
+
+      delete process.env[key];
+      expect(getLLMClientStatus().bedrock.configured).toBe(false);
+    }
+  });
+
+  it('M6/chain: missing @aws-sdk/credential-providers fails fast with Oops.Panic.Config and install hint (and is not loaded for api-key)', async () => {
+    const script = `
+      import { mock } from 'bun:test';
+      mock.module('@aws-sdk/credential-providers', () => {
+        const err = new Error("Cannot find module '@aws-sdk/credential-providers'");
+        err.code = 'MODULE_NOT_FOUND';
+        throw err;
+      });
+      const { SysEnv } = await import(${JSON.stringify(new URL('../../../env/src/index.ts', import.meta.url).pathname)});
+      const { getBedrockProvider, resetLLMClients } = await import(${JSON.stringify(new URL('./llm.clients.ts', import.meta.url).pathname)});
+      resetLLMClients();
+      // High-priority api-key must bypass the optional peer even when container URI is set.
+      SysEnv.AI_BEDROCK_API_KEY = 'override-key';
+      const bypassed = getBedrockProvider();
+      if (!bypassed) process.exit(3);
+      delete SysEnv.AI_BEDROCK_API_KEY;
+      resetLLMClients();
+      try {
+        getBedrockProvider();
+        process.exit(2);
+      } catch (err) {
+        console.log(JSON.stringify({ name: err?.name, message: err?.message, oopsCode: err?.oopsCode ?? null }));
+        process.exit(0);
+      }
+    `;
+    const proc = Bun.spawn([process.execPath, '-e', script], {
+      env: {
+        ...process.env,
+        AI_BEDROCK_API_KEY: '',
+        AWS_BEARER_TOKEN_BEDROCK: '',
+        AWS_ACCESS_KEY_ID: '',
+        AWS_SECRET_ACCESS_KEY: '',
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, `stderr: ${stderr}`).toBe(0);
+    const result = JSON.parse(stdout.trim()) as { name?: string; message?: string; oopsCode?: string | null };
+    expect(result.name).toBe('Panic');
+    expect(result.oopsCode).toBe('GN11');
+    expect(result.message).toContain('@aws-sdk/credential-providers');
+    expect(result.message).toContain('bun add @aws-sdk/credential-providers');
+    expect(result.message).toContain('EKS Pod Identity/IRSA/ECS');
   });
 
   it('M6/S2: SigV4 env credentials alone are accepted and used for signing', async () => {
