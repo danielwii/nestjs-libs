@@ -25,6 +25,8 @@
 import { getLLMModelFields, SysEnv } from '@app/env';
 import { getAppLogger } from '@app/utils/app-logger';
 
+import { isBedrockConfigured } from './bedrock-auth';
+
 /**
  * Vertex 特有概念，通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递。
  * `vertex-global:*` 是与 Google 官方 Priority/Flex PayGo URL 完全一致的路径；
@@ -2309,12 +2311,9 @@ const providerConfigRequirements: Partial<Record<string, ProviderConfigRequireme
     configured: () => !!SysEnv.GOOGLE_VERTEX_PROJECT,
   },
   bedrock: {
-    // 认证优先级：AI_BEDROCK_API_KEY > AWS_BEARER_TOKEN_BEDROCK > SigV4 静态凭证（与 @ai-sdk/amazon-bedrock 一致）
+    // 认证优先级：AI_BEDROCK_API_KEY > AWS_BEARER_TOKEN_BEDROCK > SigV4 静态凭证 > AWS credential chain（EKS Pod Identity / IRSA / ECS；单独设 AWS_PROFILE 不触发链，启用后 SDK 走含 fromIni() 的默认链）
     envVar: 'AI_BEDROCK_API_KEY',
-    configured: () =>
-      !!SysEnv.AI_BEDROCK_API_KEY ||
-      !!process.env.AWS_BEARER_TOKEN_BEDROCK ||
-      (!!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY),
+    configured: isBedrockConfigured,
   },
   openai: {
     envVar: 'AI_OPENAI_API_KEY',

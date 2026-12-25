@@ -54,6 +54,7 @@ import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { hasAwsCredentialChainEnv, isBedrockConfigured } from '../types/bedrock-auth';
 import { openRouterStrictToolsMiddleware } from './openrouter-strict-tools.middleware';
 import { createVertexFetch } from './vertex.fetch';
 
@@ -90,88 +91,86 @@ let _bedrock: ReturnType<typeof createAmazonBedrock> | null = null;
  * 静态 import 会让未安装该包的既有使用者在加载本模块时就 ERR_MODULE_NOT_FOUND，
  * 因此改为首次使用 bedrock 时才经 require(esm) 同步加载（Node ≥22.12 / bun 均支持）。
  */
-let _createAmazonBedrock: typeof createAmazonBedrock | null = null;
-let _fromNodeProviderChain: typeof fromNodeProviderChain | null = null;
-
 const clientLogger = getAppLogger('features', 'LLM', 'clients');
 
 function describeLoadError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function isMissingPackageError(err: unknown, pkgName: string): boolean {
-  if (!(err instanceof Error)) return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
-    return err.message.includes(pkgName);
-  }
-  return err.name === 'ResolveMessage' && err.message.includes(pkgName);
-}
-
+/**
+ * Loads a function export from an optional peer dependency using native module resolution:
+ * - Phase 1 (`req.resolve`): package itself is absent -> `missing: true` with install hint.
+ * - Phase 2 (`req` + `typeof !== 'function'`): package exists but failed to load (e.g. broken entry,
+ *   missing transitive dependency, or wrong export shape) -> `missing: false`, never suggests `bun add`.
+ *
+ * Relies on the native Node/Bun module cache plus `_bedrock` singleton (no duplicate factory cache).
+ */
 function loadOptionalPeerExport<T>(pkgName: string, exportName: string, missingMessage: string, label: string): T {
+  const req = createRequire(import.meta.url);
+  let resolvedPath: string;
   try {
-    const req = createRequire(import.meta.url);
-    const mod = req(pkgName) as Record<string, unknown>;
+    resolvedPath = req.resolve(pkgName);
+  } catch (err) {
+    const errorDesc = describeLoadError(err);
+    clientLogger.error('[bedrock:peer-load-failed] Failed to resolve optional peer {pkg}', {
+      pkg: pkgName,
+      missing: true,
+      error: errorDesc,
+    });
+    throw Oops.Panic.Config(missingMessage, { cause: err });
+  }
+
+  try {
+    const mod = req(resolvedPath) as Record<string, unknown>;
     const value = mod[exportName];
-    if (value === undefined) {
-      throw new Error(`Export "${exportName}" was not found in "${pkgName}".`);
+    if (typeof value !== 'function') {
+      throw new TypeError(
+        `Export "${exportName}" from "${pkgName}" must be a function, got ${value === null ? 'null' : typeof value}.`,
+      );
     }
     return value as T;
   } catch (err) {
     const errorDesc = describeLoadError(err);
-    const missing = isMissingPackageError(err, pkgName);
-    clientLogger.error`[bedrock:peer-load-failed] pkg=${pkgName}, missing=${missing}, error=${errorDesc}`;
-    if (missing) {
-      throw Oops.Panic.Config(missingMessage, { cause: err });
-    }
+    clientLogger.error('[bedrock:peer-load-failed] Failed to load optional peer {pkg}', {
+      pkg: pkgName,
+      missing: false,
+      error: errorDesc,
+    });
     throw Oops.Panic.Config(`${label} failed to load optional peer "${pkgName}": ${errorDesc}`, { cause: err });
   }
 }
 
 function loadBedrockFactory(): typeof createAmazonBedrock {
-  _createAmazonBedrock ??= loadOptionalPeerExport<typeof createAmazonBedrock>(
+  return loadOptionalPeerExport<typeof createAmazonBedrock>(
     '@ai-sdk/amazon-bedrock',
     'createAmazonBedrock',
     'bedrock:* models require the optional peer "@ai-sdk/amazon-bedrock". Install it first (e.g. bun add @ai-sdk/amazon-bedrock).',
     'bedrock:* models',
   );
-  return _createAmazonBedrock;
 }
 
 /**
- * `@aws-sdk/credential-providers` 是 optional peer，仅在进入 credential chain 分支时才惰性加载，
- * 避免 API key / bearer token / 静态 SigV4 使用者承担额外依赖解析成本。
+ * `@aws-sdk/credential-providers` is an optional peer loaded lazily only when entering the
+ * credential chain branch, so API key / bearer token / static SigV4 users never resolve it.
  */
 function loadAwsCredentialProvider(): typeof fromNodeProviderChain {
-  _fromNodeProviderChain ??= loadOptionalPeerExport<typeof fromNodeProviderChain>(
+  return loadOptionalPeerExport<typeof fromNodeProviderChain>(
     '@aws-sdk/credential-providers',
     'fromNodeProviderChain',
     'bedrock:* with AWS credential chain (EKS Pod Identity/IRSA/ECS) requires the optional peer "@aws-sdk/credential-providers". Install it first (e.g. bun add @aws-sdk/credential-providers).',
     'bedrock:* with AWS credential chain',
-  );
-  return _fromNodeProviderChain;
-}
-
-/**
- * 單一真理源：判斷目前進程是否配置了 AWS credential chain（EKS Pod Identity / IRSA / ECS）環境變數。
- * 供 getBedrock() 與 getLLMClientStatus().bedrock.configured 共用，避免雙處條件漂移。
- */
-function hasAwsCredentialChainEnv(): boolean {
-  return (
-    (process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim().length ?? 0) > 0 ||
-    (process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim().length ?? 0) > 0 ||
-    (process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim().length ?? 0) > 0
   );
 }
 
 /**
  * Bedrock 凭证缺失时的场景化提示。
  *
- * AWS CLI profile（AWS_PROFILE）不自動解析；檢測到時給出導出靜態憑證或改用 API key 的指引。
+ * 单独设置 AWS_PROFILE 不会触发 credential chain；只有在同时设置了 credential chain
+ * 环境变量（启用 fromNodeProviderChain）时，AWS SDK 才会按标准链顺序包含 fromIni()。
  */
 function bedrockCredentialHint(): string {
   if (process.env.AWS_PROFILE) {
-    return ' AWS_PROFILE is set but the provider does not resolve CLI profiles; export static credentials (aws configure export-credentials --format env) or set AI_BEDROCK_API_KEY.';
+    return ' AWS_PROFILE alone does not trigger the credential chain; export static credentials (aws configure export-credentials --format env), set AI_BEDROCK_API_KEY, or configure a credential chain env var.';
   }
   return '';
 }
@@ -382,7 +381,8 @@ export const vertexGlobal = (modelId: string): LanguageModel => getVertexGlobal(
  * 3. AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY（SigV4）
  * 4. AWS credential chain（EKS Pod Identity / IRSA / ECS，经 @aws-sdk/credential-providers 惰性加载）
  *
- * 注意：不解析 AWS CLI profile；本地用 `aws configure export-credentials --profile <name> --format env` 导出。
+ * 注意：单独设置 AWS_PROFILE 不会触发 credential chain；一旦通过上述环境变量启用
+ * fromNodeProviderChain，AWS SDK 会按标准默认链顺序执行（含 fromIni()）。
  *
  * Region 优先级：SysEnv.AI_BEDROCK_REGION > AWS_REGION > us-east-1；
  * `us.*` inference profile（Claude 全系）需美国区域端点。
@@ -464,11 +464,7 @@ export function getLLMClientStatus() {
       initialized: !!_vertexGlobal,
     },
     bedrock: {
-      configured:
-        !!SysEnv.AI_BEDROCK_API_KEY ||
-        !!process.env.AWS_BEARER_TOKEN_BEDROCK ||
-        (!!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY) ||
-        hasAwsCredentialChainEnv(),
+      configured: isBedrockConfigured(),
       initialized: !!_bedrock,
     },
 
@@ -489,7 +485,6 @@ export function resetLLMClients() {
   _vertexGlobal = null;
   _openai = null;
   _bedrock = null;
-  _fromNodeProviderChain = null;
 }
 
 // ============================================================================

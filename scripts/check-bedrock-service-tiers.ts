@@ -10,8 +10,8 @@
  *   bun run check:bedrock-tiers flex         # 只探测 flex
  *   bun run check:bedrock-tiers flex,priority
  *
- * 凭证:AI_BEDROCK_API_KEY,或 AWS_BEARER_TOKEN_BEDROCK,
- * 或 `aws configure export-credentials --profile <name> --format env` 导出的 SigV4 变量。
+ * 凭证:AI_BEDROCK_API_KEY > AWS_BEARER_TOKEN_BEDROCK > SigV4 静态凭证 > AWS credential chain
+ * (EKS Pod Identity / IRSA / ECS;单独设 AWS_PROFILE 不触发链,启用后 SDK 会走含 fromIni() 的默认链)。
  */
 
 import 'reflect-metadata';
