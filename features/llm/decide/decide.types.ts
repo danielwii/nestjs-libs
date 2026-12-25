@@ -281,7 +281,7 @@ export interface DecideParams<
   readonly timeout?: number;
   /**
    * Provider-specific options.
-   * Note: `maxRetries` is intentionally omitted (Owner decision #4b843150, aligned with
+   * Note: `maxRetries` is intentionally omitted (aligned with
    * `LLM.embedding` / `LLM.systemOne`): System-1 hot-path gates fail fast via `LLM.safeDecide`
    * rather than inflating turn tail latency with retry loops.
    */

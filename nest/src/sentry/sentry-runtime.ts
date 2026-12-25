@@ -412,7 +412,7 @@ export async function flushSentry(timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS): Promise
         .then((ok) => ({ flushed: ok, timedOut: false }))
         .catch(() => ({ flushed: false, timedOut: false })),
       new Promise<SentryFlushResult>((resolve) => {
-        // Keep timer ref'd (#24cfb3fb): shutdown Phase 5 has stopped servers already,
+        // Keep timer ref'd: shutdown Phase 5 has stopped servers already,
         // so unref'ing lets Bun exit early with code 0 instead of preserving exit code 42.
         timer = setTimeout(() => {
           resolve({ flushed: false, timedOut: true });
