@@ -75,7 +75,7 @@ function box(instructions: string): BoxQuestion {
 /**
  * Non-enumerable brand symbol attached to parts constructed via `D.text`, `D.image`,
  * `D.pdf`, `D.audio`, `D.video`, and `D.fileUri` so `isDecisionInputPartArray`
- * unambiguously distinguishes multimodal parts from domain JSON arrays (`#00597d6e`).
+ * unambiguously distinguishes multimodal parts from domain JSON arrays.
  */
 export const DECISION_PART_BRAND: unique symbol = Symbol.for('@danielwii/libs/decide.part');
 
