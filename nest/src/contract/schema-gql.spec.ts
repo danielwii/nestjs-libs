@@ -4,12 +4,15 @@ import { NestFactory } from '@nestjs/core';
 import {
   Args,
   ArgsType,
+  Field,
   GraphQLSchemaBuilderModule,
   GraphQLSchemaFactory,
   InputType,
   Mutation,
+  ObjectType,
   Query,
   registerEnumType,
+  ResolveField,
   Resolver,
   TypeMetadataStorage,
 } from '@nestjs/graphql';
@@ -427,6 +430,111 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       } finally {
         cleanupInvalidTargets(HijackedNameInput, BadHijackResolver);
         await app.close();
+      }
+    });
+
+    it('前一個 Schema 含繼承 Resolver 後再建立新 Schema，仍應正確提升新 createSchemaInputType／createSchemaArgsType 與 @ResolveField 參數', async () => {
+      @Resolver({ isAbstract: true })
+      class BaseGreetingResolver {
+        @Query(() => String)
+        baseHello(): string {
+          return 'hello';
+        }
+      }
+
+      @Resolver()
+      class ChildGreetingResolver extends BaseGreetingResolver {
+        @Query(() => String)
+        childHello(): string {
+          return 'world';
+        }
+      }
+
+      const app1 = await NestFactory.createApplicationContext(GraphQLSchemaBuilderModule, { logger: false });
+      try {
+        const factory1 = app1.get(GraphQLSchemaFactory);
+        const schema1 = await factory1.create([ChildGreetingResolver]);
+        expect(printSchema(schema1)).toContain('baseHello: String!');
+      } finally {
+        await app1.close();
+      }
+
+      const FollowUpInputSchema = z.object({ reason: z.string() });
+      const FieldFilterSchema = z.object({ prefix: z.string().optional() });
+      const FollowUpArgsSchema = z.object({ dryRun: z.boolean().optional() });
+
+      class FollowUpInput extends createSchemaInputType(FollowUpInputSchema, 'FollowUpInput') {}
+      class FieldFilterInput extends createSchemaInputType(FieldFilterSchema, 'FieldFilterInput') {}
+      class FollowUpArgs extends createSchemaArgsType(FollowUpArgsSchema) {}
+
+      @ObjectType()
+      class FollowUpItem {
+        @Field(() => String)
+        id!: string;
+      }
+
+      @Resolver(() => FollowUpItem)
+      class FollowUpItemResolver {
+        @Query(() => FollowUpItem)
+        followUpItem(@Args('input') input: FollowUpInput, @Args() args: FollowUpArgs): FollowUpItem {
+          return { id: `${input.reason}:${String(args.dryRun ?? false)}` };
+        }
+
+        @ResolveField(() => String)
+        label(@Args('filter') filter: FieldFilterInput): string {
+          return filter.prefix ?? '';
+        }
+      }
+
+      const app2 = await NestFactory.createApplicationContext(GraphQLSchemaBuilderModule, { logger: false });
+      try {
+        const factory2 = app2.get(GraphQLSchemaFactory);
+        const schema2 = await factory2.create([FollowUpItemResolver]);
+        const sdl2 = printSchema(schema2);
+
+        expect(sdl2).toContain('followUpItem(input: FollowUpInput!, dryRun: Boolean): FollowUpItem!');
+        expect(sdl2).toContain('label(filter: FieldFilterInput!): String!');
+        expect(sdl2).toContain('input FollowUpInput {');
+        expect(sdl2).toContain('input FieldFilterInput {');
+      } finally {
+        const storage = TypeMetadataStorage as unknown as {
+          queries?: Array<{ target: object }>;
+          fieldResolvers?: Array<{ target: object }>;
+          metadataByTargetCollection?: {
+            storageMap?: Map<object, unknown>;
+            all?: {
+              inputType?: Array<{ target: object }>;
+              argumentType?: Array<{ target: object }>;
+              objectType?: Array<{ target: object }>;
+              resolver?: Array<{ target: object }>;
+            };
+          };
+        };
+        const targetSet = new Set<object>([
+          BaseGreetingResolver,
+          ChildGreetingResolver,
+          FollowUpInput,
+          FieldFilterInput,
+          FollowUpArgs,
+          FollowUpItem,
+          FollowUpItemResolver,
+        ]);
+        if (storage.queries) {
+          storage.queries = storage.queries.filter((q) => !targetSet.has(q.target));
+        }
+        if (storage.fieldResolvers) {
+          storage.fieldResolvers = storage.fieldResolvers.filter((f) => !targetSet.has(f.target));
+        }
+        const all = storage.metadataByTargetCollection?.all;
+        for (const list of [all?.inputType, all?.argumentType, all?.objectType, all?.resolver]) {
+          if (list) {
+            list.splice(0, list.length, ...list.filter((entry) => !targetSet.has(entry.target)));
+          }
+        }
+        for (const t of targetSet) {
+          storage.metadataByTargetCollection?.storageMap?.delete(t);
+        }
+        await app2.close();
       }
     });
 

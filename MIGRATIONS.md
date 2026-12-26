@@ -1,5 +1,16 @@
 # Migrations
 
+## `@nestjs/graphql` 14.3+ is supported again
+
+The `<14.3.0` hold on `@nestjs/graphql` is lifted (`peerDependencies` is back to `^14.0.0`). `createSchemaInputType` and
+`createSchemaArgsType` previously scanned resolver operations through `TypeMetadataStorage.getQueriesMetadata()` /
+`getMutationsMetadata()` / `getSubscriptionsMetadata()`, which return the cached `compiledResolvers` snapshot from the previous
+`TypeMetadataStorage.compile()` call. Starting in `@nestjs/graphql@14.3.0`, that snapshot is always a fresh array copy rather than an
+alias of the live metadata array, so schemas built after an earlier compilation missed newly registered resolvers (this also affected
+14.2.x whenever an earlier schema included an extended resolver). The factory now reads live parameter registrations directly from
+`metadataByTargetCollection.storageMap`, covering `@Query`, `@Mutation`, `@Subscription`, and `@ResolveField` across repeated schema
+builds on both 14.2.x and 14.3.x.
+
 ## `@LocalOnly()` no longer trusts `X-Forwarded-For`
 
 The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now
