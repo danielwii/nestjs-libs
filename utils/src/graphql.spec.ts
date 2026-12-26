@@ -3,6 +3,9 @@ import { Oops } from '@app/nest/exceptions/oops';
 import { CursoredRequestInput, cursoredRequestSchema, CursorUtils } from './graphql';
 
 import { describe, expect, it } from 'bun:test';
+import { z } from 'zod';
+
+import type { CursoredRequestShape } from './graphql';
 
 function captureThrown(run: () => unknown): unknown {
   try {
@@ -38,10 +41,44 @@ describe('CursoredRequestInput', () => {
     const parsedDefault = cursoredRequestSchema.parse({});
     expect(parsedDefault.first).toBe(20);
     expect(parsedDefault.after).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(parsedDefault, 'after')).toBe(false);
 
     const parsedCustom = cursoredRequestSchema.parse({ first: 50, after: 'cursor-token' });
     expect(parsedCustom.first).toBe(50);
     expect(parsedCustom.after).toBe('cursor-token');
+
+    const parsedNumericAfter = cursoredRequestSchema.parse({ first: 50, after: 123 });
+    expect(parsedNumericAfter).toEqual({ first: 50, after: 123 });
+
+    // Type-level invariant: after stays optional and input accepts null without widening to unknown
+    const shapeOnlyFirst: CursoredRequestShape = { first: 20 };
+    expect(shapeOnlyFirst).toEqual({ first: 20 });
+    const nullInput: z.input<typeof cursoredRequestSchema> = { first: null, after: null };
+    expect(cursoredRequestSchema.parse(nullInput)).toEqual({ first: 20, after: undefined });
+  });
+
+  it('normalizes null pagination fields to match nullable GraphQL SDL and keeps validation constraints', () => {
+    expect(cursoredRequestSchema.parse({ after: null })).toEqual({ first: 20, after: undefined });
+    expect(cursoredRequestSchema.parse({ first: null })).toEqual({ first: 20 });
+    expect(cursoredRequestSchema.parse({ first: null, after: null })).toEqual({ first: 20, after: undefined });
+
+    const extended = cursoredRequestSchema.extend({ keyword: z.string() });
+    expect(extended.parse({ keyword: 'abc', first: null, after: null })).toEqual({
+      keyword: 'abc',
+      first: 20,
+      after: undefined,
+    });
+
+    for (const invalid of [
+      { first: 0 },
+      { first: -5 },
+      { first: 1.5 },
+      { first: '20' },
+      { after: true },
+      { after: {} },
+    ]) {
+      expect(cursoredRequestSchema.safeParse(invalid).success).toBe(false);
+    }
   });
 
   it('keeps base input free of prototype-inherited static schema pollution', () => {
