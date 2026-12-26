@@ -429,23 +429,24 @@ function registerSubclassAutoPromotion(
   const syncedInputTargets = new Set<Type<unknown>>();
 
   const runPromotionPass = () => {
-    const allOperations = [
-      ...TypeMetadataStorage.getQueriesMetadata(),
-      ...TypeMetadataStorage.getMutationsMetadata(),
-      ...TypeMetadataStorage.getSubscriptionsMetadata(),
-    ];
-
     const collection = (
       TypeMetadataStorage as unknown as {
         metadataByTargetCollection?: {
+          storageMap?: Map<
+            object,
+            {
+              params?: { getAll: () => Array<{ kind?: string; typeFn?: () => unknown }> };
+              fields?: { getAll: () => Array<{ typeFn?: () => unknown }> };
+            }
+          >;
           get: (target: object) => {
-            params: { getByName: (methodName: string) => Array<{ kind?: string; typeFn?: () => unknown }> };
+            fields?: { getAll: () => Array<{ typeFn?: () => unknown }> };
           };
         };
       }
     ).metadataByTargetCollection;
 
-    if (!collection) return;
+    if (!collection?.storageMap) return;
 
     const promoteTarget = (candidate: unknown) => {
       if (
@@ -501,8 +502,11 @@ function registerSubclassAutoPromotion(
       }
     };
 
-    for (const op of allOperations) {
-      const params = collection.get(op.target).params.getByName(op.methodName);
+    // 直接讀取 metadataByTargetCollection.storageMap 中各目標的即時 params（涵蓋 Query / Mutation / Subscription / ResolveField），
+    // 不經由 getQueriesMetadata() 等 getter，避免讀到前一次 TypeMetadataStorage.compile() 留下的 compiledResolvers 舊快照。
+    for (const targetMeta of collection.storageMap.values()) {
+      const params = targetMeta.params?.getAll();
+      if (!params) continue;
       for (const param of params) {
         const rawType = param.typeFn?.();
         const candidate = Array.isArray(rawType) ? rawType[0] : rawType;
@@ -514,11 +518,7 @@ function registerSubclassAutoPromotion(
       if (inputMeta.target !== hostClass) {
         promoteTarget(inputMeta.target);
       }
-      const fields = (
-        collection.get(inputMeta.target) as unknown as {
-          fields?: { getAll: () => Array<{ typeFn?: () => unknown }> };
-        }
-      ).fields?.getAll();
+      const fields = collection.get(inputMeta.target).fields?.getAll();
       if (!fields) continue;
       for (const field of fields) {
         const rawType = field.typeFn?.();
