@@ -149,7 +149,11 @@ export function buildOpenRouterRequest(spec: string): OpenRouterRequest {
   const effort = resolveThinkingForModel(key, thinking ?? 'none').thinking;
   // One request carries one reasoning setting, so a fallback that rejects it would never answer
   const unusable = fallbackModels.find((k) => resolveThinkingForModel(k, effort).thinking !== effort);
-  if (unusable) throw new Error(`Fallback "${unusable}" in "${spec}" does not accept reason=${effort}`);
+  if (unusable) {
+    throw new Error(
+      `Fallback "${unusable}" in "${spec}" does not accept reason=${effort}; specify reason=low explicitly`,
+    );
+  }
   return applyOpenRouterDeny({
     model: getModelId(key),
     ...(fallbackModels.length > 0 ? { models: keys.map((candidate) => getModelId(candidate)) } : {}),

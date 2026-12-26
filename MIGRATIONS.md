@@ -66,7 +66,8 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
   config table. A call at run time still skips it.
 - **New `buildOpenRouterRequest(spec)`** (`@app/features/llm/clients/openrouter-request`) for a service that calls OpenRouter without the AI
   SDK: it returns `model`, `models`, `reasoning` and `provider`, with `data_collection: 'deny'`. As in `LLM.*`, an omitted `reason` means
-  `none`. Delete hand-written equivalents.
+  `none`. Unlike `LLM.*` (which resolves reasoning per fallback), a single OpenRouter request carries one `reasoning` value, so a spec whose
+  primary uses `none` and whose fallback requires reasoning is refused until `reason=low` is specified explicitly. Delete hand-written equivalents.
 - **The routing-profile functions moved** from `clients/openrouter.client` to `clients/openrouter-request`. Imports from `@app/features/llm`
   are unaffected.
 
@@ -75,8 +76,10 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
 - **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,
   `en` becomes `English`. Text that is not a valid tag (`中文`), and bare `zh`, are rendered as before. Tests or snapshots that contain
   the raw tag have to be updated.
-- **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The sentences about
-  the configured language, explicit requests and the standing request now say "language and script". A product rule
+- **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The
+  configured-language sentence still triggers on `"no clear language signal"` and adds a script rule (`"If the message is in that language
+  but its script is unclear, use the script named here, if any."`); the sentences about explicit requests and the standing request now say
+  `"language and script"`. A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
 - **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
 
@@ -104,7 +107,8 @@ unchanged and each sentence becomes the one shown in `message`. The replaced tex
   `code` are kept: `standardSchemaValidationPipe: { exceptionFactory: (issues) => new BadRequestException(issues) }`. The original
   sentences are in the log line of the request.
 - **`errors` carries a string, a list of strings, or issues with a `message`.** An object without a `message`, such as class-validator's
-  `ValidationError` or `z.flattenError()`, is sent as `{ message }` only.
+  `ValidationError` or `z.flattenError()`, is sent as `{ message }` only; the log records only field names (`property=…` or `fieldErrors=[…]`,
+  or top-level key names for other shapes) and never the rejected input values.
 - **Upgrade the modx i18n addon to 0.4.0 or later in the same change.** An older addon does not know `fallbackKey` and returns the Chinese
   preset to every user, and so does a product's own `I18nService`. Such a product stays on `eef03a85` until 0.4.0 is on modx `main`.
 - **To keep a framework exception's own sentence,** expose `publicMessagePolicy` on the service registered as `'I18nService'`:
@@ -155,7 +159,8 @@ and `ApiFetcher.fetch` always passes `verbose: false`, so neither a caller nor `
 behaves like one written `FOO?: string = undefined;`.
 
 - **What can change:** a database value that was ignored takes effect after upgrading. Before upgrading, look for `@DatabaseField` fields
-  without an initializer and check their rows in `sys_app_settings`.
+  without an initializer — including base settings such as `AI_LLM_TIMEOUT_MS` and `AI_LLM_MAX_RETRIES` — and check their rows in
+  `sys_app_settings`.
 - `createEnvConfig` schemas were never affected.
 
 ## Settings sync stores the declared default in `default_value`, never an environment value

@@ -415,7 +415,7 @@ class XmlPrompt implements Prompt {
       this.data.languagePolicy === 'system-output'
         ? `System output language: "${languageLabel}". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.`
         : languageLabel
-          ? `Preferred response language: "${languageLabel}". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here. Otherwise reply in the ${dominantLanguage}`
+          ? `Preferred response language: "${languageLabel}". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here, if any. Otherwise reply in the ${dominantLanguage}`
           : `Reply in the ${dominantLanguage}`;
     // standing 与 language 是独立两层: 任一层存在即渲染 <language> 块, 只组合存在的部分
     const standingPart =
