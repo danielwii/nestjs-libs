@@ -284,7 +284,7 @@ export class AbstractEnvironmentVariables implements HostSetVariables {
   /** Vertex AI location；Priority/Flex PayGo 文档要求使用 global */
   GOOGLE_VERTEX_LOCATION?: string;
   AI_OPENAI_API_KEY?: string;
-  /** AWS Bedrock API key（Bearer 认证；未设置时由 provider 回落 AWS_BEARER_TOKEN_BEDROCK 或 SigV4 静态凭证 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY） */
+  /** AWS Bedrock API key（Bearer 认证；优先级：AI_BEDROCK_API_KEY > AWS_BEARER_TOKEN_BEDROCK > SigV4 静态凭证 > AWS credential chain（EKS Pod Identity / IRSA / ECS；单独设 AWS_PROFILE 不触发链，启用后 SDK 走含 fromIni() 的默认链）） */
   AI_BEDROCK_API_KEY?: string;
   /** AWS Bedrock region（优先级：AI_BEDROCK_REGION > AWS_REGION > 默认 us-east-1；本项目验证区域为 us-east-2，`us.*` inference profile 需美国区域端点） */
   AI_BEDROCK_REGION?: string;

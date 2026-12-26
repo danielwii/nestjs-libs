@@ -54,10 +54,13 @@ import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { isBedrockConfigured, resolveBedrockAuthMode } from '../types/bedrock-auth';
 import { openRouterStrictToolsMiddleware } from './openrouter-strict-tools.middleware';
 import { createVertexFetch } from './vertex.fetch';
 
+import { lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createVertex } from '@ai-sdk/google-vertex';
@@ -65,8 +68,9 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { wrapLanguageModel } from 'ai';
 
-// type-only：编译期即被擦除，不会触发运行时模块解析（optional peer 惰性加载见下方 loadBedrockFactory）
+// type-only：编译期即被擦除，不会触发运行时模块解析（optional peer 惰性加载见下方 loadBedrockFactory / loadAwsCredentialProvider）
 import type { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
+import type { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import type { LanguageModel } from 'ai';
 
 // ============================================================================
@@ -89,42 +93,121 @@ let _bedrock: ReturnType<typeof createAmazonBedrock> | null = null;
  * 静态 import 会让未安装该包的既有使用者在加载本模块时就 ERR_MODULE_NOT_FOUND，
  * 因此改为首次使用 bedrock 时才经 require(esm) 同步加载（Node ≥22.12 / bun 均支持）。
  */
-let _createAmazonBedrock: typeof createAmazonBedrock | null = null;
+const clientLogger = getAppLogger('features', 'LLM', 'clients');
 
-function loadBedrockFactory(): typeof createAmazonBedrock {
-  if (!_createAmazonBedrock) {
-    try {
-      const req = createRequire(import.meta.url);
-      const mod = req('@ai-sdk/amazon-bedrock') as { createAmazonBedrock: typeof createAmazonBedrock };
-      _createAmazonBedrock = mod.createAmazonBedrock;
-    } catch {
-      throw Oops.Panic.Config(
-        'bedrock:* models require the optional peer "@ai-sdk/amazon-bedrock". Install it first (e.g. bun add @ai-sdk/amazon-bedrock).',
-      );
-    }
-  }
-  return _createAmazonBedrock;
+function describeLoadError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
-const clientLogger = getAppLogger('features', 'LLM', 'clients');
+const INSTALLED_PACKAGE_ERROR_CODES = new Set([
+  'ERR_PACKAGE_PATH_NOT_EXPORTED',
+  'ERR_INVALID_PACKAGE_CONFIG',
+  'ERR_INVALID_PACKAGE_TARGET',
+]);
+
+/**
+ * Determines whether a package directory/entry exists in `node_modules` even when
+ * `req.resolve(pkgName)` fails (for example, broken `main`, missing `"."` export, or corrupt `package.json`).
+ * Fails closed (`true`) on unexpected filesystem errors so a broken install is never misreported as missing.
+ */
+function isPeerPackagePresent(req: NodeJS.Require, pkgName: string, err: unknown): boolean {
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && INSTALLED_PACKAGE_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
+  const parts = pkgName.split('/');
+  for (const searchDir of req.resolve.paths(pkgName) ?? []) {
+    try {
+      lstatSync(join(searchDir, ...parts));
+      return true;
+    } catch (statErr) {
+      const code = (statErr as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function failPeerLoad(pkgName: string, missing: boolean, message: string, cause: unknown): never {
+  const errorDesc = describeLoadError(cause);
+  clientLogger.error('[bedrock:peer-load-failed] Failed to load optional peer {pkg}', {
+    pkg: pkgName,
+    missing,
+    error: errorDesc,
+  });
+  throw Oops.Panic.Config(message, { cause });
+}
+
+/**
+ * Loads a function export from an optional peer dependency using native module resolution:
+ * - Phase 1 (`req.resolve`): absent package -> `missing: true` with install hint; present but
+ *   unresolvable package (broken `main`, missing `"."` export, corrupt manifest) -> `missing: false`.
+ * - Phase 2 (`req` + `typeof !== 'function'`): load failure, missing transitive dependency, or
+ *   wrong export shape -> `missing: false`, never suggests `bun add`.
+ *
+ * Relies on the native Node/Bun module cache plus `_bedrock` singleton (no duplicate factory cache).
+ */
+function loadOptionalPeerExport<T>(pkgName: string, exportName: string, missingMessage: string, label: string): T {
+  const req = createRequire(import.meta.url);
+  let resolvedPath: string;
+  try {
+    resolvedPath = req.resolve(pkgName);
+  } catch (err) {
+    if (!isPeerPackagePresent(req, pkgName, err)) {
+      failPeerLoad(pkgName, true, missingMessage, err);
+    }
+    failPeerLoad(pkgName, false, `${label} failed to load optional peer "${pkgName}": ${describeLoadError(err)}`, err);
+  }
+
+  try {
+    const mod = req(resolvedPath) as Record<string, unknown>;
+    const value = mod[exportName];
+    if (typeof value !== 'function') {
+      throw new TypeError(
+        `Export "${exportName}" from "${pkgName}" must be a function, got ${value === null ? 'null' : typeof value}.`,
+      );
+    }
+    return value as T;
+  } catch (err) {
+    failPeerLoad(pkgName, false, `${label} failed to load optional peer "${pkgName}": ${describeLoadError(err)}`, err);
+  }
+}
+
+function loadBedrockFactory(): typeof createAmazonBedrock {
+  return loadOptionalPeerExport<typeof createAmazonBedrock>(
+    '@ai-sdk/amazon-bedrock',
+    'createAmazonBedrock',
+    'bedrock:* models require the optional peer "@ai-sdk/amazon-bedrock". Install it first (e.g. bun add @ai-sdk/amazon-bedrock).',
+    'bedrock:* models',
+  );
+}
+
+/**
+ * `@aws-sdk/credential-providers` is an optional peer loaded lazily only when entering the
+ * credential chain branch, so API key / bearer token / static SigV4 users never resolve it.
+ */
+function loadAwsCredentialProvider(): typeof fromNodeProviderChain {
+  return loadOptionalPeerExport<typeof fromNodeProviderChain>(
+    '@aws-sdk/credential-providers',
+    'fromNodeProviderChain',
+    'bedrock:* with AWS credential chain (EKS Pod Identity/IRSA/ECS) requires the optional peer "@aws-sdk/credential-providers". Install it first (e.g. bun add @aws-sdk/credential-providers).',
+    'bedrock:* with AWS credential chain',
+  );
+}
 
 /**
  * Bedrock 凭证缺失时的场景化提示。
  *
- * credential chain（IRSA/ECS instance role、AWS CLI profile）目前未接线
- * （spec 明确 defer：`@aws-sdk/credential-providers` 为额外依赖），
- * 检测到这些环境时给出针对性指引而不是泛泛的“未配置”。
+ * 单独设置 AWS_PROFILE 不会触发 credential chain；只有在同时设置了 credential chain
+ * 环境变量（启用 fromNodeProviderChain）时，AWS SDK 才会按标准链顺序包含 fromIni()。
  */
 function bedrockCredentialHint(): string {
-  if (
-    process.env.AWS_WEB_IDENTITY_TOKEN_FILE ??
-    process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI ??
-    process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI
-  ) {
-    return ' IAM role credentials detected (IRSA/ECS/EC2); credential chain support via @aws-sdk/credential-providers is intentionally not wired yet — use AI_BEDROCK_API_KEY or static SigV4 env keys for now.';
-  }
   if (process.env.AWS_PROFILE) {
-    return ' AWS_PROFILE is set but the provider does not resolve CLI profiles; export static credentials (aws configure export-credentials --format env) or set AI_BEDROCK_API_KEY.';
+    return ' AWS_PROFILE alone does not trigger the credential chain; export static credentials (aws configure export-credentials --format env), set AI_BEDROCK_API_KEY, or configure a credential chain env var.';
   }
   return '';
 }
@@ -329,35 +412,38 @@ export const vertexGlobal = (modelId: string): LanguageModel => getVertexGlobal(
 /**
  * 获取 AWS Bedrock 客户端单例
  *
- * 认证优先级（与 @ai-sdk/amazon-bedrock 一致）：
+ * 认证优先级（向下兼容，高优先级胜出）：
  * 1. SysEnv.AI_BEDROCK_API_KEY（Bearer API key）
  * 2. AWS_BEARER_TOKEN_BEDROCK 环境变量（provider 自身 fallback）
  * 3. AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY（SigV4）
+ * 4. AWS credential chain（EKS Pod Identity / IRSA / ECS，经 @aws-sdk/credential-providers 惰性加载）
  *
- * 注意：provider 的 env fallback 只读 process env，不解析 AWS CLI profile；
- * 本地用 `aws configure export-credentials --profile <name> --format env` 导出。
+ * 注意：单独设置 AWS_PROFILE 不会触发 credential chain；一旦通过上述环境变量启用
+ * fromNodeProviderChain，AWS SDK 会按标准默认链顺序执行（含 fromIni()）。
  *
  * Region 优先级：SysEnv.AI_BEDROCK_REGION > AWS_REGION > us-east-1；
  * `us.*` inference profile（Claude 全系）需美国区域端点。
  */
 function getBedrock() {
   if (!_bedrock) {
-    const apiKey = SysEnv.AI_BEDROCK_API_KEY;
-    const hasBearerToken = !!process.env.AWS_BEARER_TOKEN_BEDROCK;
-    const hasSigV4 = !!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY;
-    if (!apiKey && !hasBearerToken && !hasSigV4) {
+    const auth = resolveBedrockAuthMode();
+    if (!auth) {
       throw Oops.Panic.Config(
-        `AWS Bedrock credentials are not configured. Set AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY.${bedrockCredentialHint()}`,
+        `AWS Bedrock credentials are not configured. Set AI_BEDROCK_API_KEY, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY, or configure an AWS credential chain (EKS Pod Identity/IRSA/ECS via AWS_CONTAINER_CREDENTIALS_FULL_URI, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, or AWS_WEB_IDENTITY_TOKEN_FILE).${bedrockCredentialHint()}`,
       );
     }
+    const apiKey = auth === 'api-key' ? SysEnv.AI_BEDROCK_API_KEY : undefined;
     const region = SysEnv.AI_BEDROCK_REGION ?? process.env.AWS_REGION ?? 'us-east-1';
-    const auth = apiKey ? 'api-key' : hasBearerToken ? 'aws-bearer-token-env' : 'aws-sigv4-env';
-    clientLogger.info`[bedrock:init] region=${region}, auth=${auth}, baseURL=default`;
-    _bedrock = loadBedrockFactory()({
+    const createBedrock = loadBedrockFactory();
+    const credentialProvider =
+      auth === 'aws-credential-chain' ? loadAwsCredentialProvider()({ clientConfig: { region } }) : undefined;
+    _bedrock = createBedrock({
       ...(apiKey ? { apiKey } : {}),
+      ...(credentialProvider ? { credentialProvider } : {}),
       region,
       fetch: ApiFetcher.fetch,
     });
+    clientLogger.info`[bedrock:init] region=${region}, auth=${auth}, baseURL=default`;
   }
   return _bedrock;
 }
@@ -406,10 +492,7 @@ export function getLLMClientStatus() {
       initialized: !!_vertexGlobal,
     },
     bedrock: {
-      configured:
-        !!SysEnv.AI_BEDROCK_API_KEY ||
-        !!process.env.AWS_BEARER_TOKEN_BEDROCK ||
-        (!!process.env.AWS_ACCESS_KEY_ID && !!process.env.AWS_SECRET_ACCESS_KEY),
+      configured: isBedrockConfigured(),
       initialized: !!_bedrock,
     },
 

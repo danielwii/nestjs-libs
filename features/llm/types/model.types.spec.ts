@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 
-import { SysEnv } from '@app/env';
+import { LLMModelField, SysEnv } from '@app/env';
 import { APP_NAME } from '@app/utils/app-logger';
 
 import {
@@ -11,11 +11,13 @@ import {
   getRegisteredModels,
   isModelRegistered,
   isModelSpecValid,
+  isProviderConfigured,
   isReasoningMandatory,
   parseModelSpec,
   registerModel,
   resolveThinkingForModel,
   supportsForcedToolChoice,
+  validateLLMConfiguration,
   validateModelKey,
   validateModelSpec,
 } from './model.types';
@@ -971,60 +973,115 @@ describe('bedrock model keys', () => {
     expect(result.fallbackModels).toEqual(['bedrock:claude-haiku-4.5']);
   });
 
-  it('M13: validateModelKey should fail a bedrock key when no credentials are configured', () => {
+  class TestBedrockConfig {
+    @LLMModelField()
+    BEDROCK_CHAIN_TEST_MODEL?: string;
+  }
+  void TestBedrockConfig;
+
+  const withIsolatedBedrockEnv = (fn: () => void): void => {
     const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
     const savedSysKey = sysEnvMut.AI_BEDROCK_API_KEY;
-    const savedBearer = process.env.AWS_BEARER_TOKEN_BEDROCK;
-    const savedAkid = process.env.AWS_ACCESS_KEY_ID;
-    const savedSecret = process.env.AWS_SECRET_ACCESS_KEY;
+    const keys = [
+      'BEDROCK_CHAIN_TEST_MODEL',
+      'AWS_BEARER_TOKEN_BEDROCK',
+      'AWS_ACCESS_KEY_ID',
+      'AWS_SECRET_ACCESS_KEY',
+      'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+      'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
+      'AWS_WEB_IDENTITY_TOKEN_FILE',
+    ] as const;
+    const saved: Record<string, string | undefined> = {};
+    for (const key of keys) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
     delete sysEnvMut.AI_BEDROCK_API_KEY;
-    delete process.env.AWS_BEARER_TOKEN_BEDROCK;
-    delete process.env.AWS_ACCESS_KEY_ID;
-    delete process.env.AWS_SECRET_ACCESS_KEY;
     try {
+      fn();
+    } finally {
+      if (savedSysKey === undefined) delete sysEnvMut.AI_BEDROCK_API_KEY;
+      else sysEnvMut.AI_BEDROCK_API_KEY = savedSysKey;
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  };
+
+  it('M13: validateModelKey should fail a bedrock key when no credentials are configured', () => {
+    withIsolatedBedrockEnv(() => {
+      process.env.BEDROCK_CHAIN_TEST_MODEL = 'bedrock:claude-haiku-4.5';
+      expect(isProviderConfigured('bedrock')).toBe(false);
       const result = validateModelKey('bedrock:claude-haiku-4.5');
       expect(result.valid).toBe(false);
       expect(result.error).toContain('bedrock');
       expect(result.error).toContain('AI_BEDROCK_API_KEY');
-    } finally {
-      if (savedSysKey !== undefined) sysEnvMut.AI_BEDROCK_API_KEY = savedSysKey;
-      if (savedBearer !== undefined) process.env.AWS_BEARER_TOKEN_BEDROCK = savedBearer;
-      if (savedAkid !== undefined) process.env.AWS_ACCESS_KEY_ID = savedAkid;
-      if (savedSecret !== undefined) process.env.AWS_SECRET_ACCESS_KEY = savedSecret;
-    }
+      expect(result.error).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+      const specResult = validateModelSpec('bedrock:claude-haiku-4.5');
+      expect(specResult.ok).toBe(false);
+      if (!specResult.ok) {
+        const specMessages = specResult.issues.map((i) => i.message).join('\n');
+        expect(specMessages).toContain('AI_BEDROCK_API_KEY');
+        expect(specMessages).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+      }
+      const configResult = validateLLMConfiguration();
+      expect(configResult.valid).toBe(false);
+      const errorText = configResult.errors.join('\n');
+      expect(errorText).toContain('BEDROCK_CHAIN_TEST_MODEL');
+      expect(errorText).toContain('AI_BEDROCK_API_KEY');
+      expect(errorText).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+      const warningText = configResult.warnings.join('\n');
+      expect(warningText).toContain('bedrock');
+      expect(warningText).toContain('AI_BEDROCK_API_KEY');
+      expect(warningText).toContain('AWS_CONTAINER_CREDENTIALS_FULL_URI');
+    });
   });
 
   it('M13: validateModelKey should pass a bedrock key when AI_BEDROCK_API_KEY is set', () => {
-    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
-    const savedSysKey = sysEnvMut.AI_BEDROCK_API_KEY;
-    sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
-    try {
+    withIsolatedBedrockEnv(() => {
+      const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
+      sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
+      expect(isProviderConfigured('bedrock')).toBe(true);
       const result = validateModelKey('bedrock:claude-haiku-4.5');
       expect(result.valid).toBe(true);
-    } finally {
-      if (savedSysKey === undefined) delete sysEnvMut.AI_BEDROCK_API_KEY;
-      else sysEnvMut.AI_BEDROCK_API_KEY = savedSysKey;
-    }
+    });
   });
 
   it('M13: validateModelKey should pass a bedrock key when SigV4 env credentials are set', () => {
-    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
-    const savedSysKey = sysEnvMut.AI_BEDROCK_API_KEY;
-    const savedAkid = process.env.AWS_ACCESS_KEY_ID;
-    const savedSecret = process.env.AWS_SECRET_ACCESS_KEY;
-    delete sysEnvMut.AI_BEDROCK_API_KEY;
-    delete process.env.AWS_BEARER_TOKEN_BEDROCK;
-    process.env.AWS_ACCESS_KEY_ID = 'test-akid';
-    process.env.AWS_SECRET_ACCESS_KEY = 'test-secret';
-    try {
+    withIsolatedBedrockEnv(() => {
+      process.env.AWS_ACCESS_KEY_ID = 'test-akid';
+      process.env.AWS_SECRET_ACCESS_KEY = 'test-secret';
+      expect(isProviderConfigured('bedrock')).toBe(true);
       const result = validateModelKey('bedrock:claude-haiku-4.5');
       expect(result.valid).toBe(true);
-    } finally {
-      if (savedSysKey !== undefined) sysEnvMut.AI_BEDROCK_API_KEY = savedSysKey;
-      if (savedAkid === undefined) delete process.env.AWS_ACCESS_KEY_ID;
-      else process.env.AWS_ACCESS_KEY_ID = savedAkid;
-      if (savedSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
-      else process.env.AWS_SECRET_ACCESS_KEY = savedSecret;
+    });
+  });
+
+  it('M13: credential chain env vars satisfy isProviderConfigured, validateModelKey, validateModelSpec, and validateLLMConfiguration', () => {
+    const chainVars = [
+      ['AWS_CONTAINER_CREDENTIALS_FULL_URI', 'http://127.0.0.1:80/v1/credentials'],
+      ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', '/v2/credentials/abc'],
+      ['AWS_WEB_IDENTITY_TOKEN_FILE', '/var/run/secrets/eks.amazonaws.com/serviceaccount/token'],
+    ] as const;
+
+    for (const [key, validValue] of chainVars) {
+      withIsolatedBedrockEnv(() => {
+        process.env.BEDROCK_CHAIN_TEST_MODEL = 'bedrock:claude-haiku-4.5';
+        process.env[key] = validValue;
+        expect(isProviderConfigured('bedrock')).toBe(true);
+        expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(true);
+        expect(validateModelSpec('bedrock:claude-haiku-4.5').ok).toBe(true);
+        const validConfig = validateLLMConfiguration();
+        expect(validConfig.valid).toBe(true);
+        expect(validConfig.errors).toEqual([]);
+        expect(validConfig.warnings.join('\n')).not.toContain('bedrock');
+
+        process.env[key] = '   ';
+        expect(isProviderConfigured('bedrock')).toBe(false);
+        expect(validateModelKey('bedrock:claude-haiku-4.5').valid).toBe(false);
+        expect(validateLLMConfiguration().valid).toBe(false);
+      });
     }
   });
 });
