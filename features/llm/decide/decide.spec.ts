@@ -504,8 +504,10 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(rateLimitErr).toBeInstanceOf(Oops.Block);
     expect(rateLimitErr.oopsCode).toBe('AI02');
     expect(rateLimitErr.httpStatus).toBe(429);
+    expect(rateLimitErr.internalDetails ?? '').not.toContain('ECHO_429_RAW_SECRET');
     expect(rateLimitErr.cause).toBeInstanceOf(DecideHttpError);
     expect((rateLimitErr.cause as DecideHttpError).status).toBe(429);
+    expect(JSON.stringify((rateLimitErr.cause as DecideHttpError).body)).toContain('ECHO_429_RAW_SECRET');
     expect(extractSanitizedApiErrorDiagnostics(rateLimitErr)).toEqual({
       statusCode: 429,
       providerName: 'TypeSafe',
@@ -540,6 +542,8 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(safetyErr.internalDetails ?? '').toContain('providerName=Google');
     expect(safetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
     expect(safetyErr.internalDetails ?? '').not.toContain('ECHO_SAFETY_TEXT_400');
+    expect(safetyErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((safetyErr.cause as DecideHttpError).body)).toContain('ECHO_SAFETY_TEXT_400');
 
     // 2b. HTTP 400 with free-text 'safety' in validation message (F2 regression) -> AI01 Panic (NOT AI03, NOT 400)
     setDecideFetcherForTest(
@@ -570,6 +574,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(freeTextSafetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
     expect(freeTextSafetyErr.internalDetails ?? '').not.toContain('options must be non-empty');
     expect(freeTextSafetyErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((freeTextSafetyErr.cause as DecideHttpError).body)).toContain('options must be non-empty');
 
     // 2c. OpenAI HTTP 400 structured content_policy_violation code -> AI03 Block
     setDecideFetcherForTest(
@@ -625,6 +630,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(validationErr.internalDetails ?? '').not.toContain('questions field is malformed');
     expect(validationErr.cause).toBeInstanceOf(DecideHttpError);
     expect((validationErr.cause as DecideHttpError).status).toBe(400);
+    expect(JSON.stringify((validationErr.cause as DecideHttpError).body)).toContain('questions field is malformed');
 
     // 3b. TypeSafe HTTP 400 max_tokens_exceeded -> AI01 Panic, sanitized diagnostics extracted via cause, raw echo omitted
     setDecideFetcherForTest(
@@ -656,6 +662,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(maxTokensErr.internalDetails ?? '').not.toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
     expect(maxTokensErr.userMessage).not.toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
     expect(maxTokensErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((maxTokensErr.cause as DecideHttpError).body)).toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
     expect(extractSanitizedApiErrorDiagnostics(maxTokensErr)).toEqual({
       statusCode: 400,
       providerName: 'TypeSafe',
@@ -694,6 +701,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(unprocessableErr.userMessage).not.toContain('ECHO_422_RAW_SECRET');
     expect(unprocessableErr.cause).toBeInstanceOf(DecideHttpError);
     expect((unprocessableErr.cause as DecideHttpError).status).toBe(422);
+    expect(JSON.stringify((unprocessableErr.cause as DecideHttpError).body)).toContain('ECHO_422_RAW_SECRET');
     expect(extractSanitizedApiErrorDiagnostics(unprocessableErr)).toEqual({
       statusCode: 422,
       providerName: 'TypeSafe',
@@ -911,27 +919,27 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
   it('sanitizes internalDetails across all DecideHttpError status branches and classifies caller/media boundaries cleanly', async () => {
     const rawSecret = 'RAW_PROVIDER_BODY_SECRET_9911';
     for (const [status, expectedCode] of [
+      [400, '0x0305AI01'],
+      [422, '0x0305AI01'],
       [401, '0x0402GN11'],
       [403, '0x0402GN11'],
       [408, '0x0305AI01'],
       [504, '0x0305AI01'],
       [500, '0x0305AI01'],
     ] as const) {
-      const classified = classifyDecideError(
-        new DecideHttpError(
-          'typesafe',
-          'typesafe:jev-1.14.0',
-          status,
-          { message: rawSecret },
-          `HTTP ${status}: ${rawSecret}`,
-        ),
+      const originalError = new DecideHttpError(
+        'typesafe',
         'typesafe:jev-1.14.0',
+        status,
+        { message: rawSecret },
+        `HTTP ${status}: ${rawSecret}`,
       );
+      const classified = classifyDecideError(originalError, 'typesafe:jev-1.14.0');
       expect(classified).toBeInstanceOf(Oops.Panic);
       expect(classified.getCombinedCode()).toBe(expectedCode);
       expect(classified.internalDetails ?? '').not.toContain(rawSecret);
       expect(classified.userMessage).not.toContain(rawSecret);
-      expect(classified.cause).toBeInstanceOf(DecideHttpError);
+      expect(classified.cause).toBe(originalError);
     }
 
     setDecideFetcherForTest(async () => {
