@@ -2084,7 +2084,7 @@ export class LLM {
     const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(ai, {
       id,
       method: 'streamObject',
-      modelSpec,
+      modelSpec: modelKey,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,
@@ -2282,7 +2282,7 @@ export class LLM {
     >(ai, {
       id,
       method: 'streamText',
-      modelSpec,
+      modelSpec: modelKey,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,

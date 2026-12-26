@@ -21,7 +21,7 @@ import { z } from 'zod';
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
-sysEnvMut.AI_BEDROCK_API_KEY ??= 'test-bedrock-key';
+let savedBedrockApiKey: string | undefined;
 
 interface CapturedRequest {
   url: string;
@@ -35,6 +35,8 @@ let streamResponse: string | undefined;
 const originalFetch = ApiFetcher.fetch;
 
 beforeEach(() => {
+  savedBedrockApiKey = sysEnvMut.AI_BEDROCK_API_KEY;
+  sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
   capturedRequests = [];
   responseStatuses = [400];
   streamResponse = undefined;
@@ -66,6 +68,8 @@ beforeEach(() => {
 
 afterEach(() => {
   (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalFetch;
+  if (savedBedrockApiKey === undefined) delete sysEnvMut.AI_BEDROCK_API_KEY;
+  else sysEnvMut.AI_BEDROCK_API_KEY = savedBedrockApiKey;
   resetLLMClients();
 });
 
@@ -580,6 +584,88 @@ describe('LLM ai namespace', () => {
 
       const body = firstJsonBody();
       expect(body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('streamObject: OpenRouter thinking none -> low drops enabled:false', async () => {
+      await callIgnoringError(async () => {
+        const stream = LLM.streamObject({
+          id: 'ai-step-stream-object-openrouter-none-to-low',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          schema: z.object({ ok: z.boolean() }),
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({ llm: { thinking: 'low' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      const body = firstJsonBody();
+      expect(body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('streamText: Bedrock ?reason=low -> none drops stale budgetTokens', async () => {
+      let capturedStepProviderOptions: unknown;
+      await callIgnoringError(async () => {
+        const stream = LLM.streamText({
+          id: 'ai-step-stream-text-bedrock-low-to-none',
+          model: 'bedrock:claude-haiku-4.5?reason=low',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          maxRetries: 0,
+          ai: {
+            onStepStart: (event) => {
+              capturedStepProviderOptions = event.providerOptions;
+            },
+            prepareStep: () => ({ llm: { thinking: 'none' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      expect(capturedStepProviderOptions).toEqual({
+        bedrock: { reasoningConfig: { type: 'disabled' } },
+      });
+      const body = firstJsonBody();
+      expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
+      expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    });
+
+    it('streamObject: Bedrock ?reason=low -> none drops stale budgetTokens', async () => {
+      let capturedStepProviderOptions: unknown;
+      await callIgnoringError(async () => {
+        const stream = LLM.streamObject({
+          id: 'ai-step-stream-object-bedrock-low-to-none',
+          model: 'bedrock:claude-haiku-4.5?reason=low',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          schema: z.object({ ok: z.boolean() }),
+          maxRetries: 0,
+          ai: {
+            onStepStart: (event) => {
+              capturedStepProviderOptions = event.providerOptions;
+            },
+            prepareStep: () => ({ llm: { thinking: 'none' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      expect(capturedStepProviderOptions).toEqual({
+        bedrock: { reasoningConfig: { type: 'disabled' } },
+      });
+      const body = firstJsonBody();
+      expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
+      expect(JSON.stringify(body)).not.toContain('budget_tokens');
     });
   });
 });
