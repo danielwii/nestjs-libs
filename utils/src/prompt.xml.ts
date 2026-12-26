@@ -558,7 +558,7 @@ export interface PromptConfig {
   language?: string;
   /** Dialogue follows the current user; fixed-dialogue locks user replies to the required language; system-output locks generated artifact content. */
   languagePolicy?: PromptLanguagePolicy;
-  /** Standing language passage (see PromptData.languageStanding). Rendered verbatim into the <language> block. */
+  /** Standing language passage (see PromptData.languageStanding). Rendered verbatim into the `<language>` block (dialogue policy only; ignored by fixed-dialogue and system-output). */
   languageStanding?: string;
   /** 最终约束文本，插在 </context> 之后、footer 之前（U-shaped attention 尾部高权重区） */
   epilogue?: string;

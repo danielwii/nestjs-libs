@@ -485,6 +485,95 @@ describe('PromptBuilder', () => {
         }
       });
     }
+
+    it('preserves byte-for-byte output for legacy system-output and dialogue policies across both entries', () => {
+      const standing = 'The user explicitly asked you to speak English with them — treat this as a standing request.';
+      const dominant =
+        'dominant language of the user\'s current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Keep the writing script of that message as well: answer Traditional Chinese in Traditional and Simplified Chinese in Simplified. Honor explicit requests to use another language or script (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language and script of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.';
+      const wrap = (languageLine?: string) =>
+        [
+          '[p:1.0]',
+          '------',
+          '<role priority="critical">r</role>',
+          '<objective priority="critical">o</objective>',
+          ...(languageLine ? [`<language priority="critical">${languageLine}</language>`] : []),
+          '------',
+          'When responding, always consider all context items, and always prioritize higher-priority items first: critical > high > medium > low.',
+          'Now:2024-01-15 Monday 02:30 in the morning (UTC)',
+        ].join('\n');
+
+      const legacyCases: ReadonlyArray<{
+        name: string;
+        language?: string;
+        languagePolicy?: 'dialogue' | 'system-output';
+        languageStanding?: string;
+        expected: string;
+      }> = [
+        {
+          name: 'system-output with language',
+          language: 'zh-Hans-CN',
+          languagePolicy: 'system-output',
+          expected: wrap(
+            'System output language: "Simplified Chinese (zh-Hans-CN)". Use this language for generated content intended for storage, cards, or other UI output. Preserve proper nouns and verbatim source text. Use another language only when the task or output contract explicitly requires translated text.',
+          ),
+        },
+        {
+          name: 'system-output without language (ignores standing)',
+          languagePolicy: 'system-output',
+          languageStanding: standing,
+          expected: wrap(),
+        },
+        {
+          name: 'dialogue default with language',
+          language: 'zh-TW',
+          expected: wrap(
+            `Preferred response language: "Traditional Chinese (zh-Hant-TW)". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here, if any. Otherwise reply in the ${dominant}`,
+          ),
+        },
+        {
+          name: 'dialogue explicit with language and standing',
+          language: 'en',
+          languagePolicy: 'dialogue',
+          languageStanding: standing,
+          expected: wrap(
+            `Preferred response language: "English". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here, if any. Otherwise reply in the ${dominant} Standing language request (it takes precedence over the dominant language and script of the current message and over the configured fallback above, and stays in effect until the user makes a new explicit request): ${standing}`,
+          ),
+        },
+        {
+          name: 'dialogue explicit without language',
+          languagePolicy: 'dialogue',
+          expected: wrap(`Reply in the ${dominant}`),
+        },
+        {
+          name: 'dialogue default standing-only',
+          languageStanding: standing,
+          expected: wrap(
+            `Standing language request (it takes precedence over the dominant language and script of the current message, and stays in effect until the user makes a new explicit request): ${standing} Reply in the ${dominant}`,
+          ),
+        },
+      ];
+
+      for (const c of legacyCases) {
+        const fromText = PromptBuilder.from({
+          id: 'p',
+          role: 'r',
+          objective: 'o',
+          language: c.language,
+          languagePolicy: c.languagePolicy,
+          languageStanding: c.languageStanding,
+        }).compile(renderOptions).text;
+        expect(fromText, `from: ${c.name}`).toBe(c.expected);
+
+        const fluentBuilder = new PromptBuilder('p', '1.0').role('r').objective('o');
+        if (c.language !== undefined || c.languagePolicy !== undefined) {
+          fluentBuilder.language(c.language, c.languagePolicy);
+        }
+        if (c.languageStanding !== undefined) {
+          fluentBuilder.languageStanding(c.languageStanding);
+        }
+        expect(fluentBuilder.build().compile(renderOptions).text, `fluent: ${c.name}`).toBe(c.expected);
+      }
+    });
   });
 
   // The Now line is a clock display; offsets do not acquire geographic attribution.
