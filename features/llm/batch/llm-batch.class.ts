@@ -43,7 +43,7 @@ export class LLMBatch {
    * 1. 靜態啟動防禦 (Fail-Fast): 檢查 AI_OPENROUTER_API_KEY 是否配置。
    * 2. 動態入境防禦 (Safe-Reject):
    *    - 校驗入參結構（model 非空、requests 非空陣列）
-   *    - 本機檢查 custom_id 唯一性，重複即刻拋出 Oops.Validation 攔截。
+   *    - 本機檢查 custom_id 唯一性，重複即刻拋出 Oops.Panic.Invariant 攔截。
    * 3. 模型名稱自動正規化：基於 Model Registry 解析或剝除 'openrouter:' 前綴為原生模型名。
    */
   static async create(params: CreateBatchParams): Promise<BatchResponse> {

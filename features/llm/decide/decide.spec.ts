@@ -482,6 +482,36 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(quotaErr.oopsCode).toBe('AI02');
     expect(quotaErr.httpStatus).toBe(429);
 
+    // 1b. HTTP 429 rate limited -> AIModelRateLimited (AI02) with preserved DecideHttpError cause
+    setDecideFetcherForTest(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: { error_type: 'rate_limit_exceeded', message: 'ECHO_429_RAW_SECRET too many requests' },
+          }),
+          { status: 429 },
+        ),
+    );
+
+    const rateLimitRes = await LLM.safeDecide({
+      id: 'err-429',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    });
+    expect(rateLimitRes.isErr()).toBe(true);
+    const rateLimitErr = rateLimitRes._unsafeUnwrapErr();
+    expect(rateLimitErr).toBeInstanceOf(Oops.Block);
+    expect(rateLimitErr.oopsCode).toBe('AI02');
+    expect(rateLimitErr.httpStatus).toBe(429);
+    expect(rateLimitErr.cause).toBeInstanceOf(DecideHttpError);
+    expect((rateLimitErr.cause as DecideHttpError).status).toBe(429);
+    expect(extractSanitizedApiErrorDiagnostics(rateLimitErr)).toEqual({
+      statusCode: 429,
+      providerName: 'TypeSafe',
+      errorType: 'rate_limit_exceeded',
+    });
+
     // 2. Google HTTP 400 structured SAFETY block -> AI03 Block with sanitized internalDetails
     setDecideFetcherForTest(
       async () =>
@@ -506,6 +536,9 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(safetyRes.isErr()).toBe(true);
     const safetyErr = safetyRes._unsafeUnwrapErr();
     expect(safetyErr.oopsCode).toBe('AI03');
+    expect(safetyErr.internalDetails ?? '').toContain('statusCode=400');
+    expect(safetyErr.internalDetails ?? '').toContain('providerName=Google');
+    expect(safetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
     expect(safetyErr.internalDetails ?? '').not.toContain('ECHO_SAFETY_TEXT_400');
 
     // 2b. HTTP 400 with free-text 'safety' in validation message (F2 regression) -> AI01 Panic (NOT AI03, NOT 400)
@@ -534,6 +567,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(freeTextSafetyErr.httpStatus).toBe(500);
     expect(freeTextSafetyErr.getCombinedCode()).toBe('0x0305AI01');
     expect(freeTextSafetyErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(freeTextSafetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
     expect(freeTextSafetyErr.internalDetails ?? '').not.toContain('options must be non-empty');
     expect(freeTextSafetyErr.cause).toBeInstanceOf(DecideHttpError);
 
@@ -561,6 +595,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(openaiPolicyRes.isErr()).toBe(true);
     const openaiPolicyErr = openaiPolicyRes._unsafeUnwrapErr();
     expect(openaiPolicyErr.oopsCode).toBe('AI03');
+    expect(openaiPolicyErr.internalDetails ?? '').toContain('errorCode=content_policy_violation');
     expect(openaiPolicyErr.internalDetails ?? '').not.toContain('ECHO_OPENAI_POLICY_RAW');
 
     // 3. Google HTTP 400 malformed schema -> AI01 Panic with neutral userMessage, sanitized internalDetails, preserved cause
@@ -586,6 +621,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(validationErr.httpStatus).toBe(500);
     expect(validationErr.getCombinedCode()).toBe('0x0305AI01');
     expect(validationErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(validationErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
     expect(validationErr.internalDetails ?? '').not.toContain('questions field is malformed');
     expect(validationErr.cause).toBeInstanceOf(DecideHttpError);
     expect((validationErr.cause as DecideHttpError).status).toBe(400);
@@ -624,6 +660,44 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       statusCode: 400,
       providerName: 'TypeSafe',
       errorType: 'max_tokens_exceeded',
+    });
+
+    // 3c. TypeSafe HTTP 422 unprocessable schema -> AI01 Panic (NOT Oops.Validation), sanitized cause & diagnostics
+    setDecideFetcherForTest(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: {
+              error_type: 'unprocessable_schema',
+              message: 'ECHO_422_RAW_SECRET invalid question definition',
+            },
+          }),
+          { status: 422 },
+        ),
+    );
+
+    const unprocessableRes = await LLM.safeDecide({
+      id: 'err-typesafe-422',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    });
+    expect(unprocessableRes.isErr()).toBe(true);
+    const unprocessableErr = unprocessableRes._unsafeUnwrapErr();
+    expect(unprocessableErr).toBeInstanceOf(Oops.Panic);
+    expect(unprocessableErr.httpStatus).toBe(500);
+    expect(unprocessableErr.getCombinedCode()).toBe('0x0305AI01');
+    expect(unprocessableErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(unprocessableErr.internalDetails ?? '').toContain('statusCode=422');
+    expect(unprocessableErr.internalDetails ?? '').toContain('errorType=unprocessable_schema');
+    expect(unprocessableErr.internalDetails ?? '').not.toContain('ECHO_422_RAW_SECRET');
+    expect(unprocessableErr.userMessage).not.toContain('ECHO_422_RAW_SECRET');
+    expect(unprocessableErr.cause).toBeInstanceOf(DecideHttpError);
+    expect((unprocessableErr.cause as DecideHttpError).status).toBe(422);
+    expect(extractSanitizedApiErrorDiagnostics(unprocessableErr)).toEqual({
+      statusCode: 422,
+      providerName: 'TypeSafe',
+      errorType: 'unprocessable_schema',
     });
 
     // 4. OpenAI refusal item -> AI03 Block (and LLM.decide throws it)
