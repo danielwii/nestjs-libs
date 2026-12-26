@@ -53,8 +53,17 @@ export interface CursoredRequest {
  * 对分页参数进行显式边界校验的 Resolver 提供开箱即用的校验契约。
  */
 export const cursoredRequestSchema = z.object({
-  first: z.number().int().positive().optional().default(20),
-  after: z.union([z.string(), z.number()]).optional(),
+  first: z
+    .number()
+    .int()
+    .positive()
+    .nullish()
+    .transform((first) => first ?? 20),
+  after: z
+    .union([z.string(), z.number()])
+    .nullish()
+    .transform((after) => after ?? undefined)
+    .optional(),
 });
 
 export type CursoredRequestShape = z.infer<typeof cursoredRequestSchema>;
