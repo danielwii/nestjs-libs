@@ -99,7 +99,7 @@ export class ApiFetcher {
       return new Response(text, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: [...response.headers.entries()],
       });
     }
 
@@ -130,14 +130,14 @@ export class ApiFetcher {
       return new Response(JSON.stringify(json), {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: [...response.headers.entries()],
       });
     } catch {
       // JSON 解析失败，返回原始内容
       return new Response(text, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers: [...response.headers.entries()],
       });
     }
   }
