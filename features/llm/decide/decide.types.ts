@@ -4,7 +4,7 @@
  * Unifies TypeSafe Jev (`typesafe:*`), Google Gemini Decision 1 (`google:*`),
  * and OpenAI Decisions API (`openai:*`) behind a compile-time capability-locked
  * deep module that reuses AI SDK v7 (`@ai-sdk/provider`, `@ai-sdk/provider-utils`)
- * and `@app/llm-core` (`TokenUsage`) primitives.
+ * and `@app/features/llm` (`TokenUsage`) primitives.
  */
 
 import type { TokenUsage } from '../clients/llm.class';

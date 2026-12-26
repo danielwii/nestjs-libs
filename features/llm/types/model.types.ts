@@ -13,7 +13,7 @@
  *
  * 扩展方式：
  * ```typescript
- * declare module '@app/llm-core' {
+ * declare module '@app/features/llm' {
  *   interface LLMModelRegistry {
  *     'moonshot:kimi-k2': ModelConfig<'moonshot'>;
  *   }
