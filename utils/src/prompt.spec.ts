@@ -591,10 +591,18 @@ describe('cache-aware prompt decorators', () => {
   it('rejects a missing or invalid timezone instead of falling back to process.env.TZ', () => {
     process.env.TZ = 'America/Los_Angeles';
     // Display rejection is independent of Anchored's geographic attribution contract.
-    expect(() => formatLocalDateTime(undefined, TimeSensitivity.Minute, undefined)).toThrow(Oops.Block);
-    expect(() => formatLocalDateTime(undefined, TimeSensitivity.Minute, null)).toThrow(Oops.Block);
+    for (const tz of [undefined, null, 'not-a-real-zone'] as const) {
+      let caught: unknown;
+      try {
+        formatLocalDateTime(undefined, TimeSensitivity.Minute, tz);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Oops.Panic);
+      expect((caught as Oops.Panic).httpStatus).toBe(500);
+      expect((caught as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
+    }
     expect(() => zonedAt('2026-09-15T10:22:00Z', undefined)).toThrow(/Anchored/);
-    expect(() => formatLocalDateTime(undefined, TimeSensitivity.Minute, 'not-a-real-zone')).toThrow(Oops.Block);
   });
 
   it('compile with per-turn-now or timeless omits the trailing Now line so the system prompt stays static', () => {
@@ -742,8 +750,8 @@ describe('CompiledInstructions nominal boundary', () => {
   });
 
   it('Prompt.compile rejects invalid embedded-now timezone, null now, and non-null timezone/now on per-turn-now/timeless', () => {
-    expect(() => samplePrompt.compile({ timezone: '' })).toThrow(Oops.Block);
-    expect(() => samplePrompt.compile({ timezone: 'invalid/zone' })).toThrow(Oops.Block);
+    expect(() => samplePrompt.compile({ timezone: '' })).toThrow(Oops.Panic);
+    expect(() => samplePrompt.compile({ timezone: 'invalid/zone' })).toThrow(Oops.Panic);
     expect(() =>
       samplePrompt.compile({ nowMode: 'embedded-now', timezone: 'UTC', now: null } as unknown as Parameters<
         typeof samplePrompt.compile

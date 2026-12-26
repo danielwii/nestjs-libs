@@ -200,8 +200,9 @@ function band(
 ): AbstentionBand {
   const { low, high } = thresholds;
   if (!Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high > 1 || low >= high) {
-    const reason = `Invalid abstention band thresholds: expected 0 <= low < high <= 1, got low=${low}, high=${high}`;
-    throw Oops.Validation(reason, reason);
+    throw Oops.Panic.Invariant(
+      `Invalid abstention band thresholds: expected 0 <= low < high <= 1, got low=${low}, high=${high}`,
+    );
   }
 
   const value = typeof input === 'number' ? input : 'probability' in input ? input.probability : input.normalizedScore;
@@ -233,8 +234,9 @@ function choiceBand<K extends string>(
     minMargin < 0 ||
     minMargin > 1
   ) {
-    const reason = `Invalid choiceBand thresholds: expected minProbability and minMargin in [0, 1], got minProbability=${minProbability}, minMargin=${minMargin}`;
-    throw Oops.Validation(reason, reason);
+    throw Oops.Panic.Invariant(
+      `Invalid choiceBand thresholds: expected minProbability and minMargin in [0, 1], got minProbability=${minProbability}, minMargin=${minMargin}`,
+    );
   }
 
   if (answer.topProbability >= minProbability && answer.margin >= minMargin) {

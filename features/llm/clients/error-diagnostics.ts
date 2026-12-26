@@ -1,4 +1,5 @@
 import { OPAQUE_VALUE } from '../../../sentry-structure';
+import { DecideHttpError } from '../decide/decide-http-error';
 
 import { APICallError, NoObjectGeneratedError, RetryError } from 'ai';
 
@@ -383,6 +384,63 @@ function extractFromApiCallError(
   });
 }
 
+function extractFromDecideHttpError(decideError: DecideHttpError): SanitizedApiErrorDiagnostics | undefined {
+  const payloads: Record<string, unknown>[] = [];
+  if (isPlainRecord(decideError.body)) {
+    payloads.push(decideError.body);
+  } else if (typeof decideError.body === 'string') {
+    const parsedBody = parseJsonRecordSafely(decideError.body);
+    if (parsedBody) payloads.push(parsedBody);
+  }
+
+  let errorCode: string | number | undefined;
+  let errorType: string | undefined;
+
+  for (const root of payloads) {
+    const detailObj = isPlainRecord(root.detail) ? root.detail : undefined;
+    const errorObj = isPlainRecord(root.error) ? root.error : undefined;
+    const promptFeedback = isPlainRecord(root.promptFeedback) ? root.promptFeedback : undefined;
+    const detailReason =
+      errorObj && Array.isArray(errorObj.details)
+        ? errorObj.details.map((item) => (isPlainRecord(item) ? item.reason : undefined)).find((v) => v !== undefined)
+        : undefined;
+
+    errorCode ??= pickFirst(
+      [detailObj?.code, detailObj?.error_code, errorObj?.code, root.code, root.error_code],
+      parseOpaqueCode,
+    );
+    errorType ??= pickFirst(
+      [
+        detailObj?.error_type,
+        detailObj?.type,
+        errorObj?.type,
+        errorObj?.status,
+        detailReason,
+        root.error_type,
+        root.type,
+        root.status,
+        root.block_reason,
+        promptFeedback?.blockReason,
+      ],
+      parseOpaqueIdentifier,
+    );
+  }
+
+  const statusCode = parseStatusCode(decideError.status);
+  const providerName = resolveProviderLabel([decideError.provider]);
+
+  if (statusCode === undefined && providerName === undefined && errorCode === undefined && errorType === undefined) {
+    return undefined;
+  }
+
+  return Object.freeze({
+    ...(statusCode !== undefined && { statusCode }),
+    ...(providerName !== undefined && { providerName }),
+    ...(errorCode !== undefined && { errorCode }),
+    ...(errorType !== undefined && { errorType }),
+  });
+}
+
 /**
  * Extract allowlisted, PII- and secret-free HTTP/provider routing diagnostics from an error chain.
  * Uses a single attempt-first walk (shared `visited` and `maxDepth`) to prefer the latest attempt that
@@ -399,6 +457,9 @@ export function extractSanitizedApiErrorDiagnostics(
     (candidate, continueFrom) => {
       if (APICallError.isInstance(candidate)) {
         return extractFromApiCallError(candidate, continueFrom);
+      }
+      if (candidate instanceof DecideHttpError) {
+        return extractFromDecideHttpError(candidate);
       }
       const transportCode = readKnownTransportErrorCode(candidate);
       return transportCode !== undefined
