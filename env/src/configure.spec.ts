@@ -608,6 +608,8 @@ describe('AppConfigure', () => {
         expect(calls[0]).toBe(mockPrisma);
         expect(calls[1]).toMatchObject({ KEY: 'default' });
         expect(calls[2]).toBe(appConfig.vars);
+        expect(calls[3]).toEqual({ scope: undefined, baseline: appConfig.originalVars });
+        expect(calls[3].baseline).toBe(appConfig.originalVars);
       } finally {
         delete process.env.KEY;
         (AppConfigure as any).syncFromDB = originalSyncFromDB;
@@ -1193,7 +1195,8 @@ describe('AppConfigure', () => {
         await appConfig.sync({} as any);
 
         const calls = staticSpy.mock.calls[0] as any[];
-        expect(calls[3]).toEqual({ scope: 'test-project' });
+        expect(calls[3]).toEqual({ scope: 'test-project', baseline: appConfig.originalVars });
+        expect(calls[3].baseline).toBe(appConfig.originalVars);
       } finally {
         (AppConfigure as any).syncFromDB = originalSyncFromDB;
       }
@@ -1910,6 +1913,312 @@ describe('AppConfigure', () => {
           else process.env[k] = v;
         }
       }
+    });
+
+    it('AppConfigure.sync resets cleared/blank/deleted DB overrides to startup baseline and keeps SysEnv in sync', async () => {
+      const savedSysEnv = snapshotSysEnvDbFields();
+      const savedKeys = [
+        'API_KEY',
+        'AI_LLM_TIMEOUT_MS',
+        'I18N_EXCEPTION_ENABLED',
+        'CUSTOM_ENV_STR',
+        'CUSTOM_DEF_STR',
+        'CUSTOM_NUM',
+        'CUSTOM_BOOL',
+        'CUSTOM_JSON',
+        'CUSTOM_STR_EMPTY',
+      ] as const;
+      const savedProcEnv = new Map(savedKeys.map((k) => [k, process.env[k]]));
+      for (const key of savedKeys) delete process.env[key];
+
+      process.env.AI_LLM_TIMEOUT_MS = '90000';
+      process.env.CUSTOM_ENV_STR = 'env-startup-value';
+
+      const originalPwd = process.env.PWD;
+      const isolatedPwd = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-reset-'));
+      process.env.PWD = isolatedPwd;
+
+      try {
+        class ResetTestEnvs extends AbstractEnvironmentVariables {
+          @DatabaseField('string')
+          CUSTOM_ENV_STR: string = 'declared-default';
+
+          @DatabaseField('string')
+          CUSTOM_DEF_STR: string = 'declared-only';
+
+          @DatabaseField('number')
+          CUSTOM_NUM: number = 10;
+
+          @DatabaseField('boolean')
+          CUSTOM_BOOL: boolean = true;
+
+          @DatabaseField('json')
+          CUSTOM_JSON: { flags: string[]; count: number } = { flags: ['base'], count: 1 };
+
+          @DatabaseField('string')
+          CUSTOM_STR_EMPTY: string = 'non-empty-default';
+        }
+
+        const appConfig = new AppConfigure(ResetTestEnvs, { scope: 'sample-reset-app' });
+        const dbRows: Array<Record<string, unknown>> = [
+          {
+            key: 'API_KEY',
+            scope: 'shared',
+            value: 'db-secret',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'AI_LLM_TIMEOUT_MS',
+            scope: 'shared',
+            value: '45000',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'I18N_EXCEPTION_ENABLED',
+            scope: 'shared',
+            value: 'true',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_ENV_STR',
+            scope: 'shared',
+            value: 'db-env-str',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_DEF_STR',
+            scope: 'shared',
+            value: 'db-def-str',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_NUM',
+            scope: 'shared',
+            value: '42',
+            format: 'number',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_BOOL',
+            scope: 'shared',
+            value: 'false',
+            format: 'boolean',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_JSON',
+            scope: 'shared',
+            value: '{"flags":["db"],"count":9}',
+            format: 'json',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+          {
+            key: 'CUSTOM_STR_EMPTY',
+            scope: 'shared',
+            value: 'db-str',
+            format: 'string',
+            deprecatedAt: null,
+            createdBy: 'sample-reset-app',
+          },
+        ];
+        const prisma = buildStatefulDbMock(dbRows);
+
+        // 1. Apply all DB overrides
+        await appConfig.sync(prisma as never);
+        expect(appConfig.vars.API_KEY).toBe('db-secret');
+        expect(SysEnv.API_KEY).toBe('db-secret');
+        expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(45_000);
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(45_000);
+        expect(appConfig.vars.I18N_EXCEPTION_ENABLED).toBe(true);
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(true);
+        expect(appConfig.vars.CUSTOM_ENV_STR).toBe('db-env-str');
+        expect(appConfig.vars.CUSTOM_DEF_STR).toBe('db-def-str');
+        expect(appConfig.vars.CUSTOM_NUM).toBe(42);
+        expect(appConfig.vars.CUSTOM_BOOL).toBe(false);
+        expect(appConfig.vars.CUSTOM_JSON).toEqual({ flags: ['db'], count: 9 });
+        expect(appConfig.vars.CUSTOM_STR_EMPTY).toBe('db-str');
+
+        // 2. Clear to null (env-backed, default-backed, string/number/boolean/json), blank non-string, JSON 'null', empty string, and delete row
+        dbRows.splice(
+          dbRows.findIndex((r) => r.key === 'API_KEY'),
+          1,
+        ); // deleted row -> undefined
+        dbRows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = null; // null -> env startup value 90_000
+        dbRows.find((r) => r.key === 'I18N_EXCEPTION_ENABLED')!.value = '   '; // blank non-string -> default false
+        dbRows.find((r) => r.key === 'CUSTOM_ENV_STR')!.value = null; // null -> env startup value
+        dbRows.find((r) => r.key === 'CUSTOM_DEF_STR')!.value = null; // null -> declared default
+        dbRows.find((r) => r.key === 'CUSTOM_NUM')!.value = ''; // empty non-string -> default 10
+        dbRows.find((r) => r.key === 'CUSTOM_BOOL')!.value = '   '; // whitespace non-string -> default true
+        dbRows.find((r) => r.key === 'CUSTOM_JSON')!.value = 'null'; // JSON null -> cloned baseline object
+        dbRows.find((r) => r.key === 'CUSTOM_STR_EMPTY')!.value = ''; // format='string' '' stays valid override!
+
+        await appConfig.sync(prisma as never);
+        expect(appConfig.vars.API_KEY).toBeUndefined();
+        expect(SysEnv.API_KEY).toBeUndefined();
+        expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(90_000);
+        expect(SysEnv.AI_LLM_TIMEOUT_MS).toBe(90_000);
+        expect(appConfig.vars.I18N_EXCEPTION_ENABLED).toBe(false);
+        expect(SysEnv.I18N_EXCEPTION_ENABLED).toBe(false);
+        expect(appConfig.vars.CUSTOM_ENV_STR).toBe('env-startup-value');
+        expect(appConfig.vars.CUSTOM_DEF_STR).toBe('declared-only');
+        expect(appConfig.vars.CUSTOM_NUM).toBe(10);
+        expect(appConfig.vars.CUSTOM_BOOL).toBe(true);
+        expect(appConfig.vars.CUSTOM_JSON).toEqual({ flags: ['base'], count: 1 });
+        expect(appConfig.vars.CUSTOM_STR_EMPTY).toBe('');
+
+        // 3. Mutating reset JSON object/array must not contaminate originalVars
+        appConfig.vars.CUSTOM_JSON.flags.push('mutated');
+        appConfig.vars.CUSTOM_JSON.count = 999;
+        expect(appConfig.originalVars.CUSTOM_JSON).toEqual({ flags: ['base'], count: 1 });
+      } finally {
+        restoreSysEnvDbFields(savedSysEnv);
+        for (const [k, v] of savedProcEnv) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        if (originalPwd === undefined) delete process.env.PWD;
+        else process.env.PWD = originalPwd;
+        fs.rmSync(isolatedPwd, { recursive: true, force: true });
+      }
+    });
+
+    it('syncFromDB keeps Safe-Reject on invalid JSON/values, preserves baseline isolation without option, and resets idempotently', async () => {
+      class SyncStatsEnvs extends AbstractEnvironmentVariables {
+        @DatabaseField('json')
+        JSON_OPT: { items: string[] } = { items: ['init'] };
+
+        @DatabaseField('boolean')
+        BOOL_OPT: boolean = false;
+      }
+
+      const declared = new SyncStatsEnvs();
+      const active = new SyncStatsEnvs();
+      active.AI_LLM_TIMEOUT_MS = 95_000;
+      active.JSON_OPT = { items: ['env-base'] };
+      const baseline = structuredClone(active);
+      const rows: Array<Record<string, unknown>> = [
+        {
+          key: 'API_KEY',
+          scope: 'shared',
+          value: 'keep-api-key',
+          format: 'string',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'AI_LLM_MAX_RETRIES',
+          scope: 'shared',
+          value: '2',
+          format: 'number',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'PRISMA_TRANSACTION_TIMEOUT',
+          scope: 'shared',
+          value: '30000',
+          format: 'number',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'I18N_EXCEPTION_ENABLED',
+          scope: 'shared',
+          value: 'false',
+          format: 'boolean',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'AI_LLM_TIMEOUT_MS',
+          scope: 'shared',
+          value: '60000',
+          format: 'number',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'JSON_OPT',
+          scope: 'shared',
+          value: '{"items":["db"]}',
+          format: 'json',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+        {
+          key: 'BOOL_OPT',
+          scope: 'shared',
+          value: 'true',
+          format: 'boolean',
+          deprecatedAt: null,
+          createdBy: 'sample-app',
+        },
+      ];
+      const prisma = buildStatefulDbMock(rows);
+
+      // Seed valid DB overrides first
+      const seedStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+        scope: 'sample-app',
+        baseline,
+      });
+      expect(seedStats.runtimeOverridesApplied).toBe(4);
+      expect(active.AI_LLM_TIMEOUT_MS).toBe(60_000);
+      expect(active.JSON_OPT).toEqual({ items: ['db'] });
+      expect(active.BOOL_OPT).toBe(true);
+
+      // Invalid JSON and invalid values: Safe-Reject (keep previous effective values, NOT missing, NOT reset)
+      rows.find((r) => r.key === 'JSON_OPT')!.value = '{oops';
+      rows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '500';
+      rows.find((r) => r.key === 'BOOL_OPT')!.value = 'yes';
+      const invalidStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+        scope: 'sample-app',
+        baseline,
+      });
+      expect(active.JSON_OPT).toEqual({ items: ['db'] });
+      expect(active.AI_LLM_TIMEOUT_MS).toBe(60_000);
+      expect(active.BOOL_OPT).toBe(true);
+      expect(invalidStats.runtimeInvalidDBValue).toBe(3);
+      expect(invalidStats.runtimeMissingDBValue).toBe(0);
+      expect(invalidStats.runtimeOverridesReset).toBe(0);
+
+      // Restore valid values, then clear JSON_OPT to null WITHOUT baseline -> keeps DB override (legacy skip behavior)
+      rows.find((r) => r.key === 'JSON_OPT')!.value = null;
+      rows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '60000';
+      rows.find((r) => r.key === 'BOOL_OPT')!.value = 'true';
+      const noBaselineStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+        scope: 'sample-app',
+      });
+      expect(active.JSON_OPT).toEqual({ items: ['db'] });
+      expect(noBaselineStats.runtimeMissingDBValue).toBeGreaterThanOrEqual(1);
+      expect(noBaselineStats.runtimeOverridesReset).toBe(0);
+
+      // Clear with baseline -> resets once (runtimeOverridesReset === 1), idempotent on repeat (=== 0)
+      const resetStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+        scope: 'sample-app',
+        baseline,
+      });
+      expect(active.JSON_OPT).toEqual({ items: ['env-base'] });
+      expect(resetStats.runtimeOverridesReset).toBe(1);
+
+      const repeatStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+        scope: 'sample-app',
+        baseline,
+      });
+      expect(active.JSON_OPT).toEqual({ items: ['env-base'] });
+      expect(repeatStats.runtimeOverridesReset).toBe(0);
     });
   });
 });
