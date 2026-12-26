@@ -1,5 +1,15 @@
 # Migrations
 
+## New `languagePolicy: 'fixed-dialogue'` option in `PromptBuilder`
+
+`PromptLanguagePolicy` now accepts `'fixed-dialogue'` alongside `'dialogue'` (default) and `'system-output'`. It locks user-facing replies
+to the configured language regardless of structured inputs, field names, or stored records in the context.
+
+- **`language` is required and non-blank:** both `PromptBuilder.from(...)` and `new PromptBuilder(...).language(lang, 'fixed-dialogue').build()`
+  trim `language` and throw `Oops.Panic.Config` (`oopsCode: 'GN11'`) when it is omitted, empty, or whitespace-only.
+- **`languageStanding` is ignored** under `'fixed-dialogue'` so the fixed policy stays the single source of truth.
+- **Backward compatible:** existing `'dialogue'` (including omitted `languagePolicy`) and `'system-output'` outputs are byte-for-byte unchanged.
+
 ## `@LocalOnly()` no longer trusts `X-Forwarded-For`
 
 The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now

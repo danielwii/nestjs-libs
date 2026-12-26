@@ -386,6 +386,107 @@ describe('PromptBuilder', () => {
     expect(rendered).not.toContain("Match the user's current message language");
   });
 
+  describe('fixed-dialogue language policy', () => {
+    const renderOptions = { now: '2024-01-15T02:30:00Z', timezone: 'UTC' } as const;
+    const expectedLine = (label: string) =>
+      `<language priority="critical">Response language: "${label}". Always write your reply to the user in this language (and the script named here, if any), regardless of the language of structured inputs, field names, or stored records in the context.</language>`;
+
+    const cases: ReadonlyArray<{ input: string; label: string; stored: string }> = [
+      { input: 'en', label: 'English', stored: 'en' },
+      { input: 'zh-Hans', label: 'Simplified Chinese', stored: 'zh-Hans' },
+      { input: 'zh-Hant-TW', label: 'Traditional Chinese (zh-Hant-TW)', stored: 'zh-Hant-TW' },
+      { input: 'fr', label: 'French', stored: 'fr' },
+      { input: '  fr  ', label: 'French', stored: 'fr' },
+    ];
+
+    for (const { input, label, stored } of cases) {
+      it(`renders exact fixed-dialogue sentence for ${JSON.stringify(input)} via both entries`, () => {
+        const fromPrompt = PromptBuilder.from({
+          id: 'fixed-dialogue-test',
+          role: 'Assistant',
+          objective: 'Reply to the user',
+          language: input,
+          languagePolicy: 'fixed-dialogue',
+        });
+        const fluentPrompt = new PromptBuilder('fixed-dialogue-test', '1.0')
+          .role('Assistant')
+          .objective('Reply to the user')
+          .language(input, 'fixed-dialogue')
+          .build();
+
+        expect(fromPrompt.data.language).toBe(stored);
+        expect(fluentPrompt.data.language).toBe(stored);
+
+        const fromText = fromPrompt.compile(renderOptions).text;
+        const fluentText = fluentPrompt.compile(renderOptions).text;
+        expect(fluentText).toBe(fromText);
+        expect(fromText).toContain(expectedLine(label));
+        expect(fromText).not.toContain("user's current message");
+        expect(fromText).not.toContain('Preferred response language');
+        expect(fromText).not.toContain('System output language');
+        expect(fromText).not.toContain('storage');
+        expect(fromText).not.toContain('cards');
+        expect(fromText).not.toContain('verbatim');
+      });
+    }
+
+    it('ignores languageStanding on both PromptBuilder.from and fluent chain', () => {
+      const passage = 'The user explicitly asked you to speak English with them — treat this as a standing request.';
+      const fromText = PromptBuilder.from({
+        id: 'fixed-dialogue-standing',
+        role: 'Assistant',
+        objective: 'Reply to the user',
+        language: 'zh-Hant-TW',
+        languagePolicy: 'fixed-dialogue',
+        languageStanding: passage,
+      }).compile(renderOptions).text;
+      const fluentText = new PromptBuilder('fixed-dialogue-standing', '1.0')
+        .role('Assistant')
+        .objective('Reply to the user')
+        .language('zh-Hant-TW', 'fixed-dialogue')
+        .languageStanding(passage)
+        .build()
+        .compile(renderOptions).text;
+
+      expect(fluentText).toBe(fromText);
+      expect(fromText).toContain(expectedLine('Traditional Chinese (zh-Hant-TW)'));
+      expect(fromText).not.toContain('Standing language request');
+      expect(fromText).not.toContain(passage);
+    });
+
+    for (const invalidLang of [undefined, '', '   \t\n '] as const) {
+      it(`throws Oops.Panic.Config for invalid language ${JSON.stringify(invalidLang)} on both entries`, () => {
+        const buildFrom = () =>
+          PromptBuilder.from({
+            id: 'fixed-dialogue-invalid',
+            role: 'Assistant',
+            objective: 'Reply to the user',
+            language: invalidLang,
+            languagePolicy: 'fixed-dialogue',
+          });
+        const buildFluent = () =>
+          new PromptBuilder('fixed-dialogue-invalid', '1.0')
+            .role('Assistant')
+            .objective('Reply to the user')
+            .language(invalidLang, 'fixed-dialogue')
+            .build();
+
+        for (const fn of [buildFrom, buildFluent]) {
+          expect(fn).toThrow(Oops.Panic);
+          try {
+            fn();
+          } catch (error) {
+            expect(error).toMatchObject({
+              httpStatus: 500,
+              errorCode: ErrorCodes.SYSTEM_CONFIG_ERROR,
+              oopsCode: 'GN11',
+            });
+          }
+        }
+      });
+    }
+  });
+
   // The Now line is a clock display; offsets do not acquire geographic attribution.
   for (const timezone of ['+8', '+08:00']) {
     it(`displays fixed offset ${timezone}`, () => {
