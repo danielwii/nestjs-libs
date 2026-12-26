@@ -948,7 +948,10 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
       this.logger.debug`${'#sync skipped (noDB mode)'}`;
       return;
     }
-    await AppConfigure.syncFromDB(prisma, this.declaredDefaults, this.vars, { scope: this.options.scope });
+    await AppConfigure.syncFromDB(prisma, this.declaredDefaults, this.vars, {
+      scope: this.options.scope,
+      baseline: this.originalVars,
+    });
     syncBaseDatabaseFieldsToSysEnv(this.vars as unknown as Record<string, unknown>);
   }
 
@@ -957,7 +960,7 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
     /** Declared default per managed field; stored as `defaultValue`, so it must not carry environment values. */
     declaredDefaults: object,
     activeEnvs: T,
-    options?: { scope?: string },
+    options?: { scope?: string; baseline?: object },
   ) {
     const SHARED = 'shared';
     const rawScope = options?.scope;
@@ -1038,6 +1041,7 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
     const stats = {
       runtimeOverridesApplied: 0,
       runtimeOverridesUnchanged: 0,
+      runtimeOverridesReset: 0,
       runtimeMissingDBValue: 0,
       runtimeInvalidDBValue: 0,
       metadataDeprecatedMarked: 0,
@@ -1047,6 +1051,16 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
       metadataUpdateFailed: 0,
       metadataSkippedNotOwned: 0,
       metadataDefaultConflicts: 0,
+    };
+    const baseline = options?.baseline as Record<string, unknown> | undefined;
+    const cloneBaselineValue = (value: unknown, fieldName: string): unknown => {
+      if (typeof value !== 'object' || value === null) return value;
+      try {
+        return structuredClone(value);
+      } catch (error) {
+        logger.warning`#syncFromDB failed to clone baseline for ${fieldName}: ${error instanceof Error ? error.message : String(error)}`;
+        return value;
+      }
     };
     const metadata = projectScope ? planSettingMetadata(fields, appSettings, projectScope) : undefined;
     if (metadata) {
@@ -1070,13 +1084,23 @@ export class AppConfigure<T extends AbstractEnvironmentVariables> {
           try {
             value = typeof raw === 'string' ? JSON.parse(raw) : raw;
           } catch {
-            value = null;
+            stats.runtimeInvalidDBValue++;
             logger.warning`#syncFromDB invalid stored JSON for ${field.field}`;
+            continue;
           }
         }
       }
       if (value == null) {
         stats.runtimeMissingDBValue++;
+        if (baseline) {
+          const rawBaseline = Object.hasOwn(baseline, field.field) ? baseline[field.field] : field.defaultValue;
+          const baselineValue = cloneBaselineValue(rawBaseline, field.field);
+          if (!_.isEqual(field.value, baselineValue)) {
+            (activeEnvs as Record<string, unknown>)[field.field] = baselineValue;
+            stats.runtimeOverridesReset++;
+            logger.info`#syncFromDB reset cleared override for ${field.field}`;
+          }
+        }
         continue;
       }
       const validated = validateDbValue(field.field, value);

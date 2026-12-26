@@ -1,5 +1,19 @@
 # Migrations
 
+## `AppConfigure.sync()` now resets cleared or deleted database overrides to the startup baseline
+
+Previously, `AppConfigure.syncFromDB` skipped fields whose stored value was `null`, blank (for non-`string` formats), or deleted, leaving
+the previous database override in `vars` and `SysEnv` until restart. It also turned invalid JSON into `null` and counted it as missing.
+
+- **`AppConfigure.sync()`** now passes `baseline: this.originalVars` (startup environment values taking precedence over declared defaults,
+  matching `createEnvConfig().sync()`). Clearing a stored value to `null` (or blank / JSON `null` for non-`string` formats) or deleting
+  the row restores both `vars` and `SysEnv` to the baseline value and increments `stats.runtimeOverridesReset` (idempotent when unchanged).
+  An explicit empty string `''` on a `format: 'string'` field remains a valid override.
+- **Invalid JSON and invalid values remain Safe-Reject:** malformed JSON now increments `stats.runtimeInvalidDBValue` and keeps the
+  previous effective value instead of counting as missing or resetting to baseline.
+- **Static `AppConfigure.syncFromDB()` callers** keep the existing skip behavior unless they pass `options.baseline`.
+  `declaredDefaults` remains purely code-declared defaults for metadata writes and conflict detection.
+
 ## `@LocalOnly()` no longer trusts `X-Forwarded-For`
 
 The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now
