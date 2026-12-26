@@ -2572,29 +2572,24 @@ export class LLM {
         // safeParse 验证：fail fast，不兜底修复
         const parseResult = schema.safeParse(preprocessed);
         if (!parseResult.success) {
-          // 完整打印原始 tool call 输出——这是诊断 validation 失败的关键证据
-          LLM.logger.warning`[LLM:validation-failed] id=${id} rawInput=${JSON.stringify(rawInput)}`;
-          LLM.logger.warning`[LLM:validation-failed] id=${id} preprocessed=${JSON.stringify(preprocessed)}`;
-
+          const safeSerializedLength = (value: unknown): number => {
+            try {
+              const serialized: string | undefined = JSON.stringify(value);
+              return typeof serialized === 'string' ? serialized.length : 0;
+            } catch {
+              return -1;
+            }
+          };
+          const rawInputLength = safeSerializedLength(rawInput);
+          const preprocessedLength = safeSerializedLength(preprocessed);
+          const issueCount = parseResult.error.issues.length;
           const issues = parseResult.error.issues
             .slice(0, 5)
-            .map((i) => {
-              // 从原始输入中提取失败字段的实际值
-              let actual: unknown = preprocessed;
-              for (const seg of i.path) {
-                if (actual != null && typeof actual === 'object') {
-                  actual = (actual as Record<string, unknown>)[String(seg)];
-                } else {
-                  actual = undefined;
-                  break;
-                }
-              }
-              const actualStr = actual === undefined ? '' : ` (got ${JSON.stringify(actual)})`;
-              return `${i.path.join('.')}: ${i.message}${actualStr}`;
-            })
+            .map((issue) => `${issue.path.map(String).join('.') || '<root>'}:${issue.code}`)
             .join('; ');
-          // Diagnostic detail goes to the log; the error message stays the same for every validation failure.
-          LLM.logger.warning`[LLM:validation-failed] id=${id} issues=${issues}`;
+          // Structural diagnostics only: never log raw model output, rejected field values, or custom issue messages.
+          LLM.logger
+            .warning`[LLM:validation-failed] id=${id} rawInputLength=${rawInputLength} preprocessedLength=${preprocessedLength} issueCount=${issueCount} issues=${issues}`;
           throw Oops.Panic.AIObjectGenerationFailed(modelKey, 'validation-failed', { cause: parseResult.error });
         }
 
@@ -2948,8 +2943,11 @@ export class LLM {
           });
 
           if (!response.ok) {
-            const errorText = await response.text();
-            throw Oops.Panic.ExternalService('jina', `API error: ${response.status} - ${errorText}`);
+            const errorText = await response.text().catch(() => '');
+            throw Oops.Panic.ExternalService(
+              'jina',
+              `API error: HTTP ${response.status} (bodyLength=${errorText.length})`,
+            );
           }
 
           const result = (await response.json()) as {
@@ -2993,8 +2991,11 @@ export class LLM {
           });
 
           if (!response.ok) {
-            const errorText = await response.text();
-            throw Oops.Panic.ExternalService('voyage', `API error: ${response.status} - ${errorText}`);
+            const errorText = await response.text().catch(() => '');
+            throw Oops.Panic.ExternalService(
+              'voyage',
+              `API error: HTTP ${response.status} (bodyLength=${errorText.length})`,
+            );
           }
 
           const result = (await response.json()) as {
@@ -3051,8 +3052,11 @@ export class LLM {
           });
 
           if (!response.ok) {
-            const errorText = await response.text();
-            throw Oops.Panic.ExternalService('gemini', `API error: ${response.status} - ${errorText}`);
+            const errorText = await response.text().catch(() => '');
+            throw Oops.Panic.ExternalService(
+              'gemini',
+              `API error: HTTP ${response.status} (bodyLength=${errorText.length})`,
+            );
           }
 
           const result = (await response.json()) as {

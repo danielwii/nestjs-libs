@@ -5,6 +5,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 
 import { OOPS_ERROR_METADATA_KEY } from './error-codes';
 import { toErrorDescriptor } from './error-descriptor';
+import { redactExceptionForLog, redactUpstreamGrpcErrorText } from './grpc-error-redaction';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 
@@ -232,7 +233,7 @@ export class GrpcExceptionFilter implements ExceptionFilter {
   private handleRpcException(exception: RpcException): Observable<never> {
     const serialized = this.serializeRpcException(exception);
 
-    this.logger.warning`[RpcException] ${serialized.details}`;
+    this.logger.warning`[RpcException] ${redactUpstreamGrpcErrorText(serialized.details)}`;
 
     return throwError(() => serialized);
   }
@@ -273,15 +274,16 @@ export class GrpcExceptionFilter implements ExceptionFilter {
   }
 
   private handleUnexpectedError(exception: unknown, host: ArgumentsHost): Observable<never> {
-    this.logger.error`[UnknownError] ${exception}`;
+    this.logger.error`[UnknownError] ${redactExceptionForLog(exception)}`;
     this.captureFatalToSentry(exception, host);
 
+    const rawInternalDetails = exception instanceof Error ? exception.message : String(exception);
     const grpcError: GrpcError = {
       httpStatus: 500,
       errorCode: '0x0401', // SYSTEM_INTERNAL_ERROR
       businessCode: 'INTERNAL_ERROR',
       userMessage: '服务内部错误，请稍后重试',
-      internalDetails: exception instanceof Error ? exception.message : String(exception),
+      internalDetails: redactUpstreamGrpcErrorText(rawInternalDetails),
       provider: this.provider,
     };
 

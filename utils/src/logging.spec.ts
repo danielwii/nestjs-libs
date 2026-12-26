@@ -140,13 +140,55 @@ describe('logging.utils', () => {
       expect(ptr).toBe('[Object]');
     });
 
-    it('should fallback to inspect if instanceToPlain fails', () => {
-      const circular: Record<string, unknown> = {};
+    it('should handle circular objects without crashing or leaking nested Error custom properties', () => {
+      const secretSentence = 'Tag "Alice Secret" is stale';
+      const oopsLike = Object.assign(new Error('0x0504TAG_STALE'), {
+        userMessage: secretSentence,
+        httpStatus: 422,
+      });
+      const circular: Record<string, unknown> = { error: oopsLike };
       circular.self = circular;
-      const result = r(circular);
-      // Just check it returns a string containing circular information without crashing
-      expect(typeof result).toBe('string');
-      expect(result.toLowerCase()).toContain('circular');
+
+      for (const env of ['development', 'production'] as const) {
+        process.env.NODE_ENV = env;
+        const result = r(circular);
+        expect(typeof result).toBe('string');
+        expect(result.toLowerCase()).toContain('circular');
+        expect(result).toContain('0x0504TAG_STALE');
+        expect(result).not.toContain(secretSentence);
+      }
+    });
+
+    it('should serialize nested Error objects to { name, message, stack } and strip userMessage in both dev and prod', () => {
+      const secretSentence = 'Tag "Bob Nested" is stale';
+      const oopsLike = Object.assign(new Error('0x0504TAG_STALE'), {
+        userMessage: secretSentence,
+        httpStatus: 422,
+      });
+      oopsLike.name = 'Oops';
+      const container = {
+        error: oopsLike,
+        list: [oopsLike],
+        map: new Map([['err', oopsLike]]),
+      };
+
+      for (const env of ['development', 'production'] as const) {
+        process.env.NODE_ENV = env;
+        const plain = toPlain(container) as {
+          error: Record<string, unknown>;
+          list: Record<string, unknown>[];
+          map: { err: Record<string, unknown> };
+        };
+        expect(plain.error.name).toBe('Oops');
+        expect(plain.error.message).toBe('0x0504TAG_STALE');
+        expect(plain.error.userMessage).toBeUndefined();
+        expect(plain.list[0]?.userMessage).toBeUndefined();
+        expect(plain.map.err.userMessage).toBeUndefined();
+
+        const formatted = r(container);
+        expect(formatted).toContain('0x0504TAG_STALE');
+        expect(formatted).not.toContain(secretSentence);
+      }
     });
   });
 

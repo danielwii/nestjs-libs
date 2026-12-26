@@ -7,7 +7,7 @@
  * Used by NestJS logging (nest/logging/configure.ts).
  */
 
-import { r } from './logging';
+import { r, toPlain } from './logging';
 
 // ==================== ANSI Colors ====================
 
@@ -165,9 +165,9 @@ export function prodFormatter(record: LogRecord): string {
     logger: record.category.join('.'),
   };
 
-  // Flatten properties (module, traceId, userId, spanName)
+  // Flatten properties (module, traceId, userId, spanName); sanitize via toPlain so nested Errors never leak userMessage
   for (const [k, v] of Object.entries(record.properties)) {
-    if (v !== undefined && v !== null) entry[k] = v;
+    if (v !== undefined && v !== null) entry[k] = toPlain(v);
   }
 
   if (!entry.traceId) {

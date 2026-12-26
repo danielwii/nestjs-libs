@@ -1,10 +1,14 @@
 import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 import { ApiFetcher } from '@app/utils/fetch';
+import { devFormatter, prodFormatter } from '@app/utils/log-formatter';
 
 import { LLMBatch, OpenRouterBatchClient } from './llm-batch.class';
 
+import { configure, reset } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+
+import type { LogRecord } from '@logtape/logtape';
 
 describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
   const originalFetch = ApiFetcher.fetch;
@@ -190,37 +194,112 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
       }
     });
 
-    it('M7: maps remote 429 to Oops.Block.AIModelRateLimited and 500 to Oops.Panic.ExternalService', async () => {
-      (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () => {
-        return new Response('Rate limit reached', { status: 429 });
-      }) as unknown as typeof fetch;
+    it('M7: maps remote 429 to Oops.Block.AIModelRateLimited and 500 to Oops.Panic.ExternalService without logging raw error body', async () => {
+      const records: LogRecord[] = [];
+      await configure({
+        reset: true,
+        sinks: { memory: (record) => void (record.category[0] !== 'logtape' && records.push(record)) },
+        loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'debug' }],
+      });
 
       try {
-        await LLMBatch.create({
-          model: 'openai/gpt-6-sol',
-          requests: [{ custom_id: '1', body: { messages: [{ role: 'user', content: 'test' }] } }],
-        });
-        expect.unreachable('Should have thrown rate limit exception');
-      } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Block);
-        const oops = err as Oops.Block;
-        expect(oops.httpStatus).toBe(429);
+        const rateLimitBody = 'Rate limit reached: BATCH_SECRET_429_PROBE';
+        (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () => {
+          return new Response(rateLimitBody, { status: 429 });
+        }) as unknown as typeof fetch;
+
+        try {
+          await LLMBatch.create({
+            model: 'openai/gpt-6-sol',
+            requests: [{ custom_id: '1', body: { messages: [{ role: 'user', content: 'test' }] } }],
+          });
+          expect.unreachable('Should have thrown rate limit exception');
+        } catch (err) {
+          expect(err).toBeInstanceOf(Oops.Block);
+          const oops = err as Oops.Block;
+          expect(oops.httpStatus).toBe(429);
+          expect(oops.message).not.toContain('BATCH_SECRET_429_PROBE');
+          expect(String(oops.cause ?? '')).not.toContain('BATCH_SECRET_429_PROBE');
+        }
+
+        const serverErrorBody = 'Internal Server Error: BATCH_SECRET_500_PROBE';
+        (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () => {
+          return new Response(serverErrorBody, { status: 500 });
+        }) as unknown as typeof fetch;
+
+        try {
+          await LLMBatch.create({
+            model: 'openai/gpt-6-sol',
+            requests: [{ custom_id: '1', body: { messages: [{ role: 'user', content: 'test' }] } }],
+          });
+          expect.unreachable('Should have thrown ExternalService exception');
+        } catch (err) {
+          expect(err).toBeInstanceOf(Oops.Panic);
+          const oops = err as Oops;
+          expect(oops.message).toContain('External service error: openrouter');
+          expect(oops.message).toContain(`HTTP 500, bodyLength=${serverErrorBody.length}`);
+          expect(oops.message).not.toContain('BATCH_SECRET_500_PROBE');
+          expect(String(oops.cause ?? '')).not.toContain('BATCH_SECRET_500_PROBE');
+        }
+
+        const prevEnv = process.env.NODE_ENV;
+        let prodOut = '';
+        let devOut = '';
+        try {
+          process.env.NODE_ENV = 'production';
+          prodOut = records.map((r) => prodFormatter(r)).join('\n');
+          process.env.NODE_ENV = 'development';
+          devOut = records.map((r) => devFormatter(r)).join('\n');
+        } finally {
+          process.env.NODE_ENV = prevEnv;
+        }
+        expect(prodOut).toContain(`bodyLength=${rateLimitBody.length}`);
+        expect(prodOut).toContain(`bodyLength=${serverErrorBody.length}`);
+        for (const out of [prodOut, devOut]) {
+          expect(out).not.toContain('BATCH_SECRET_429_PROBE');
+          expect(out).not.toContain('BATCH_SECRET_500_PROBE');
+          expect(out).not.toContain('body=');
+        }
+      } finally {
+        await reset();
       }
+    });
 
-      (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () => {
-        return new Response('Internal Server Error', { status: 500 });
-      }) as unknown as typeof fetch;
+    it('redacts raw response schema issue details when OpenRouter returns an invalid Batch response structure', async () => {
+      const records: LogRecord[] = [];
+      await configure({
+        reset: true,
+        sinks: { memory: (record) => void (record.category[0] !== 'logtape' && records.push(record)) },
+        loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'debug' }],
+      });
 
       try {
-        await LLMBatch.create({
-          model: 'openai/gpt-6-sol',
-          requests: [{ custom_id: '1', body: { messages: [{ role: 'user', content: 'test' }] } }],
-        });
-        expect.unreachable('Should have thrown ExternalService exception');
-      } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Panic);
-        const oops = err as Oops;
-        expect(oops.message).toContain('External service error: openrouter');
+        (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () =>
+          new Response(JSON.stringify({ id: 123, status: 'INVALID_BATCH_TOKEN_9e1c' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })) as unknown as typeof fetch;
+
+        await expect(
+          LLMBatch.create({
+            model: 'openai/gpt-6-sol',
+            requests: [{ custom_id: '1', body: { messages: [{ role: 'user', content: 'test' }] } }],
+          }),
+        ).rejects.toBeInstanceOf(Oops.Panic);
+
+        const prevEnv = process.env.NODE_ENV;
+        let prodOut = '';
+        try {
+          process.env.NODE_ENV = 'production';
+          prodOut = records.map((r) => prodFormatter(r)).join('\n');
+        } finally {
+          process.env.NODE_ENV = prevEnv;
+        }
+        expect(prodOut).toContain('issueCount=2');
+        expect(prodOut).toContain('id:invalid_type');
+        expect(prodOut).not.toContain('INVALID_BATCH_TOKEN_9e1c');
+      } finally {
+        await reset();
       }
     });
   });

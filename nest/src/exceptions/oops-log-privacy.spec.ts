@@ -1,10 +1,15 @@
+import { RpcException } from '@nestjs/microservices';
+
 import { SysEnv } from '@app/env';
+import { getAppLogger } from '@app/utils/app-logger';
+import { devFormatter, prodFormatter } from '@app/utils/log-formatter';
 
 import { LoggerInterceptor } from '../interceptors/logger.interceptor';
 import { AnyExceptionFilter } from './any-exception.filter';
 import { GrpcExceptionFilter } from './grpc-exception.filter';
 import { Oops } from './oops';
 
+import { status as grpcStatus } from '@grpc/grpc-js';
 import { configure, reset } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { firstValueFrom, lastValueFrom, throwError } from 'rxjs';
@@ -167,5 +172,104 @@ describe('the sentence for the user stays out of the logs', () => {
       expect(error.stack).not.toContain(NAME);
       expect(error.userMessage).toBe(sentence);
     }
+  });
+
+  it('log.error({ error }) and objects containing Oops keep userMessage out of both devFormatter and prodFormatter', () => {
+    const logger = getAppLogger('OopsPrivacyProbe');
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      for (const [, code, make] of variants) {
+        records.length = 0;
+        const error = make();
+        logger.error({ error });
+        logger.error('failed with oops', { error, nested: { list: [error] } });
+        logger.error`wrapped oops ${{ error }}`;
+
+        expect(records).toHaveLength(3);
+        for (const record of records) {
+          process.env.NODE_ENV = 'development';
+          const devLine = devFormatter(record);
+          expect(devLine).not.toContain(NAME);
+
+          process.env.NODE_ENV = 'production';
+          const prodLine = prodFormatter(record);
+          expect(prodLine).not.toContain(NAME);
+          expect(prodLine).toContain(code);
+        }
+      }
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('unreconstructed upstream gRPC error keeps userMessage out of [UnknownError], [RpcException], and HTTP/GraphQL logs', async () => {
+    // Capture a real serialized GrpcError JSON emitted by an upstream GrpcExceptionFilter.
+    const upstreamError = new Oops.Block({
+      httpStatus: 409,
+      errorCode: '0x0504',
+      oopsCode: 'TAG_STALE',
+      userMessage: sentence,
+      internalDetails: 'list=l1',
+      provider: 'upstream-svc',
+    });
+    const upstreamJson = String(await exits.gRPC!(upstreamError));
+    expect(upstreamJson).toContain(NAME);
+
+    // 1. Unreconstructed @grpc/grpc-js ServiceError hitting GrpcExceptionFilter [UnknownError]
+    records.length = 0;
+    const serviceError = Object.assign(new Error(`9 FAILED_PRECONDITION: ${upstreamJson}`), {
+      code: grpcStatus.FAILED_PRECONDITION,
+      details: upstreamJson,
+    });
+    const originalMessage = serviceError.message;
+    const host = { getType: () => 'rpc', getArgByIndex: () => undefined } as unknown as ArgumentsHost;
+    const downstreamDetails = await firstValueFrom(
+      new GrpcExceptionFilter('downstream-svc').catch(serviceError, host),
+    ).catch((thrown: { details: string }) => thrown.details);
+
+    const formatBoth = () => {
+      const prevEnv = process.env.NODE_ENV;
+      try {
+        process.env.NODE_ENV = 'production';
+        const prod = records.map((r) => prodFormatter(r)).join('\n');
+        process.env.NODE_ENV = 'development';
+        const dev = records.map((r) => devFormatter(r)).join('\n');
+        return { prod, dev };
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+      }
+    };
+
+    expect(serviceError.message).toBe(originalMessage);
+    expect(downstreamDetails).not.toContain(NAME);
+    expect(downstreamDetails).toContain('TAG_STALE');
+    expect(downstreamDetails).toContain('list=l1');
+    const unknownOut = formatBoth();
+    expect(unknownOut.prod).not.toContain(NAME);
+    expect(unknownOut.dev).not.toContain(NAME);
+    expect(unknownOut.prod).toContain('TAG_STALE');
+
+    // 2. RpcException wrapping upstream GrpcError JSON: wire keeps userMessage, log strips it
+    records.length = 0;
+    const rpcWire = await firstValueFrom(
+      new GrpcExceptionFilter('downstream-svc').catch(
+        new RpcException({ code: grpcStatus.FAILED_PRECONDITION, details: upstreamJson }),
+        host,
+      ),
+    ).catch((thrown: { details: string }) => thrown.details);
+    expect(rpcWire).toContain(NAME);
+    const rpcOut = formatBoth();
+    expect(rpcOut.prod).not.toContain(NAME);
+    expect(rpcOut.dev).not.toContain(NAME);
+    expect(rpcOut.prod).toContain('TAG_STALE');
+
+    // 3. Same unreconstructed ServiceError hitting AnyExceptionFilter (HTTP & GraphQL)
+    records.length = 0;
+    await exits.HTTP!(serviceError as unknown as OopsError);
+    await exits.GraphQL!(serviceError as unknown as OopsError);
+    const anyOut = formatBoth();
+    expect(anyOut.prod).not.toContain(NAME);
+    expect(anyOut.dev).not.toContain(NAME);
+    expect(anyOut.prod).toContain('TAG_STALE');
   });
 });
