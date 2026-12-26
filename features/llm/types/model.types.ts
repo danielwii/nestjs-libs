@@ -595,7 +595,7 @@ export interface LLMModelRegistry {
   'openrouter:anthropic/claude-haiku-4.5': ModelConfig<'openrouter'>;
   /**
    * Claude Haiku 5.5 — OpenRouter anthropic/claude-haiku-5.5。from $0.10/$0.50 per 1M。
-   * thinking 預設開，沒有 live 探測，不標 reasoningRequired。
+   * thinking 預設開，可關閉（2026-12-23 實測），不標 reasoningRequired。
    *
    * @see https://openrouter.ai/anthropic/claude-haiku-5.5
    */
@@ -1181,6 +1181,11 @@ function findRemovedModelSpecParam(params: URLSearchParams): readonly [string, s
     if (params.has(removed)) return [removed, canonical];
   }
   return undefined;
+}
+
+function findRemovedParamInSpec(spec: string): readonly [string, string] | undefined {
+  const qIdx = spec.indexOf('?');
+  return qIdx === -1 ? undefined : findRemovedModelSpecParam(new URLSearchParams(spec.slice(qIdx + 1)));
 }
 
 function parseProviderFromKey(key: LLMModelKey): LLMProviderType {
@@ -2358,6 +2363,15 @@ export interface LLMConfigurationValidationResult {
  * 验证单个 Model Key
  */
 export function validateModelKey(modelKey: string): { valid: boolean; error?: string } {
+  const removedParam = findRemovedParamInSpec(modelKey);
+  if (removedParam) {
+    const [removed, canonical] = removedParam;
+    return {
+      valid: false,
+      error: `Model spec parameter "${removed}" has been removed; use "${canonical}" in "${modelKey}"`,
+    };
+  }
+
   // 检查 Model 是否已注册（支持 spec 格式）
   if (!isModelSpecValid(modelKey)) {
     return {
@@ -2483,6 +2497,20 @@ function buildParamFallbackSuggestion(key: LLMModelKey): string {
  *   after param-level fallback (runtime will use that effort).
  */
 export function validateModelSpec(spec: string, options?: { thinking?: ThinkingEffortLevel }): ModelSpecValidation {
+  const removedParam = findRemovedParamInSpec(spec);
+  if (removedParam) {
+    const [removed, canonical] = removedParam;
+    return {
+      ok: false,
+      issues: [
+        {
+          code: 'REMOVED_PARAM',
+          message: `Model spec parameter "${removed}" has been removed; use "${canonical}" in "${spec}"`,
+        },
+      ],
+    };
+  }
+
   if (!isModelSpecValid(spec)) {
     return {
       ok: false,

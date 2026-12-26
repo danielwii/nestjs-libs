@@ -137,7 +137,12 @@ describe('toPublicError (T15)', () => {
       verbatim: true,
     });
     const fetchError = Object.assign(new Error(SECRET), { name: 'FetchError' });
-    for (const error of [fetchError, new Error(SECRET)]) {
+    const prismaError = Object.assign(new Error(SECRET), {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2002',
+      clientVersion: '7.10.1',
+    });
+    for (const error of [prismaError, fetchError, new Error(SECRET)]) {
       const result = toPublicError(error, policy, device);
       expect(result.verbatim).toBeUndefined();
       expect(result.source).not.toContain('req_9f3');
@@ -337,13 +342,59 @@ describe('AnyExceptionFilter exits (T16)', () => {
         new BadRequestException(Array.from({ length: 12 }, (_, i) => `bad field ${i}.`)),
       );
       await http(new AnyExceptionFilter(), Oops.Validation('for the user', 'oops text'));
+      await http(
+        new AnyExceptionFilter(),
+        new Oops({
+          errorCode: '0x0101',
+          oopsCode: 'T422',
+          userMessage: 'for the user',
+          internalDetails: 'http 422 oops text',
+        }),
+      );
       await http(new AnyExceptionFilter(), Oops.Panic.Database('panic text'));
       await http(new AnyExceptionFilter(), new Error('unknown text'));
       await graphql(new AnyExceptionFilter(), Oops.Validation('for the user', 'graphql oops text'));
+      await graphql(
+        new AnyExceptionFilter(),
+        new Oops({
+          errorCode: '0x0101',
+          oopsCode: 'G422',
+          userMessage: 'for the user',
+          internalDetails: 'graphql 422 oops text',
+        }),
+      );
+      await graphql(new AnyExceptionFilter(), Oops.Panic.Database('graphql panic text'));
       await graphql(new AnyExceptionFilter(), new Error('graphql unknown text'));
       const gift = z.object({ gift: z.union([z.string(), z.object({ amount: z.number('amount is required') })]) });
       await http(new AnyExceptionFilter(), gift.safeParse({ gift: {} }).error);
+      // N1: a union with >10 nested issues must not evict a sibling top-level field from the 10-item cap
+      const wideUnion = z.object({
+        gift: z.union([
+          z.object({ a1: z.string(), a2: z.string(), a3: z.string(), a4: z.string() }),
+          z.object({ b1: z.string(), b2: z.string(), b3: z.string(), b4: z.string() }),
+          z.object({ c1: z.string(), c2: z.string(), c3: z.string(), c4: z.string() }),
+        ]),
+        name: z.string('name is required'),
+      });
+      await http(new AnyExceptionFilter(), wideUnion.safeParse({ gift: {}, name: 123 }).error);
+      // N3: record key errors use `issues` instead of `errors`
+      const recordSchema = z.object({
+        record: z.record(z.string().regex(/^x/, 'key must start with x'), z.number()),
+      });
+      await http(new AnyExceptionFilter(), recordSchema.safeParse({ record: { bad: 1 } }).error);
+      // N2: ValidationError logs `property` name (not value); generic object logs keys; flattenError logs `fieldErrors` keys
       await http(new AnyExceptionFilter(), new BadRequestException([{ property: 'email', value: 'user@example.com' }]));
+      await http(new AnyExceptionFilter(), new BadRequestException([{ foo: 'secret-val', bar: 2 }]));
+      const flat = z.flattenError(
+        z
+          .object({
+            email: z.string(),
+            age: z.number({ error: 'AGE_ERR_SENTINEL_7a2c' }),
+          })
+          .safeParse({ email: 1, age: 'bad-age-val' }).error!,
+      );
+      expect(JSON.stringify(flat)).toContain('AGE_ERR_SENTINEL_7a2c');
+      await http(new AnyExceptionFilter(), new BadRequestException({ message: flat }));
     } finally {
       await resetLogTape();
     }
@@ -351,10 +402,10 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(line).toContain(SECRET);
     expect(line).toContain('route=/api/things/42');
     expect(line).not.toContain('token=t');
-    for (const text of ['oops text', 'panic text', 'unknown text']) {
+    for (const text of ['oops text', 'http 422 oops text', 'panic text', 'unknown text']) {
       expect(lines.find((entry) => entry.includes(text))).toContain('route=/api/things/42');
     }
-    for (const text of ['graphql oops text', 'graphql unknown text']) {
+    for (const text of ['graphql oops text', 'graphql 422 oops text', 'graphql panic text', 'graphql unknown text']) {
       expect(lines.find((entry) => entry.includes(text))).toContain('route=/graphql');
     }
     expect(lines.join('')).not.toContain('token=t');
@@ -365,8 +416,17 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(lines.some((entry) => entry.includes('name must be a string; age must be an integer'))).toBe(true);
     expect(lines.some((entry) => entry.includes('items.0: Invalid input'))).toBe(true);
     expect(lines.some((entry) => entry.includes('gift.amount: amount is required'))).toBe(true);
-    expect(lines.some((entry) => entry.includes('{property, value}'))).toBe(true);
+    const wideLine = lines.find((entry) => entry.includes('name: name is required'));
+    expect(wideLine).toBeDefined();
+    expect(wideLine).toContain('gift:');
+    expect(wideLine).toContain('(+4)');
+    expect(lines.some((entry) => entry.includes('record.bad: key must start with x'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('property=email'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('{foo, bar}'))).toBe(true);
+    expect(lines.some((entry) => entry.includes('fieldErrors=[email, age]'))).toBe(true);
     expect(lines.join('')).not.toContain('user@example.com');
+    expect(lines.join('')).not.toContain('secret-val');
+    expect(lines.join('')).not.toContain('AGE_ERR_SENTINEL_7a2c');
   });
 
   it('does not leak framework text without any translation service', async () => {
