@@ -7,6 +7,7 @@ import { ApiFetcher } from '@app/utils/fetch';
 import { prodFormatter } from '@app/utils/log-formatter';
 
 import { sentryStructureOptions } from '../../../sentry-structure';
+import { DecideHttpError } from '../decide/decide-http-error';
 import {
   extractSanitizedApiErrorDiagnostics,
   findApiCallError,
@@ -94,6 +95,65 @@ describe('extractSanitizedApiErrorDiagnostics', () => {
     expect(serialized).not.toContain('sk-raw-secret-abcdef123456');
     expect(serialized).not.toContain('sk-header-secret-123456');
     expect(serialized).not.toContain('Customer PII');
+  });
+
+  it('extracts allowlisted diagnostics from DecideHttpError through OopsError cause without leaking free text or synthesizing absent fields', () => {
+    const typeSafeCause = new DecideHttpError(
+      'typesafe',
+      'typesafe:jev-1.14.0',
+      400,
+      { detail: { error_type: 'max_tokens_exceeded', message: 'PRIVATE_DECIDE_PROMPT sk-secret-abcdef123456' } },
+      'typesafe Decision API failed with status 400',
+    );
+    const wrapped = Oops.Panic.AIModelError('typesafe:jev-1.14.0', 'rejected', { cause: typeSafeCause });
+    const diag = extractSanitizedApiErrorDiagnostics(wrapped);
+    expect(diag).toEqual({
+      statusCode: 400,
+      providerName: 'TypeSafe',
+      errorType: 'max_tokens_exceeded',
+    });
+    const sentry = projectLlmDiagnosticsForSentry(
+      { id: 'decide-1', method: 'decide', model: 'typesafe:jev-1.14.0' },
+      diag,
+    );
+    expect(sentry.tags).toEqual({
+      'llm.id': 'decide-1',
+      'llm.method': 'decide',
+      'llm.model': 'typesafe:jev-1.14.0',
+      'llm.status_code': '400',
+      'llm.upstream_provider': 'TypeSafe',
+      'llm.error_type': 'max_tokens_exceeded',
+    });
+    expect(sentry.tags['llm.error_code']).toBeUndefined();
+    expect(JSON.stringify(sentry)).not.toContain('PRIVATE_DECIDE_PROMPT');
+    expect(JSON.stringify(sentry)).not.toContain('sk-secret-abcdef123456');
+
+    const openAiCause = new DecideHttpError(
+      'openai',
+      'openai:gpt-6-luna',
+      400,
+      { error: { code: 'invalid_schema', type: 'invalid_request_error', message: 'FREE_TEXT_ECHO' } },
+      'openai Decision API failed with status 400',
+    );
+    expect(extractSanitizedApiErrorDiagnostics(openAiCause)).toEqual({
+      statusCode: 400,
+      providerName: 'OpenAI',
+      errorCode: 'invalid_schema',
+      errorType: 'invalid_request_error',
+    });
+
+    // Payload with only free-text message yields only statusCode + providerName (no synthesized code/type)
+    const bareCause = new DecideHttpError(
+      'typesafe',
+      'typesafe:jev-1.14.0',
+      402,
+      { message: 'Insufficient credits for user@example.com' },
+      'typesafe Decision API failed with status 402',
+    );
+    expect(extractSanitizedApiErrorDiagnostics(bareCause)).toEqual({
+      statusCode: 402,
+      providerName: 'TypeSafe',
+    });
   });
 
   it('unwraps APICallError through RetryError (lastError and errors[] fallback), NoOutputGeneratedError, OopsError, depth 8/9, and cycles', () => {

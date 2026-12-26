@@ -1,5 +1,41 @@
 # Migrations
 
+## Internal, config, and upstream Decision 400/422 errors are now `Oops.Panic` (500) instead of `Oops.Validation` (400)
+
+21 call sites inside this library previously threw `Oops.Validation` (HTTP `400`, `0x0101GN01`, echoing internal/provider English text into
+`userMessage`) for configuration errors, programmer invariant violations, or upstream Decision API HTTP `400`/`422` rejections:
+
+- **Configuration failures (`Oops.Panic.Config`, HTTP `500`, `0x0402GN11`, `服务配置异常，请联系管理员`)**:
+  `env/src/schema-config-sync.ts` (3 sites: format mismatch, invalid JSON, schema snapshot rejected) and `nest/src/boot/bootstrap.ts`
+  (`missingSchema: 'reject'` on DTOs without a bound Standard Schema).
+- **Internal caller/invariant violations (`Oops.Panic.Invariant`, HTTP `500`, `0x0403GN08`, `系统内部状态异常，请稍后重试`)**:
+  `utils/src/prompt.ts` (`formatLocalDateTime` missing/invalid timezone), `features/llm/batch/llm-batch.class.ts` (all 6 sites: empty model,
+  invalid batch params, duplicate `custom_id`, empty `batchId` in `get`/`cancel`, non-completed batch in `getResults`), `features/llm/decide/d.ts`
+  (`D.band` / `D.choiceBand` invalid thresholds), `features/llm/decide/decide.client.ts` (6 sites: unsupported binary `DataContent`, `fileUri` on
+  TypeSafe/OpenAI, unsupported question type on Google/OpenAI, empty `questions`), and `features/llm/decide/decide.errors.ts`
+  (`resolveDecisionProvider` unsupported model key).
+- **Upstream Decision API non-safety HTTP `400`/`422` rejections (`Oops.Panic.AIModelError`, HTTP `500`, `0x0305AI01`, `服务暂时不可用，请稍后重试`)**:
+  `classifyDecideError` now preserves the original `DecideHttpError` in `cause`, removes raw `extractErrorDetail` across all `DecideHttpError`
+  statuses (`401`/`403`, `400`/`422` safety & non-safety, `408`/`504`, `5xx`), and writes only allowlisted diagnostics into `internalDetails`.
+  `extractSanitizedApiErrorDiagnostics()` now unwraps `DecideHttpError` (extracting `statusCode`, `providerName`, and valid allowlisted
+  `errorCode`/`errorType` when present in the upstream payload; absent fields are omitted, never synthesized).
+- **Retained HTTP `400` (`Oops.Validation`)**: `googleDecisionContentType` keeps HTTP `400` with neutral Chinese `userMessage`
+  (`不支持该文件格式，请更换后重试`) and English media-type detail in `internalDetails`; `ZodValidationPipe` and GraphQL cursor decoding are unchanged.
+
+### Consumer impact & upgrade notes
+
+- **HTTP / GraphQL / gRPC status shift**: callers previously matching `Oops.Block` / HTTP `400` / `0x0101GN01` on these 21 paths now observe
+  `Oops.Panic` / HTTP `500` (`0x0402GN11`, `0x0403GN08`, or `0x0305AI01`). Over gRPC (`GrpcExceptionFilter`), status maps from
+  `INVALID_ARGUMENT` to `INTERNAL`.
+- **Exception filter Sentry reporting**: NestJS exception filters (`AnyExceptionFilter` / `GrpcExceptionFilter`) now report these 5xx `Oops.Panic`
+  errors to Sentry (previously skipped at 4xx). Inside `LLM.decide`, `LLM.logError` already reported caught failures to Sentry unconditionally;
+  Sentry tags `llm.status_code`, `llm.upstream_provider`, and (when present) `llm.error_code` / `llm.error_type` are now populated from `DecideHttpError`.
+- **Consumers inspecting Decision error status/type**: `err.cause` is a `DecideHttpError` whose `status` remains the upstream `400`/`422`.
+  Switch local diagnostics adapters that previously read outer `err.httpStatus` or parsed `err.internalDetails` JSON to call
+  `extractSanitizedApiErrorDiagnostics(err)`. For retry policies that check `cause.status` after message keywords, verified error types such as
+  `max_tokens_exceeded` remain non-retryable (`cause.status = 400/422`), while policies that match keywords such as `network`/`timeout` before
+  checking status still follow their keyword rules.
+
 ## `@LocalOnly()` no longer trusts `X-Forwarded-For`
 
 The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now

@@ -330,8 +330,9 @@ export class AppStandardSchemaValidationPipe extends StandardSchemaValidationPip
         (metadata.type === 'body' || metadata.type === 'query' || metadata.type === 'param') &&
         isCustomClassMetatype(metadata.metatype)
       ) {
-        const reason = `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`;
-        throw Oops.Validation(reason, reason);
+        throw Oops.Panic.Config(
+          `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`,
+        );
       }
       return value;
     }

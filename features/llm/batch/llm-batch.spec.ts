@@ -103,7 +103,7 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
       expect(body.requests[1]?.body.provider).toEqual({ data_collection: 'deny' });
     });
 
-    it('M2: rejects duplicate custom_id in the same batch with Oops.Validation before HTTP call', async () => {
+    it('M2: rejects duplicate custom_id in the same batch with Oops.Panic.Invariant before HTTP call', async () => {
       let httpCalled = false;
       (ApiFetcher as unknown as { fetch: unknown }).fetch = (async () => {
         httpCalled = true;
@@ -118,29 +118,32 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
             { custom_id: 'duplicate-id', body: { messages: [{ role: 'user', content: '2' }] } },
           ],
         });
-        expect.unreachable('Should have thrown Oops.Validation');
+        expect.unreachable('Should have thrown Oops.Panic.Invariant');
       } catch (err) {
         expect(httpCalled).toBe(false);
-        expect(err).toBeInstanceOf(Oops.Block);
-        const oops = err as Oops.Block;
-        expect(oops.httpStatus).toBe(400);
-        expect(oops.userMessage).toContain('Duplicate custom_id detected');
+        expect(err).toBeInstanceOf(Oops.Panic);
+        const oops = err as Oops.Panic;
+        expect(oops.httpStatus).toBe(500);
+        expect(oops.getCombinedCode()).toBe('0x0403GN08');
+        expect(oops.userMessage).toBe('系统内部状态异常，请稍后重试');
+        expect(oops.internalDetails).toContain('Duplicate custom_id detected');
       }
     });
 
-    it('M3: rejects empty requests list with Oops.Validation', async () => {
+    it('M3: rejects empty requests list with Oops.Panic.Invariant', async () => {
       try {
         await LLMBatch.create({
           model: 'openai/gpt-6-sol',
           requests: [],
         });
-        expect.unreachable('Should have thrown Oops.Validation');
+        expect.unreachable('Should have thrown Oops.Panic.Invariant');
       } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Block);
+        expect(err).toBeInstanceOf(Oops.Panic);
+        expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
       }
     });
 
-    it('rejects model names that normalize to an empty ID with Oops.Validation', async () => {
+    it('rejects model names that normalize to an empty ID with Oops.Panic.Invariant', async () => {
       let httpCalled = false;
       (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async () => {
         httpCalled = true;
@@ -155,7 +158,8 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
         });
         expect.unreachable('Should have rejected whitespace-only model');
       } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Block);
+        expect(err).toBeInstanceOf(Oops.Panic);
+        expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
         expect(httpCalled).toBe(false);
       }
 
@@ -167,9 +171,11 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
         });
         expect.unreachable('Should have rejected prefix-only model');
       } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Block);
-        const oops = err as Oops.Block;
-        expect(oops.userMessage).toContain('Model name cannot be empty');
+        expect(err).toBeInstanceOf(Oops.Panic);
+        const oops = err as Oops.Panic;
+        expect(oops.getCombinedCode()).toBe('0x0403GN08');
+        expect(oops.userMessage).toBe('系统内部状态异常，请稍后重试');
+        expect(oops.internalDetails).toContain('Model name cannot be empty');
         expect(httpCalled).toBe(false);
       }
     });
@@ -249,12 +255,20 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
       expect(res.results?.length).toBe(1);
     });
 
-    it('rejects empty batchId with Oops.Validation', async () => {
+    it('rejects empty batchId with Oops.Panic.Invariant', async () => {
       try {
         await LLMBatch.get('   ');
-        expect.unreachable('Should have thrown Oops.Validation');
+        expect.unreachable('Should have thrown Oops.Panic.Invariant');
       } catch (err) {
-        expect(err).toBeInstanceOf(Oops.Block);
+        expect(err).toBeInstanceOf(Oops.Panic);
+        expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
+      }
+      try {
+        await LLMBatch.cancel('   ');
+        expect.unreachable('Should have thrown Oops.Panic.Invariant');
+      } catch (err) {
+        expect(err).toBeInstanceOf(Oops.Panic);
+        expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
       }
     });
   });
@@ -300,13 +314,19 @@ describe('LLMBatch (Generic OpenRouter Batch SDK)', () => {
       expect(resultsMap.get('user-2')?.response).toEqual({ reply: 'world' });
     });
 
-    it('S1: throws Oops.Validation if batch is not completed', () => {
+    it('S1: throws Oops.Panic.Invariant if batch is not completed', () => {
       const batch = {
         id: 'b1',
         status: 'in_progress' as const,
       };
 
-      expect(() => LLMBatch.getResults(batch)).toThrow(Oops.Block);
+      try {
+        LLMBatch.getResults(batch);
+        expect.unreachable('Should have thrown Oops.Panic.Invariant');
+      } catch (err) {
+        expect(err).toBeInstanceOf(Oops.Panic);
+        expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
+      }
     });
   });
 });
