@@ -21,6 +21,7 @@ import { z } from 'zod';
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
+let savedBedrockApiKey: string | undefined;
 
 interface CapturedRequest {
   url: string;
@@ -34,6 +35,8 @@ let streamResponse: string | undefined;
 const originalFetch = ApiFetcher.fetch;
 
 beforeEach(() => {
+  savedBedrockApiKey = sysEnvMut.AI_BEDROCK_API_KEY;
+  sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
   capturedRequests = [];
   responseStatuses = [400];
   streamResponse = undefined;
@@ -65,6 +68,8 @@ beforeEach(() => {
 
 afterEach(() => {
   (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalFetch;
+  if (savedBedrockApiKey === undefined) delete sysEnvMut.AI_BEDROCK_API_KEY;
+  else sysEnvMut.AI_BEDROCK_API_KEY = savedBedrockApiKey;
   resetLLMClients();
 });
 
@@ -381,5 +386,286 @@ describe('LLM ai namespace', () => {
     expect(objectBody.model).toBe('deepseek/deepseek-v4.1-flash-1017:nitro');
     expect(objectBody.reasoning).toEqual({ enabled: false, effort: 'none' });
     expect((objectBody.response_format as Record<string, unknown> | undefined)?.type).toBe('json_schema');
+  });
+
+  describe('prepareStep replaces providerOptions cleanly (no deep-merge contradictions)', () => {
+    it('generateText: OpenRouter multi-step thinking none -> low keeps step 0 disabled and drops enabled:false on step 1', async () => {
+      const originalMock = (ApiFetcher as unknown as { fetch: typeof fetch }).fetch;
+      let stepCall = 0;
+      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
+        url: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        capturedRequests.push({
+          url: typeof url === 'string' ? url : url instanceof URL ? url.href : url.url,
+          headers: new Headers(init?.headers),
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        stepCall += 1;
+        if (stepCall === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 'chatcmpl-step-0',
+              object: 'chat.completion',
+              created: 0,
+              model: 'fixture-model',
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'call-step-0',
+                        type: 'function',
+                        function: { name: 'lookup', arguments: '{"city":"Taipei"}' },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'chatcmpl-step-1',
+            object: 'chat.completion',
+            created: 0,
+            model: 'fixture-model',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: 'Taipei done' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const result = await LLM.generateText({
+          id: 'ai-step-openrouter-none-to-low',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            tools: { lookup: lookupTool },
+            stopWhen: ({ steps }) => steps.length >= 2,
+            prepareStep: ({ stepNumber }) => (stepNumber === 0 ? undefined : { llm: { thinking: 'low' } }),
+          },
+        });
+        expect(result.text).toBe('Taipei done');
+      } finally {
+        (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalMock;
+      }
+
+      expect(capturedRequests).toHaveLength(2);
+      const step0Body = JSON.parse(capturedRequests[0]!.body!) as Record<string, unknown>;
+      const step1Body = JSON.parse(capturedRequests[1]!.body!) as Record<string, unknown>;
+      expect(step0Body.reasoning).toEqual({ enabled: false, effort: 'none' });
+      expect(step1Body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('generateText: prepareStep returning non-llm patch preserves default providerOptions', async () => {
+      await callIgnoringError(() =>
+        LLM.generateText({
+          id: 'ai-step-non-llm-default-opts',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({ messages: SIMPLE_MESSAGE }),
+          },
+        }),
+      );
+
+      const body = firstJsonBody();
+      expect(body.reasoning).toEqual({ enabled: false, effort: 'none' });
+    });
+
+    it('generateObject: OpenRouter thinking none -> low drops enabled:false', async () => {
+      await callIgnoringError(() =>
+        LLM.generateObject({
+          id: 'ai-step-object-openrouter-none-to-low',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          schema: z.object({ ok: z.boolean() }),
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({ llm: { thinking: 'low' } }),
+          },
+        }),
+      );
+
+      const body = firstJsonBody();
+      expect(body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('generateText: Bedrock low -> none drops stale budgetTokens', async () => {
+      let capturedStepProviderOptions: unknown;
+      await callIgnoringError(() =>
+        LLM.generateText({
+          id: 'ai-step-bedrock-low-to-none',
+          model: 'bedrock:claude-haiku-4.5',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          thinking: 'low',
+          maxRetries: 0,
+          ai: {
+            onStepStart: (event) => {
+              capturedStepProviderOptions = event.providerOptions;
+            },
+            prepareStep: () => ({ llm: { thinking: 'none' } }),
+          },
+        }),
+      );
+
+      expect(capturedStepProviderOptions).toEqual({
+        bedrock: { reasoningConfig: { type: 'disabled' } },
+      });
+      const body = firstJsonBody();
+      expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
+    });
+
+    it('generateText: Vertex budget-zero -> level model drops stale thinkingBudget', async () => {
+      await callIgnoringError(() =>
+        LLM.generateText({
+          id: 'ai-step-vertex-budget-to-level',
+          model: 'vertex:gemini-2.5-flash',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({
+              llm: { model: 'vertex:gemini-3.5-flash', thinking: 'low' },
+            }),
+          },
+        }),
+      );
+
+      const body = firstJsonBody();
+      const thinkingConfig = (body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig as
+        Record<string, unknown> | undefined;
+      expect(thinkingConfig).toEqual({ thinkingLevel: 'low' });
+    });
+
+    it('streamText: OpenRouter thinking none -> low drops enabled:false', async () => {
+      await callIgnoringError(async () => {
+        const stream = LLM.streamText({
+          id: 'ai-step-stream-openrouter-none-to-low',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({ llm: { thinking: 'low' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      const body = firstJsonBody();
+      expect(body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('streamObject: OpenRouter thinking none -> low drops enabled:false', async () => {
+      await callIgnoringError(async () => {
+        const stream = LLM.streamObject({
+          id: 'ai-step-stream-object-openrouter-none-to-low',
+          model: 'openrouter:grok-4.3',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          schema: z.object({ ok: z.boolean() }),
+          thinking: 'none',
+          maxRetries: 0,
+          ai: {
+            prepareStep: () => ({ llm: { thinking: 'low' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      const body = firstJsonBody();
+      expect(body.reasoning).toEqual({ effort: 'low' });
+    });
+
+    it('streamText: Bedrock ?reason=low -> none drops stale budgetTokens', async () => {
+      let capturedStepProviderOptions: unknown;
+      await callIgnoringError(async () => {
+        const stream = LLM.streamText({
+          id: 'ai-step-stream-text-bedrock-low-to-none',
+          model: 'bedrock:claude-haiku-4.5?reason=low',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          maxRetries: 0,
+          ai: {
+            onStepStart: (event) => {
+              capturedStepProviderOptions = event.providerOptions;
+            },
+            prepareStep: () => ({ llm: { thinking: 'none' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      expect(capturedStepProviderOptions).toEqual({
+        bedrock: { reasoningConfig: { type: 'disabled' } },
+      });
+      const body = firstJsonBody();
+      expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
+      expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    });
+
+    it('streamObject: Bedrock ?reason=low -> none drops stale budgetTokens', async () => {
+      let capturedStepProviderOptions: unknown;
+      await callIgnoringError(async () => {
+        const stream = LLM.streamObject({
+          id: 'ai-step-stream-object-bedrock-low-to-none',
+          model: 'bedrock:claude-haiku-4.5?reason=low',
+          instructions: TEST_INSTRUCTIONS,
+          messages: SIMPLE_MESSAGE,
+          schema: z.object({ ok: z.boolean() }),
+          maxRetries: 0,
+          ai: {
+            onStepStart: (event) => {
+              capturedStepProviderOptions = event.providerOptions;
+            },
+            prepareStep: () => ({ llm: { thinking: 'none' } }),
+          },
+        });
+        for await (const _chunk of stream.textStream) {
+          // consume stream to trigger fetch
+        }
+      });
+
+      expect(capturedStepProviderOptions).toEqual({
+        bedrock: { reasoningConfig: { type: 'disabled' } },
+      });
+      const body = firstJsonBody();
+      expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
+      expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    });
   });
 });
