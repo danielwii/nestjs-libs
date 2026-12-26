@@ -19,3 +19,8 @@ export function setGrpcMicroserviceRef(ref: unknown, port: number) {
   grpcMicroserviceRef = ref;
   grpcPort = port;
 }
+
+export function clearGrpcMicroserviceRef() {
+  grpcMicroserviceRef = undefined;
+  grpcPort = undefined;
+}
