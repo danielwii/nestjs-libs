@@ -514,88 +514,90 @@ describe('bedrock client', () => {
     expect(okResult.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(1);
   });
 
-  it('M6/chain: high-priority credentials (api-key, bearer, static SigV4) bypass missing @aws-sdk/credential-providers', async () => {
-    const tmpRoot = stageTempPeerRepo('@aws-sdk/credential-providers', 'missing', 'fromNodeProviderChain');
-    try {
-      const highPriorityCases: ReadonlyArray<{ name: string; env: Record<string, string> }> = [
-        {
-          name: 'api-key',
-          env: {
-            AI_BEDROCK_API_KEY: 'override-key',
-            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-          },
-        },
-        {
-          name: 'bearer-token',
-          env: {
-            AWS_BEARER_TOKEN_BEDROCK: 'override-bearer-token',
-            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-          },
-        },
-        {
-          name: 'static-sigv4',
-          env: {
-            AWS_ACCESS_KEY_ID: 'OVERRIDEAKID',
-            AWS_SECRET_ACCESS_KEY: 'override-secret',
-            AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
-          },
-        },
-      ];
-      for (const testCase of highPriorityCases) {
+  const highPriorityCredentialCases: ReadonlyArray<{ name: string; env: Record<string, string> }> = [
+    {
+      name: 'api-key',
+      env: {
+        AI_BEDROCK_API_KEY: 'override-key',
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+      },
+    },
+    {
+      name: 'bearer-token',
+      env: {
+        AWS_BEARER_TOKEN_BEDROCK: 'override-bearer-token',
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+      },
+    },
+    {
+      name: 'static-sigv4',
+      env: {
+        AWS_ACCESS_KEY_ID: 'OVERRIDEAKID',
+        AWS_SECRET_ACCESS_KEY: 'override-secret',
+        AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials',
+      },
+    },
+  ];
+
+  for (const testCase of highPriorityCredentialCases) {
+    it(`M6/chain: high-priority credential (${testCase.name}) bypasses missing @aws-sdk/credential-providers`, async () => {
+      const tmpRoot = stageTempPeerRepo('@aws-sdk/credential-providers', 'missing', 'fromNodeProviderChain');
+      try {
         const result = await runPeerProbeInSubprocess(tmpRoot, testCase.env);
         expect(result.ok, testCase.name).toBe(true);
         expect(result.initialized, testCase.name).toBe(true);
         expect(result.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(1);
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  }, 15_000);
+    });
+  }
 
-  it('M6/chain: both optional peers classify all 5 real filesystem failure modes accurately (10/10 matrix)', async () => {
-    const packages: ReadonlyArray<{
-      pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
-      exportName: string;
-      env: Record<string, string>;
-    }> = [
-      {
-        pkg: '@ai-sdk/amazon-bedrock',
-        exportName: 'createAmazonBedrock',
-        env: { AI_BEDROCK_API_KEY: 'probe-api-key' },
-      },
-      {
-        pkg: '@aws-sdk/credential-providers',
-        exportName: 'fromNodeProviderChain',
-        env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
-      },
-    ];
-    const modes: ReadonlyArray<{
-      mode: PeerFailureMode;
-      expectedMissing: boolean;
-      errorKeyword: (pkg: string) => string;
-      expectInstallHint: boolean;
-      expectedCauseName?: string;
-    }> = [
-      { mode: 'missing', expectedMissing: true, errorKeyword: (pkg) => pkg, expectInstallHint: true },
-      { mode: 'broken-main', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
-      { mode: 'no-root-export', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
-      {
-        mode: 'transitive-missing',
-        expectedMissing: false,
-        errorKeyword: () => './missing-dependency.cjs',
-        expectInstallHint: false,
-      },
-      {
-        mode: 'null-export',
-        expectedMissing: false,
-        errorKeyword: () => 'must be a function, got null',
-        expectInstallHint: false,
-        expectedCauseName: 'TypeError',
-      },
-    ];
+  const peerFailureTargets: ReadonlyArray<{
+    pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
+    exportName: string;
+    env: Record<string, string>;
+  }> = [
+    {
+      pkg: '@ai-sdk/amazon-bedrock',
+      exportName: 'createAmazonBedrock',
+      env: { AI_BEDROCK_API_KEY: 'probe-api-key' },
+    },
+    {
+      pkg: '@aws-sdk/credential-providers',
+      exportName: 'fromNodeProviderChain',
+      env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
+    },
+  ];
 
-    for (const target of packages) {
-      for (const spec of modes) {
+  const peerFailureModes: ReadonlyArray<{
+    mode: PeerFailureMode;
+    expectedMissing: boolean;
+    errorKeyword: (pkg: string) => string;
+    expectInstallHint: boolean;
+    expectedCauseName?: string;
+  }> = [
+    { mode: 'missing', expectedMissing: true, errorKeyword: (pkg) => pkg, expectInstallHint: true },
+    { mode: 'broken-main', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
+    { mode: 'no-root-export', expectedMissing: false, errorKeyword: (pkg) => pkg, expectInstallHint: false },
+    {
+      mode: 'transitive-missing',
+      expectedMissing: false,
+      errorKeyword: () => './missing-dependency.cjs',
+      expectInstallHint: false,
+    },
+    {
+      mode: 'null-export',
+      expectedMissing: false,
+      errorKeyword: () => 'must be a function, got null',
+      expectInstallHint: false,
+      expectedCauseName: 'TypeError',
+    },
+  ];
+
+  for (const target of peerFailureTargets) {
+    for (const spec of peerFailureModes) {
+      it(`M6/chain: optional peer ${target.pkg} classifies filesystem failure mode "${spec.mode}"`, async () => {
         const tmpRoot = stageTempPeerRepo(target.pkg, spec.mode, target.exportName);
         try {
           const result = await runPeerProbeInSubprocess(tmpRoot, target.env);
@@ -628,32 +630,32 @@ describe('bedrock client', () => {
         } finally {
           rmSync(tmpRoot, { recursive: true, force: true });
         }
-      }
+      });
     }
-  }, 30_000);
+  }
 
-  it('M6/chain: factory errors from either optional peer emit zero [bedrock:init] logs and leave initialized=false', async () => {
-    const cases: ReadonlyArray<{
-      pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
-      exportName: string;
-      env: Record<string, string>;
-      boom: string;
-    }> = [
-      {
-        pkg: '@ai-sdk/amazon-bedrock',
-        exportName: 'createAmazonBedrock',
-        env: { AI_BEDROCK_API_KEY: 'probe-api-key' },
-        boom: 'bedrock factory boom',
-      },
-      {
-        pkg: '@aws-sdk/credential-providers',
-        exportName: 'fromNodeProviderChain',
-        env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
-        boom: 'provider factory boom',
-      },
-    ];
+  const peerFactoryErrorCases: ReadonlyArray<{
+    pkg: '@ai-sdk/amazon-bedrock' | '@aws-sdk/credential-providers';
+    exportName: string;
+    env: Record<string, string>;
+    boom: string;
+  }> = [
+    {
+      pkg: '@ai-sdk/amazon-bedrock',
+      exportName: 'createAmazonBedrock',
+      env: { AI_BEDROCK_API_KEY: 'probe-api-key' },
+      boom: 'bedrock factory boom',
+    },
+    {
+      pkg: '@aws-sdk/credential-providers',
+      exportName: 'fromNodeProviderChain',
+      env: { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:80/v1/credentials' },
+      boom: 'provider factory boom',
+    },
+  ];
 
-    for (const c of cases) {
+  for (const c of peerFactoryErrorCases) {
+    it(`M6/chain: factory error from optional peer ${c.pkg} emits zero [bedrock:init] logs and leaves initialized=false`, async () => {
       const tmpRoot = stageTempPeerRepo(c.pkg, 'factory-throws', c.exportName, c.boom);
       try {
         const result = await runPeerProbeInSubprocess(tmpRoot, c.env);
@@ -664,8 +666,8 @@ describe('bedrock client', () => {
       } finally {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
-    }
-  });
+    });
+  }
 
   it('M6/chain: Phase 1 req.resolve failure preserves exact original cause reference', async () => {
     const script = `

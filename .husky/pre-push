@@ -3,4 +3,4 @@ echo "🚀 Running full checks before push..."
 
 bun run typecheck
 bun run lint
-bun test
+bun run test
