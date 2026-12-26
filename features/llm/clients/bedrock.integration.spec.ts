@@ -413,18 +413,20 @@ describe('bedrock client', () => {
     expectedMissing: boolean,
     errorKeyword: string,
   ): void {
+    expect(typeof result.causeMessage).toBe('string');
+    expect(result.causeMessage!.trim().length).toBeGreaterThan(0);
+    expect(result.causeMessage!).toContain(errorKeyword);
     expect(result.logs.filter((entry) => entry.message.includes('[bedrock:init]'))).toHaveLength(0);
     const failureLog = result.logs.find((entry) => entry.message.includes('[bedrock:peer-load-failed]'));
     expect(failureLog).toBeDefined();
     expect(failureLog!.level).toBe('error');
     expect(failureLog!.properties.pkg).toBe(pkg);
     expect(failureLog!.properties.missing).toBe(expectedMissing);
-    expect(String(failureLog!.properties.error)).toContain(errorKeyword);
+    expect(failureLog!.properties.error).toBe(result.causeMessage);
     const parsedFormatted = JSON.parse(failureLog!.formatted) as Record<string, unknown>;
     expect(parsedFormatted.pkg).toBe(pkg);
     expect(parsedFormatted.missing).toBe(expectedMissing);
-    expect(String(parsedFormatted.error)).toContain(errorKeyword);
-    expect(result.causeMessage ?? '').toContain(errorKeyword);
+    expect(parsedFormatted.error).toBe(result.causeMessage);
   }
 
   async function runPeerProbeInSubprocess(
@@ -615,7 +617,9 @@ describe('bedrock client', () => {
               `failed to load optional peer "${target.pkg}"`,
             );
             expect(result.errorMessage, `${target.pkg}/${spec.mode}`).not.toContain('bun add');
-            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).toContain(keyword);
+            expect(typeof result.causeMessage, `${target.pkg}/${spec.mode}`).toBe('string');
+            expect(result.causeMessage!, `${target.pkg}/${spec.mode}`).toContain(keyword);
+            expect(result.errorMessage, `${target.pkg}/${spec.mode}`).toContain(result.causeMessage!);
           }
           if (spec.expectedCauseName) {
             expect(result.causeName, `${target.pkg}/${spec.mode}`).toBe(spec.expectedCauseName);
