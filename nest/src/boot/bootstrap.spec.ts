@@ -1,7 +1,8 @@
-import { Controller, Module, ValidationPipe } from '@nestjs/common';
+import { Controller, Get, Module, ValidationPipe } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { GrpcMethod, Transport } from '@nestjs/microservices';
 
+import { SysEnv } from '@app/env';
 import { createSchemaDto } from '@app/nest/contract/schema-dto';
 import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
@@ -28,17 +29,18 @@ import {
   resolveGrpcHybridAppOptions,
   resolveGrpcProvider,
 } from './bootstrap';
+import { clearGrpcMicroserviceRef, grpcMicroserviceRef, grpcPort as storedGrpcPort } from './shutdown-state';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 
 import * as grpc from '@grpc/grpc-js';
 import { loadSync } from '@grpc/proto-loader';
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import { throwError } from 'rxjs';
 import { z } from 'zod';
 
 import type { BootstrapOptions } from './bootstrap';
-import type { INestApplication, OnModuleInit } from '@nestjs/common';
+import type { INestApplication, OnApplicationBootstrap, OnModuleInit } from '@nestjs/common';
 import type { CustomTransportStrategy } from '@nestjs/microservices';
 
 const ORIGINAL_TOKEN = process.env.GRPC_SERVICE_TOKEN;
@@ -929,5 +931,268 @@ describe('isCompressionEnabled', () => {
   it('returns false when compression is explicitly disabled', () => {
     const opts: BootstrapOptions = { validation: 'standard-schema', compression: false };
     expect(isCompressionEnabled(opts)).toBe(false);
+  });
+});
+
+function probeTcpPort(port: number): Promise<'connected' | string> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    socket.setTimeout(500);
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve('connected');
+    });
+    socket.once('timeout', () => {
+      socket.destroy();
+      resolve('TIMEOUT');
+    });
+    socket.once('error', (err: NodeJS.ErrnoException) => {
+      socket.destroy();
+      resolve(err.code ?? err.message);
+    });
+  });
+}
+
+describe('bootstrap gRPC bind-after-init (real transport)', () => {
+  const savedEnv = {
+    PORT: SysEnv.PORT,
+    GRPC_PORT: SysEnv.GRPC_PORT,
+    GRPC_SERVICE_TOKEN: SysEnv.GRPC_SERVICE_TOKEN,
+    procToken: process.env.GRPC_SERVICE_TOKEN,
+  };
+  let activeApp: INestApplication | undefined;
+
+  afterEach(async () => {
+    await activeApp?.close().catch(() => {});
+    activeApp = undefined;
+    clearGrpcMicroserviceRef();
+    SysEnv.PORT = savedEnv.PORT;
+    SysEnv.GRPC_PORT = savedEnv.GRPC_PORT;
+    SysEnv.GRPC_SERVICE_TOKEN = savedEnv.GRPC_SERVICE_TOKEN;
+    if (savedEnv.procToken === undefined) delete process.env.GRPC_SERVICE_TOKEN;
+    else process.env.GRPC_SERVICE_TOKEN = savedEnv.procToken;
+  });
+
+  function createProbeModule(opts?: { onInit?: () => Promise<void> | void; onBootstrap?: () => Promise<void> | void }) {
+    const counts = { moduleInit: 0, appBootstrap: 0 };
+
+    class ProbeLifecycle implements OnModuleInit, OnApplicationBootstrap {
+      async onModuleInit(): Promise<void> {
+        counts.moduleInit += 1;
+        await opts?.onInit?.();
+      }
+      async onApplicationBootstrap(): Promise<void> {
+        counts.appBootstrap += 1;
+        await opts?.onBootstrap?.();
+      }
+    }
+
+    @Controller()
+    class ProbeController {
+      @Get('probe-health')
+      health() {
+        return { ok: true };
+      }
+
+      @GrpcMethod('HybridProbe', 'Ping')
+      ping(data: { echo: string }) {
+        return { echo: data.echo };
+      }
+    }
+
+    @Module({ controllers: [ProbeController], providers: [ProbeLifecycle] })
+    class ProbeModule {}
+
+    return { ProbeModule, counts };
+  }
+
+  it('pure grpc mode: keeps gRPC and HTTP ports refused when onModuleInit throws and clears shared ref', async () => {
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    let probeDuringInit: string | undefined;
+    const initError = new Error('grpc onModuleInit boom');
+    const { ProbeModule } = createProbeModule({
+      onInit: async () => {
+        probeDuringInit = await probeTcpPort(grpcPort);
+        throw initError;
+      },
+    });
+
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    await expect(
+      bootstrap(ProbeModule, undefined, {
+        mode: 'grpc',
+        validation: 'standard-schema',
+        httpPort,
+        grpc: {
+          port: grpcPort,
+          package: 'libs.test.hybrid',
+          protoPath: HYBRID_PROTO,
+          loader: HYBRID_LOADER,
+          reflection: false,
+        },
+      }),
+    ).rejects.toThrow('grpc onModuleInit boom');
+
+    expect(probeDuringInit).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(grpcPort)).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(httpPort)).toBe('ECONNREFUSED');
+    expect(grpcMicroserviceRef).toBeUndefined();
+    expect(storedGrpcPort).toBeUndefined();
+  });
+
+  it('pure grpc mode: keeps gRPC and HTTP ports refused when onApplicationBootstrap throws', async () => {
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    let probeDuringBootstrap: string | undefined;
+    const { ProbeModule } = createProbeModule({
+      onBootstrap: async () => {
+        probeDuringBootstrap = await probeTcpPort(grpcPort);
+        throw new Error('grpc onApplicationBootstrap boom');
+      },
+    });
+
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    await expect(
+      bootstrap(ProbeModule, undefined, {
+        mode: 'grpc',
+        validation: 'standard-schema',
+        httpPort,
+        grpc: {
+          port: grpcPort,
+          package: 'libs.test.hybrid',
+          protoPath: HYBRID_PROTO,
+          loader: HYBRID_LOADER,
+          reflection: false,
+        },
+      }),
+    ).rejects.toThrow('grpc onApplicationBootstrap boom');
+
+    expect(probeDuringBootstrap).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(grpcPort)).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(httpPort)).toBe('ECONNREFUSED');
+    expect(grpcMicroserviceRef).toBeUndefined();
+    expect(storedGrpcPort).toBeUndefined();
+  });
+
+  it('hybrid api+grpc mode: keeps both gRPC and HTTP ports refused when onModuleInit throws', async () => {
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    let grpcProbeDuringInit: string | undefined;
+    let httpProbeDuringInit: string | undefined;
+    const { ProbeModule } = createProbeModule({
+      onInit: async () => {
+        grpcProbeDuringInit = await probeTcpPort(grpcPort);
+        httpProbeDuringInit = await probeTcpPort(httpPort);
+        throw new Error('hybrid onModuleInit boom');
+      },
+    });
+
+    SysEnv.PORT = httpPort;
+    SysEnv.GRPC_PORT = grpcPort;
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    await expect(
+      bootstrap(ProbeModule, undefined, {
+        mode: 'api',
+        validation: 'standard-schema',
+        grpc: {
+          package: 'libs.test.hybrid',
+          protoPath: HYBRID_PROTO,
+          loader: HYBRID_LOADER,
+          reflection: false,
+        },
+      }),
+    ).rejects.toThrow('hybrid onModuleInit boom');
+
+    expect(grpcProbeDuringInit).toBe('ECONNREFUSED');
+    expect(httpProbeDuringInit).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(grpcPort)).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(httpPort)).toBe('ECONNREFUSED');
+    expect(grpcMicroserviceRef).toBeUndefined();
+    expect(storedGrpcPort).toBeUndefined();
+  });
+
+  it('pure grpc mode: binds port after init and runs lifecycle hooks exactly once', async () => {
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    let probeDuringInit: string | undefined;
+    const { ProbeModule, counts } = createProbeModule({
+      onInit: async () => {
+        probeDuringInit = await probeTcpPort(grpcPort);
+      },
+    });
+
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    activeApp = await bootstrap(ProbeModule, undefined, {
+      mode: 'grpc',
+      validation: 'standard-schema',
+      httpPort,
+      grpc: {
+        port: grpcPort,
+        package: 'libs.test.hybrid',
+        protoPath: HYBRID_PROTO,
+        loader: HYBRID_LOADER,
+        reflection: false,
+      },
+    });
+
+    expect(probeDuringInit).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(grpcPort)).toBe('connected');
+    expect(await probeTcpPort(httpPort)).toBe('connected');
+    expect(counts).toEqual({ moduleInit: 1, appBootstrap: 1 });
+    expect(storedGrpcPort).toBe(grpcPort);
+    expect(grpcMicroserviceRef).toBeDefined();
+
+    await activeApp.close();
+    activeApp = undefined;
+    expect(await probeTcpPort(grpcPort)).toBe('ECONNREFUSED');
+  });
+
+  it('hybrid api+grpc mode: binds ports after init and runs lifecycle hooks exactly once', async () => {
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    let grpcProbeDuringInit: string | undefined;
+    const { ProbeModule, counts } = createProbeModule({
+      onInit: async () => {
+        grpcProbeDuringInit = await probeTcpPort(grpcPort);
+      },
+    });
+
+    SysEnv.PORT = httpPort;
+    SysEnv.GRPC_PORT = grpcPort;
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    activeApp = await bootstrap(ProbeModule, undefined, {
+      mode: 'api',
+      validation: 'standard-schema',
+      grpc: {
+        package: 'libs.test.hybrid',
+        protoPath: HYBRID_PROTO,
+        loader: HYBRID_LOADER,
+        reflection: false,
+      },
+    });
+
+    expect(grpcProbeDuringInit).toBe('ECONNREFUSED');
+    expect(await probeTcpPort(grpcPort)).toBe('connected');
+    expect(await probeTcpPort(httpPort)).toBe('connected');
+    expect(counts).toEqual({ moduleInit: 1, appBootstrap: 1 });
+
+    const res = await fetch(`http://127.0.0.1:${httpPort}/probe-health`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+
+    await activeApp.close();
+    activeApp = undefined;
+    expect(await probeTcpPort(grpcPort)).toBe('ECONNREFUSED');
   });
 });

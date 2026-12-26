@@ -8,7 +8,7 @@ import { BootModule } from '@app/nest/boot/boot.module';
 import { addDescriptorSetReflection } from '@app/nest/boot/grpc-bootstrap';
 import { addGrpcHealthService } from '@app/nest/boot/grpc-health';
 import { runApp } from '@app/nest/boot/lifecycle';
-import { setGrpcMicroserviceRef, shutdownState } from '@app/nest/boot/shutdown-state';
+import { clearGrpcMicroserviceRef, setGrpcMicroserviceRef, shutdownState } from '@app/nest/boot/shutdown-state';
 import { doMigration } from '@app/nest/common/migration';
 import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { GrpcExceptionFilter } from '@app/nest/exceptions/grpc-exception.filter';
@@ -698,9 +698,22 @@ export async function bootstrap(
       options.validation,
       options.standardSchemaValidationPipe,
     );
-    setGrpcMicroserviceRef(grpcMs, grpcPort);
-
-    await app.startAllMicroservices();
+    try {
+      // Run Nest lifecycle hooks (onModuleInit / onApplicationBootstrap) before binding the gRPC port.
+      // Safe against duplicate hooks across both pure grpc and hybrid api+grpc modes:
+      // - connectMicroservice() sets isConnectedToApplication=true, so NestMicroservice.registerModules() skips hooks.
+      // - NestMicroservice.registerModules() also guards both init and bootstrap hooks behind wasInitHookCalled.
+      // - NestApplication.listen() skips init() once isInitialized is true.
+      await app.init();
+      setGrpcMicroserviceRef(grpcMs, grpcPort);
+      await app.startAllMicroservices();
+    } catch (error) {
+      clearGrpcMicroserviceRef();
+      await app.close().catch((closeErr: unknown) => {
+        bootstrapLogger.warning`[gRPC] Failed to close app after startup error: ${closeErr}`;
+      });
+      throw error;
+    }
     bootstrapLogger.info`[gRPC] Microservice started on port ${grpcPort}${enableReflection ? ' (reflection enabled)' : ''} ${describeGrpcMessageLimits(transportOptions)}`;
   }
 
