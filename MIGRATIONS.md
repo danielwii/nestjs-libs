@@ -67,7 +67,8 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
 - **New `buildOpenRouterRequest(spec)`** (`@app/features/llm/clients/openrouter-request`) for a service that calls OpenRouter without the AI
   SDK: it returns `model`, `models`, `reasoning` and `provider`, with `data_collection: 'deny'`. As in `LLM.*`, an omitted `reason` means
   `none`. Unlike `LLM.*` (which resolves reasoning per fallback), a single OpenRouter request carries one `reasoning` value, so a spec whose
-  primary uses `none` and whose fallback requires reasoning is refused until `reason=low` is specified explicitly. Delete hand-written equivalents.
+  primary uses `none` and whose fallback requires reasoning is refused until a non-`none` reasoning level is specified explicitly (for
+  example `reason=low` as the lowest supported value; `medium` and `high` are also accepted). Delete hand-written equivalents.
 - **The routing-profile functions moved** from `clients/openrouter.client` to `clients/openrouter-request`. Imports from `@app/features/llm`
   are unaffected.
 
@@ -159,8 +160,9 @@ and `ApiFetcher.fetch` always passes `verbose: false`, so neither a caller nor `
 behaves like one written `FOO?: string = undefined;`.
 
 - **What can change:** a database value that was ignored takes effect after upgrading. Before upgrading, look for `@DatabaseField` fields
-  without an initializer — including base settings such as `AI_LLM_TIMEOUT_MS` and `AI_LLM_MAX_RETRIES` — and check their rows in
-  `sys_app_settings`.
+  without an initializer and check their rows in `sys_app_settings`. Separately, base `@DatabaseField` settings with initializers (such as
+  `AI_LLM_TIMEOUT_MS` and `AI_LLM_MAX_RETRIES`) are now propagated from consumer `AppEnvs` / `createEnvConfig().vars` into `SysEnv` during
+  sync, so check their `sys_app_settings` rows too if a database override exists.
 - `createEnvConfig` schemas were never affected.
 
 ## Settings sync stores the declared default in `default_value`, never an environment value

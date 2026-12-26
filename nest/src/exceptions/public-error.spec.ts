@@ -386,8 +386,14 @@ describe('AnyExceptionFilter exits (T16)', () => {
       await http(new AnyExceptionFilter(), new BadRequestException([{ property: 'email', value: 'user@example.com' }]));
       await http(new AnyExceptionFilter(), new BadRequestException([{ foo: 'secret-val', bar: 2 }]));
       const flat = z.flattenError(
-        z.object({ email: z.string(), age: z.number() }).safeParse({ email: 1, age: 'bad-age-val' }).error!,
+        z
+          .object({
+            email: z.string(),
+            age: z.number({ error: 'AGE_ERR_SENTINEL_7a2c' }),
+          })
+          .safeParse({ email: 1, age: 'bad-age-val' }).error!,
       );
+      expect(JSON.stringify(flat)).toContain('AGE_ERR_SENTINEL_7a2c');
       await http(new AnyExceptionFilter(), new BadRequestException({ message: flat }));
     } finally {
       await resetLogTape();
@@ -420,7 +426,7 @@ describe('AnyExceptionFilter exits (T16)', () => {
     expect(lines.some((entry) => entry.includes('fieldErrors=[email, age]'))).toBe(true);
     expect(lines.join('')).not.toContain('user@example.com');
     expect(lines.join('')).not.toContain('secret-val');
-    expect(lines.join('')).not.toContain('bad-age-val');
+    expect(lines.join('')).not.toContain('AGE_ERR_SENTINEL_7a2c');
   });
 
   it('does not leak framework text without any translation service', async () => {

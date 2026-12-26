@@ -3,9 +3,54 @@ import { LLMModelField } from '@app/env';
 import { validateLLMConfiguration, validateModelKey, validateModelSpec } from '../types/model.types';
 import { buildOpenRouterRequest } from './openrouter-request';
 
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'bun:test';
+import { parseSync, Visitor } from 'oxc-parser';
 
 const GEMMA = 'openrouter:google/gemma-4-31b-it';
+const AI_SDK_SPECIFIER_RE = /^(ai(\/.*)?|@ai-sdk\/.*|@openrouter\/.*)$/;
+
+function collectModuleSpecifiers(filePath: string): string[] {
+  const { program, errors } = parseSync(filePath, readFileSync(filePath, 'utf8'));
+  expect(errors).toEqual([]);
+  const specifiers: string[] = [];
+  const record = (specifier: string | undefined) => {
+    if (specifier) specifiers.push(specifier);
+  };
+
+  new Visitor({
+    ImportDeclaration(node) {
+      record(node.source.value);
+    },
+    ExportAllDeclaration(node) {
+      record(node.source.value);
+    },
+    ExportNamedDeclaration(node) {
+      record(node.source?.value);
+    },
+    TSImportType(node) {
+      record(node.source.value);
+    },
+    TSExternalModuleReference(node) {
+      record(node.expression.value);
+    },
+    ImportExpression(node) {
+      if (node.source.type === 'Literal' && typeof node.source.value === 'string') {
+        record(node.source.value);
+      }
+    },
+    CallExpression({ callee, arguments: args }) {
+      if (callee.type !== 'Identifier' || callee.name !== 'require' || args.length !== 1) return;
+      const [arg] = args;
+      if (arg?.type === 'Literal' && typeof arg.value === 'string') {
+        record(arg.value);
+      }
+    },
+  }).visit(program);
+
+  return specifiers;
+}
 
 describe('buildOpenRouterRequest', () => {
   it('turns every part of a spec into request fields', () => {
@@ -58,7 +103,8 @@ describe('buildOpenRouterRequest', () => {
       `${import.meta.dir}/../types/model.types.ts`,
     ];
     for (const file of checkedSources) {
-      expect(await Bun.file(file).text()).not.toMatch(/from ['"](ai|@ai-sdk\/|@openrouter\/)/);
+      const aiSpecifiers = collectModuleSpecifiers(file).filter((name) => AI_SDK_SPECIFIER_RE.test(name));
+      expect({ file, aiSpecifiers }).toEqual({ file, aiSpecifiers: [] });
     }
     const built = await Bun.build({ entrypoints: [entry], packages: 'external', target: 'bun' });
     expect(built.success).toBe(true);
@@ -66,7 +112,7 @@ describe('buildOpenRouterRequest', () => {
       .scanImports(await built.outputs[0]!.text())
       .map((i) => i.path);
     expect(packages).not.toBeEmpty();
-    expect(packages.filter((name) => /^(ai|@ai-sdk\/.*|@openrouter\/.*)$/.test(name))).toEqual([]);
+    expect(packages.filter((name) => AI_SDK_SPECIFIER_RE.test(name))).toEqual([]);
   });
 });
 
