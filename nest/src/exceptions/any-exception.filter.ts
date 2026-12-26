@@ -13,6 +13,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
 import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
+import { redactExceptionForLog, redactUpstreamGrpcErrorText } from './grpc-error-redaction';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 import { PRESET_ERROR_SOURCE_LOCALE } from './preset-error-source';
@@ -247,7 +248,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
       this.captureNormalExceptionIfReportable(exception, host, null);
       this.logger
-        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
+        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${redactUpstreamGrpcErrorText(getErrorMessage(exception))} route=${routeForLog(request)} ${redactExceptionForLog(exception)}`;
       const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
       throw new GraphQLError(publicMessage, {
         extensions: {
@@ -327,7 +328,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
     // 使用 type guard helpers 安全提取 unknown 异常的属性
     this.logger
-      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
+      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${redactUpstreamGrpcErrorText(getErrorMessage(exception))} route=${routeForLog(request)} ${redactExceptionForLog(exception)}`;
 
     // unexpected error, each error should be handled
     // Unknown errors have no authority to choose their public HTTP status.

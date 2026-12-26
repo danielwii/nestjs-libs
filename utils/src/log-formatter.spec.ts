@@ -160,4 +160,54 @@ describe('prodFormatter message rendering', () => {
     expect(output.message).not.toContain('\x1b[');
     expect(output.message).toContain('Circular');
   });
+
+  it('redacts custom enumerable Error properties (such as OopsError.userMessage) in properties and nested objects in both formatters', () => {
+    const secretSentence = 'Tag "Sensitive User Input" is unavailable';
+    const oopsLike = Object.assign(new Error('0x0504TAG_STALE'), {
+      userMessage: secretSentence,
+      httpStatus: 422,
+    });
+    oopsLike.name = 'Oops';
+
+    const cases: LogRecord[] = [
+      // log.error({ error })
+      {
+        ...makeRecord({ error: oopsLike }),
+        level: 'error',
+        message: ['', { error: oopsLike }, ''],
+        rawMessage: '{*}',
+      },
+      // log.error('failed', { error })
+      {
+        ...makeRecord({ error: oopsLike }),
+        level: 'error',
+        message: ['failed'],
+        rawMessage: 'failed',
+      },
+      // log.error`failed ${{ error }}`
+      {
+        ...makeRecord(),
+        level: 'error',
+        message: ['failed ', { error: oopsLike }, ''],
+        rawMessage: ['failed ', ''] as unknown as TemplateStringsArray,
+      },
+    ];
+
+    for (const record of cases) {
+      process.env.NODE_ENV = 'development';
+      const devLine = stripAnsi(devFormatter(record));
+      expect(devLine).not.toContain(secretSentence);
+
+      process.env.NODE_ENV = 'production';
+      const prodLine = prodFormatter(record);
+      expect(prodLine).not.toContain(secretSentence);
+      const parsed = JSON.parse(prodLine) as Record<string, unknown>;
+      if (parsed.error !== undefined) {
+        const errField = parsed.error as Record<string, unknown>;
+        expect(errField.name).toBe('Oops');
+        expect(errField.message).toBe('0x0504TAG_STALE');
+        expect(errField.userMessage).toBeUndefined();
+      }
+    }
+  });
 });

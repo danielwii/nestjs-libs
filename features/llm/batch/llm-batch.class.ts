@@ -176,13 +176,15 @@ export class LLMBatch {
   private static async handleResponse(response: Response, action: string): Promise<BatchResponse> {
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
-      LLMBatch.logger.error`OpenRouter Batch API error during ${action}: status=${response.status} body=${errorText}`;
+      LLMBatch.logger
+        .error`OpenRouter Batch API error during ${action}: status=${response.status} bodyLength=${errorText.length}`;
       if (response.status === 429) {
-        throw Oops.Block.AIModelRateLimited('openrouter:batch', { cause: new Error(errorText) });
+        throw Oops.Block.AIModelRateLimited('openrouter:batch');
       }
-      throw Oops.Panic.ExternalService('openrouter', `Batch API ${action} failed (${response.status}): ${errorText}`, {
-        cause: new Error(errorText),
-      });
+      throw Oops.Panic.ExternalService(
+        'openrouter',
+        `Batch API ${action} failed (HTTP ${response.status}, bodyLength=${errorText.length})`,
+      );
     }
 
     const json = await response.json().catch((err: unknown) => {
@@ -193,7 +195,12 @@ export class LLMBatch {
 
     const parsed = BatchResponseSchema.safeParse(json);
     if (!parsed.success) {
-      LLMBatch.logger.error`Invalid OpenRouter Batch response schema: ${JSON.stringify(parsed.error.issues)}`;
+      const issues = parsed.error.issues
+        .slice(0, 5)
+        .map((issue) => `${issue.path.map(String).join('.') || '<root>'}:${issue.code}`)
+        .join('; ');
+      LLMBatch.logger
+        .error`Invalid OpenRouter Batch response schema: issueCount=${parsed.error.issues.length} issues=${issues}`;
       throw Oops.Panic.ExternalService('openrouter', 'OpenRouter returned invalid Batch response structure', {
         cause: parsed.error,
       });
