@@ -611,7 +611,7 @@ core function that both `formatLocalDateTime` and a new span renderer build on.
 - **New types**: `TimeReading`, `SpanReading`, `LocalTimeValue` — a _reading_ is a time as one reader sees it: `text` is presentation for the model, never an identity; `instant` / `start` / `end` (ISO-8601 UTC) are for code. Ambiguous local clocks (DST repeated hour) carry their UTC offset in `text`; a cross-midnight owner date rides in `ownText`.
 - **Breaking**: a raw UTC offset (`"+8"`, `"+08:00"`) as `timezone`/`observer` — to
   `formatLocalDateTime`, `zonedAt`, `readLocalSpan`, `readLocalTime`, or
-  `PromptBuilder.render()`'s `timezone` option — now throws instead of being tolerated. Only
+  `PromptBuilder.render()`'s (later replaced by `PromptBuilder.compile()`) `timezone` option — now throws instead of being tolerated. Only
   IANA identifiers (and, where the shape allows it, `FLOATING`) are accepted; this is the same
   rule `Anchored` already applied to stored attribution, now applied uniformly to observer
   zones too. A caller with a legacy offset-format zone must resolve it to an IANA identifier
@@ -652,7 +652,7 @@ consumer checked at removal time and zero references in this repo's own test sui
 
 `createBasePrompt`, `createPrompt`, and `createEnhancedPrompt` (all in
 `@app/utils/prompt`, all marked `@deprecated` in favor of
-`PromptBuilder.from(config).render(options)` from `@app/utils/prompt.xml`)
+`PromptBuilder.from(config).render(options)` from `@app/utils/prompt.xml` — later replaced by `PromptBuilder.from(config).compile(options)`)
 are removed, along with their private helpers (`PromptSchema`,
 `RequirementsSchema`, `SpecialConsiderationsSchema`, `renderList`) that had no
 other caller.
@@ -671,7 +671,7 @@ are all untouched.
 None for a consumer that has already migrated to `PromptBuilder` — this was
 the only supported path since these three were deprecated. A consumer that
 still imports `createBasePrompt`, `createPrompt`, or `createEnhancedPrompt`
-must move to `PromptBuilder.from(config).render(options)` before advancing
+must move to `PromptBuilder.from(config).compile(options)` (the `.render(options)` method mentioned in the earlier draft of this entry has since been removed; use `statelessInstructions(...)` for plain static prompts) before advancing
 past this revision; the import will no longer resolve.
 
 ### How migration is proven
@@ -686,7 +686,7 @@ superseded by `PromptBuilder`, which already carries its own spec coverage in
 
 Breaking at runtime (not a type error). `formatLocalDateTime`, `formatLocalDate`,
 `formatLocalShortTime`, `zonedNow`, `zonedAt`, and anything that renders through
-`PromptBuilder.render()`'s `now`/`timezone` — every one of these previously
+`PromptBuilder.render()`'s (later replaced by `PromptBuilder.compile()`) `now`/`timezone` — every one of these previously
 fell back to `process.env.TZ`, then the host's own timezone, whenever the
 caller omitted (or passed an invalid) `timezone`. That default silently leaked
 the process's own timezone into text meant to read as someone else's "now": a
@@ -703,12 +703,12 @@ time.
 ### Required consumer changes
 
 Audit every call site that renders a time through this module (`formatLocalDateTime`,
-`zonedNow`, `zonedAt`, `formatLocalDate`, `formatLocalShortTime`, `PromptBuilder.render()`
+`zonedNow`, `zonedAt`, `formatLocalDate`, `formatLocalShortTime`, `PromptBuilder.render()` (now `PromptBuilder.compile()`)
 with `now` not explicitly `null`) and confirm each one passes the timezone of
 the actual reader — the requesting member's timezone, falling back to the
 family/org's own timezone only when there is no individual to attribute it to.
 A call site that has no such value available and only wants to omit the time
-entirely should pass `render({ now: null, ... })` (or skip calling these
+entirely should pass `render({ now: null, ... })` (now `compile({ now: null, ... })`, or skip calling these
 functions), not invent a placeholder zone.
 
 ## `assertZone` exported from `@app/utils/anchored`

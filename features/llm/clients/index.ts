@@ -5,7 +5,7 @@
  *
  * @example
  * ```typescript
- * import { LLM, statelessInstructions } from '@app/llm-core';
+ * import { LLM, statelessInstructions } from '@app/features/llm';
  * import { z } from 'zod';
  *
  * // streamText

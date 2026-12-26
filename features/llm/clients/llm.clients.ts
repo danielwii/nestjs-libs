@@ -32,7 +32,7 @@
  *
  * @example
  * ```typescript
- * import { openrouter, google } from '@app/llm-core';
+ * import { openrouter, google } from '@app/features/llm';
  * import { streamText, generateObject } from 'ai';
  *
  * // 直接使用，无需任何配置

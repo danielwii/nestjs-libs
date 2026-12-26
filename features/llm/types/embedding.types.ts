@@ -99,11 +99,7 @@ export type OpenRouterEmbeddingModel = 'openai/text-embedding-3-small';
 
 /** 所有支持的 Embedding 模型 */
 export type EmbeddingModel =
-  | OpenAIEmbeddingModel
-  | JinaEmbeddingModel
-  | VoyageEmbeddingModel
-  | GeminiEmbeddingModel
-  | OpenRouterEmbeddingModel;
+  OpenAIEmbeddingModel | JinaEmbeddingModel | VoyageEmbeddingModel | GeminiEmbeddingModel | OpenRouterEmbeddingModel;
 
 /**
  * Embedding Model Key（provider:model 格式，与 LLMModelKey 统一设计）
@@ -218,7 +214,7 @@ export const DEFAULT_EMBEDDING_THRESHOLDS: EmbeddingThresholdConfig =
  *
  * @example
  * ```typescript
- * import { getEmbeddingThresholds } from '@app/llm-core';
+ * import { getEmbeddingThresholds } from '@app/features/llm';
  *
  * // 获取当前模型的阈值
  * const thresholds = getEmbeddingThresholds('text-embedding-3-small');

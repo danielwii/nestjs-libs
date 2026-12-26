@@ -1,5 +1,5 @@
 /**
- * @app/llm-core/batch - OpenRouter Batch API 通用無狀態客戶端
+ * @app/features/llm/batch - OpenRouter Batch API 通用無狀態客戶端
  *
  * 設計哲學：
  * 1. 職責分離：libs 僅提供純粹、無狀態的 Batch SDK (LLMBatch)，不耦合任何 Redis / DB 或佇列機制。

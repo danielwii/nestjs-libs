@@ -36,7 +36,7 @@ export interface LLMUsage {
  *
  * 项目可通过 Declaration Merging 扩展：
  * ```typescript
- * declare module '@app/llm-core' {
+ * declare module '@app/features/llm' {
  *   interface LLMProviderOptionsRegistry {
  *     moonshot: { responseFormat?: 'json' | 'text' };
  *     fal: { webhookUrl?: string };
