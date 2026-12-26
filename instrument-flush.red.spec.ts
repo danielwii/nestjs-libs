@@ -18,6 +18,10 @@ const result = await flushOtel();
 console.log("FLUSH_RESULT " + JSON.stringify(result));
 `;
 
+function formatSubprocessOutput(code: number | null, stdout: string, stderr: string): string {
+  return `exit=${String(code)}\nstdout:\n${stdout}\nstderr:\n${stderr}`;
+}
+
 describe('flushOtel closed port', () => {
   it('returns failure when a real span cannot be exported', async () => {
     const child = spawn('bun', ['-e', probe], {
@@ -34,10 +38,11 @@ describe('flushOtel closed port', () => {
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
-    const [code] = (await once(child, 'exit')) as [number | null];
-    expect(code).toBe(0);
+    const [code] = (await once(child, 'close')) as [number | null];
+    const output = formatSubprocessOutput(code, stdout, stderr);
+    expect(code, output).toBe(0);
     const line = stdout.split('\n').find((item) => item.startsWith('FLUSH_RESULT '));
-    expect(line).toBeDefined();
+    expect(line, output).toBeDefined();
     const result = JSON.parse(line!.slice('FLUSH_RESULT '.length)) as { ok: boolean; reason?: string };
     expect(result.ok).toBe(false);
     expect(result.reason).toContain('ECONNREFUSED');
@@ -82,9 +87,14 @@ describe('metrics and logs are exported only when asked for', () => {
         stdout: 'pipe',
         stderr: 'pipe',
       });
-      const stdout = await new Response(child.stdout).text();
-      await child.exited;
-      expect(stdout).toContain('FLUSH_RESULT {"ok":true}');
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      const output = formatSubprocessOutput(exitCode, stdout, stderr);
+      expect(exitCode, output).toBe(0);
+      expect(stdout, output).toContain('FLUSH_RESULT {"ok":true}');
       return [...new Set(paths)].sort();
     } finally {
       await server.stop(true);
