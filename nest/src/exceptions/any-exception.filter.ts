@@ -13,7 +13,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
 import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
-import { redactExceptionForLog, redactUpstreamGrpcErrorText } from './grpc-error-redaction';
+import { projectExceptionForLog } from './exception-log-projection';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 import { PRESET_ERROR_SOURCE_LOCALE } from './preset-error-source';
@@ -220,7 +220,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
       const params = (client as typeof client | undefined)?.connectionParams ?? {};
 
-      this.logger.error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${exception}`;
+      this.logger
+        .error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${projectExceptionForLog(exception).value}`;
     }
 
     if (isGraphqlRequest) {
@@ -247,8 +248,9 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
       this.captureNormalExceptionIfReportable(exception, host, null);
+      const projected = projectExceptionForLog(exception);
       this.logger
-        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${redactUpstreamGrpcErrorText(getErrorMessage(exception))} route=${routeForLog(request)} ${redactExceptionForLog(exception)}`;
+        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
       const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
       throw new GraphQLError(publicMessage, {
         extensions: {
@@ -273,8 +275,10 @@ export class AnyExceptionFilter implements ExceptionFilter {
       return;
     } catch (internalError) {
       this.captureExceptionBySentry(internalError, host);
+      const projected = projectExceptionForLog(exception);
+      const projectedInternal = projectExceptionForLog(internalError);
       this.logger
-        .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${getErrorName(exception)} ${exception}: ${internalError}`;
+        .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${projected.name} ${projected.value}: ${projectedInternal.value}`;
       // 兜底写 500 本身也可能抛（如 body 序列化失败）；这是最后一道，只记日志。
       try {
         this.respond(
@@ -326,9 +330,10 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // 只有未被识别的异常才交给 Sentry
     this.captureNormalExceptionIfReportable(exception, host, null);
 
-    // 使用 type guard helpers 安全提取 unknown 异常的属性
+    // 使用单一日誌投影边界安全提取 unknown 异常的属性
+    const projected = projectExceptionForLog(exception);
     this.logger
-      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${redactUpstreamGrpcErrorText(getErrorMessage(exception))} route=${routeForLog(request)} ${redactExceptionForLog(exception)}`;
+      .error`(${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
 
     // unexpected error, each error should be handled
     // Unknown errors have no authority to choose their public HTTP status.

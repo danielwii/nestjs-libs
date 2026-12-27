@@ -5,7 +5,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 
 import { OOPS_ERROR_METADATA_KEY } from './error-codes';
 import { toErrorDescriptor } from './error-descriptor';
-import { redactExceptionForLog, redactUpstreamGrpcErrorText } from './grpc-error-redaction';
+import { projectExceptionForLog } from './exception-log-projection';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 
@@ -14,24 +14,12 @@ import * as Sentry from '@sentry/bun';
 import { of, throwError } from 'rxjs';
 import { ZodError } from 'zod';
 
+import type { GrpcError } from './exception-log-projection';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import type { Observable } from 'rxjs';
 
 const MIN_GRPC_STATUS_CODE: number = status.OK;
 const MAX_GRPC_STATUS_CODE: number = status.UNAUTHENTICATED;
-
-/**
- * GrpcError 结构
- * 与 contract/exceptions/grpc-error.ts 中的 GrpcErrorSchema 保持一致
- */
-interface GrpcError {
-  httpStatus: number;
-  errorCode: string;
-  businessCode: string;
-  userMessage: string;
-  internalDetails?: string;
-  provider: string;
-}
 
 interface RpcExceptionPayload {
   code?: unknown;
@@ -233,7 +221,7 @@ export class GrpcExceptionFilter implements ExceptionFilter {
   private handleRpcException(exception: RpcException): Observable<never> {
     const serialized = this.serializeRpcException(exception);
 
-    this.logger.warning`[RpcException] ${redactUpstreamGrpcErrorText(serialized.details)}`;
+    this.logger.warning`[RpcException] ${projectExceptionForLog(serialized.details).message}`;
 
     return throwError(() => serialized);
   }
@@ -274,16 +262,16 @@ export class GrpcExceptionFilter implements ExceptionFilter {
   }
 
   private handleUnexpectedError(exception: unknown, host: ArgumentsHost): Observable<never> {
-    this.logger.error`[UnknownError] ${redactExceptionForLog(exception)}`;
+    const projected = projectExceptionForLog(exception);
+    this.logger.error`[UnknownError] ${projected.value}`;
     this.captureFatalToSentry(exception, host);
 
-    const rawInternalDetails = exception instanceof Error ? exception.message : String(exception);
     const grpcError: GrpcError = {
       httpStatus: 500,
       errorCode: '0x0401', // SYSTEM_INTERNAL_ERROR
       businessCode: 'INTERNAL_ERROR',
       userMessage: '服务内部错误，请稍后重试',
-      internalDetails: redactUpstreamGrpcErrorText(rawInternalDetails),
+      internalDetails: projected.message,
       provider: this.provider,
     };
 

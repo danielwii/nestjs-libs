@@ -65,8 +65,7 @@ export function r(o: unknown): string {
 const MAX_TO_PLAIN_DEPTH = 15;
 
 /**
- * 将 Class 实例或复杂对象安全转换为 plain object，去除函数属性；Error 仅保留 name/message/stack，
- * 循环引用以 '[Circular]' 标记，避免回退到裸 util.inspect 暴露 OopsError.userMessage 等敏感属性。
+ * 将 Class 实例或复杂对象安全转换为 plain object，去除函数属性；若遇循环引用则交由 inspect 处理
  */
 export function toPlain(
   obj: unknown,
@@ -77,21 +76,12 @@ export function toPlain(
   if (obj === null || typeof obj !== 'object') return obj;
   if (obj instanceof Date || obj instanceof RegExp) return obj;
 
-  if (obj instanceof Error) {
-    const stack = process.env.NODE_ENV === 'production' ? onelineStack(obj.stack) : obj.stack;
-    return {
-      name: obj.name,
-      message: obj.message,
-      ...(stack !== undefined ? { stack } : {}),
-    };
-  }
-
   if (depth >= MAX_TO_PLAIN_DEPTH) {
     return Array.isArray(obj) || obj instanceof Set ? '[Array]' : '[Object]';
   }
 
   if (activeStack.has(obj)) {
-    return '[Circular]';
+    throw new Error('Circular structure detected');
   }
 
   if (memo.has(obj)) {
@@ -129,14 +119,7 @@ export function toPlain(
 
     const plain: Record<string, unknown> = {};
     memo.set(obj, plain);
-    for (const key of Object.keys(obj)) {
-      let value: unknown;
-      try {
-        value = (obj as Record<string, unknown>)[key];
-      } catch {
-        plain[key] = '[Unreadable]';
-        continue;
-      }
+    for (const [key, value] of Object.entries(obj)) {
       if (typeof value === 'function') continue;
       plain[key] = toPlain(value, depth + 1, activeStack, memo);
     }

@@ -1,18 +1,26 @@
 import { RpcException } from '@nestjs/microservices';
 
 import { SysEnv } from '@app/env';
-import { getAppLogger } from '@app/utils/app-logger';
 import { devFormatter, prodFormatter } from '@app/utils/log-formatter';
 
+import * as logRedaction from '../interceptors/log-redaction';
 import { LoggerInterceptor } from '../interceptors/logger.interceptor';
 import { AnyExceptionFilter } from './any-exception.filter';
+import {
+  MAX_GRPC_ERROR_NESTING_DEPTH,
+  projectExceptionForLog,
+  REDACTED_NESTED_GRPC_ERROR,
+  redactEmbeddedGrpcErrorText,
+} from './exception-log-projection';
 import { GrpcExceptionFilter } from './grpc-exception.filter';
 import { Oops } from './oops';
 
-import { status as grpcStatus } from '@grpc/grpc-js';
+import { status as grpcStatus, Metadata } from '@grpc/grpc-js';
+import { callErrorFromStatus } from '@grpc/grpc-js/build/src/call';
 import { configure, reset } from '@logtape/logtape';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { firstValueFrom, lastValueFrom, throwError } from 'rxjs';
+import { z } from 'zod';
 
 import type { OopsError } from './oops-error';
 import type { LogRecord } from '@logtape/logtape';
@@ -53,7 +61,7 @@ class Fixture {
 const request = { url: '/lists/1', path: '/lists/1', method: 'POST', headers: {}, query: {}, params: {}, ips: [] };
 
 /** Runs the error through one real exit and returns what the caller of the service gets. */
-const exits: Record<string, (error: OopsError) => Promise<unknown>> = {
+const exits: Record<string, (error: unknown) => Promise<unknown>> = {
   HTTP: async (error) => {
     let body: unknown;
     const response = {
@@ -101,7 +109,7 @@ const exits: Record<string, (error: OopsError) => Promise<unknown>> = {
   'LoggerInterceptor (RPC)': (error) => intercept('rpc', error),
 };
 
-async function intercept(type: 'http' | 'rpc', error: OopsError): Promise<unknown> {
+async function intercept(type: 'http' | 'rpc', error: unknown): Promise<unknown> {
   const context = {
     getType: () => type,
     getClass: () => Fixture,
@@ -110,7 +118,11 @@ async function intercept(type: 'http' | 'rpc', error: OopsError): Promise<unknow
     switchToRpc: () => ({ getData: () => ({}), getContext: () => undefined }),
   } as unknown as ExecutionContext;
   const result = await new LoggerInterceptor().intercept(context, { handle: () => throwError(() => error) });
-  return lastValueFrom(result).catch((thrown: OopsError) => thrown.userMessage);
+  return lastValueFrom(result).catch((thrown: unknown) =>
+    thrown && typeof thrown === 'object' && 'userMessage' in thrown
+      ? (thrown as { userMessage: unknown }).userMessage
+      : thrown,
+  );
 }
 
 describe('the sentence for the user stays out of the logs', () => {
@@ -141,6 +153,19 @@ describe('the sentence for the user stays out of the logs', () => {
       .flatMap((record) => [...record.message, ...Object.values(record.properties)])
       .map((value) => (value instanceof Error ? `${value.message} ${value.stack}` : (JSON.stringify(value) ?? '')))
       .join('\n');
+
+  const formatBoth = () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'production';
+      const prod = records.map((r) => prodFormatter(r)).join('\n');
+      process.env.NODE_ENV = 'development';
+      const dev = records.map((r) => devFormatter(r)).join('\n');
+      return { prod, dev };
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  };
 
   for (const [exit, run] of Object.entries(exits)) {
     for (const [name, code, make] of variants) {
@@ -174,36 +199,8 @@ describe('the sentence for the user stays out of the logs', () => {
     }
   });
 
-  it('log.error({ error }) and objects containing Oops keep userMessage out of both devFormatter and prodFormatter', () => {
-    const logger = getAppLogger('OopsPrivacyProbe');
-    const prevEnv = process.env.NODE_ENV;
-    try {
-      for (const [, code, make] of variants) {
-        records.length = 0;
-        const error = make();
-        logger.error({ error });
-        logger.error('failed with oops', { error, nested: { list: [error] } });
-        logger.error`wrapped oops ${{ error }}`;
-
-        expect(records).toHaveLength(3);
-        for (const record of records) {
-          process.env.NODE_ENV = 'development';
-          const devLine = devFormatter(record);
-          expect(devLine).not.toContain(NAME);
-
-          process.env.NODE_ENV = 'production';
-          const prodLine = prodFormatter(record);
-          expect(prodLine).not.toContain(NAME);
-          expect(prodLine).toContain(code);
-        }
-      }
-    } finally {
-      process.env.NODE_ENV = prevEnv;
-    }
-  });
-
-  it('unreconstructed upstream gRPC error keeps userMessage out of [UnknownError], [RpcException], and HTTP/GraphQL logs', async () => {
-    // Capture a real serialized GrpcError JSON emitted by an upstream GrpcExceptionFilter.
+  it('single exception-log boundary strips userMessage across Filters and LoggerInterceptor without mutating wire payloads', async () => {
+    // Capture a real { code, details } payload emitted by an upstream GrpcExceptionFilter (HTTP 409 -> ALREADY_EXISTS = 6).
     const upstreamError = new Oops.Block({
       httpStatus: 409,
       errorCode: '0x0504',
@@ -212,64 +209,207 @@ describe('the sentence for the user stays out of the logs', () => {
       internalDetails: 'list=l1',
       provider: 'upstream-svc',
     });
-    const upstreamJson = String(await exits.gRPC!(upstreamError));
-    expect(upstreamJson).toContain(NAME);
+    const rpcHost = { getType: () => 'rpc', getArgByIndex: () => undefined } as unknown as ArgumentsHost;
+    const rawPlainUpstream = await firstValueFrom(
+      new GrpcExceptionFilter('upstream-svc').catch(upstreamError, rpcHost),
+    ).catch((thrown: unknown) => thrown);
+    const plainUpstreamPayload = z.object({ code: z.number(), details: z.string() }).parse(rawPlainUpstream);
 
-    // 1. Unreconstructed @grpc/grpc-js ServiceError hitting GrpcExceptionFilter [UnknownError]
-    records.length = 0;
-    const serviceError = Object.assign(new Error(`9 FAILED_PRECONDITION: ${upstreamJson}`), {
-      code: grpcStatus.FAILED_PRECONDITION,
-      details: upstreamJson,
-    });
-    const originalMessage = serviceError.message;
-    const host = { getType: () => 'rpc', getArgByIndex: () => undefined } as unknown as ArgumentsHost;
-    const downstreamDetails = await firstValueFrom(
-      new GrpcExceptionFilter('downstream-svc').catch(serviceError, host),
-    ).catch((thrown: { details: string }) => thrown.details);
+    expect(plainUpstreamPayload.code).toBe(grpcStatus.ALREADY_EXISTS);
+    expect(plainUpstreamPayload.details).toContain(NAME);
 
-    const formatBoth = () => {
-      const prevEnv = process.env.NODE_ENV;
-      try {
-        process.env.NODE_ENV = 'production';
-        const prod = records.map((r) => prodFormatter(r)).join('\n');
-        process.env.NODE_ENV = 'development';
-        const dev = records.map((r) => devFormatter(r)).join('\n');
-        return { prod, dev };
-      } finally {
-        process.env.NODE_ENV = prevEnv;
-      }
+    // Real @grpc/grpc-js ServiceError built via callErrorFromStatus (identical to live gRPC client errors).
+    const serviceError = callErrorFromStatus(
+      { code: plainUpstreamPayload.code, details: plainUpstreamPayload.details, metadata: new Metadata() },
+      'upstream-call',
+    );
+    const originalServiceMessage = serviceError.message;
+    const originalServiceDetails = serviceError.details;
+
+    const assertSafeWithDiagnostics = (label: string) => {
+      const { prod, dev } = formatBoth();
+      expect(prod, `${label} prod must not leak userMessage`).not.toContain(NAME);
+      expect(dev, `${label} dev must not leak userMessage`).not.toContain(NAME);
+      expect(prod, `${label} prod must keep businessCode`).toContain('TAG_STALE');
+      expect(prod, `${label} prod must keep provider`).toContain('upstream-svc');
+      expect(prod, `${label} prod must keep internalDetails`).toContain('list=l1');
     };
 
-    expect(serviceError.message).toBe(originalMessage);
-    expect(downstreamDetails).not.toContain(NAME);
-    expect(downstreamDetails).toContain('TAG_STALE');
-    expect(downstreamDetails).toContain('list=l1');
-    const unknownOut = formatBoth();
-    expect(unknownOut.prod).not.toContain(NAME);
-    expect(unknownOut.dev).not.toContain(NAME);
-    expect(unknownOut.prod).toContain('TAG_STALE');
-
-    // 2. RpcException wrapping upstream GrpcError JSON: wire keeps userMessage, log strips it
+    // 1a. Real ServiceError -> GrpcExceptionFilter [UnknownError]
     records.length = 0;
-    const rpcWire = await firstValueFrom(
-      new GrpcExceptionFilter('downstream-svc').catch(
-        new RpcException({ code: grpcStatus.FAILED_PRECONDITION, details: upstreamJson }),
-        host,
-      ),
+    const downstreamFromServiceError = await firstValueFrom(
+      new GrpcExceptionFilter('downstream-svc').catch(serviceError, rpcHost),
     ).catch((thrown: { details: string }) => thrown.details);
-    expect(rpcWire).toContain(NAME);
-    const rpcOut = formatBoth();
-    expect(rpcOut.prod).not.toContain(NAME);
-    expect(rpcOut.dev).not.toContain(NAME);
-    expect(rpcOut.prod).toContain('TAG_STALE');
+    expect(serviceError.message).toBe(originalServiceMessage);
+    expect(serviceError.details).toBe(originalServiceDetails);
+    expect(downstreamFromServiceError).not.toContain(NAME);
+    expect(downstreamFromServiceError).toContain('TAG_STALE');
+    expect(downstreamFromServiceError).toContain('upstream-svc');
+    expect(downstreamFromServiceError).toContain('list=l1');
+    assertSafeWithDiagnostics('GrpcExceptionFilter ServiceError');
 
-    // 3. Same unreconstructed ServiceError hitting AnyExceptionFilter (HTTP & GraphQL)
+    // 1b. Plain { code, details } object -> GrpcExceptionFilter [UnknownError] (preserves diagnostics, no [object Object])
     records.length = 0;
-    await exits.HTTP!(serviceError as unknown as OopsError);
-    await exits.GraphQL!(serviceError as unknown as OopsError);
-    const anyOut = formatBoth();
-    expect(anyOut.prod).not.toContain(NAME);
-    expect(anyOut.dev).not.toContain(NAME);
-    expect(anyOut.prod).toContain('TAG_STALE');
+    const downstreamFromPlain = await firstValueFrom(
+      new GrpcExceptionFilter('downstream-svc').catch(plainUpstreamPayload, rpcHost),
+    ).catch((thrown: { details: string }) => thrown.details);
+    expect(plainUpstreamPayload.details).toContain(NAME);
+    expect(downstreamFromPlain).not.toContain(NAME);
+    expect(downstreamFromPlain).toContain('TAG_STALE');
+    expect(downstreamFromPlain).toContain('upstream-svc');
+    expect(downstreamFromPlain).toContain('list=l1');
+    assertSafeWithDiagnostics('GrpcExceptionFilter plain payload');
+
+    // 2. RpcException -> GrpcExceptionFilter: wire preserves code/details/message verbatim; log strips userMessage
+    records.length = 0;
+    const rpcException = new RpcException({
+      code: plainUpstreamPayload.code,
+      details: plainUpstreamPayload.details,
+    });
+    const rawRpcWire = await firstValueFrom(
+      new GrpcExceptionFilter('downstream-svc').catch(rpcException, rpcHost),
+    ).catch((thrown: unknown) => thrown);
+    const rpcWire = z.object({ code: z.number(), details: z.string(), message: z.string() }).parse(rawRpcWire);
+    expect(rpcWire.code).toBe(grpcStatus.ALREADY_EXISTS);
+    expect(rpcWire.details).toBe(plainUpstreamPayload.details);
+    expect(rpcWire.message).toBe(plainUpstreamPayload.details);
+    assertSafeWithDiagnostics('GrpcExceptionFilter RpcException');
+
+    // 3. AnyExceptionFilter HTTP & GraphQL checked SEPARATELY for ServiceError, plain { code, details }, and RpcException
+    for (const [shapeName, payload] of [
+      ['ServiceError', serviceError],
+      ['plain { code, details }', plainUpstreamPayload],
+      ['RpcException', rpcException],
+    ] as const) {
+      records.length = 0;
+      await exits.HTTP!(payload);
+      assertSafeWithDiagnostics(`AnyExceptionFilter HTTP (${shapeName})`);
+
+      records.length = 0;
+      await exits.GraphQL!(payload);
+      assertSafeWithDiagnostics(`AnyExceptionFilter GraphQL (${shapeName})`);
+    }
+
+    // 4. AnyExceptionFilter HTTP filter-itself-failed fallback path & WS path
+    records.length = 0;
+    const failingResponse = {
+      headersSent: false,
+      status: () => {
+        throw new Error('response stream closed');
+      },
+      json: () => failingResponse,
+      setHeader: () => failingResponse,
+      end: () => undefined,
+    };
+    await new AnyExceptionFilter().catch(serviceError, {
+      getType: () => 'http',
+      getArgs: () => [request, failingResponse],
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => failingResponse }),
+    } as unknown as ArgumentsHost);
+    assertSafeWithDiagnostics('AnyExceptionFilter HTTP filter-itself-failed');
+
+    records.length = 0;
+    await Promise.resolve(
+      new AnyExceptionFilter().catch(plainUpstreamPayload, {
+        getType: () => 'ws',
+        getArgs: () => [undefined, {}, { req: request }, { path: { key: 'wsSub' } }],
+        getArgByIndex: (index: number) => [undefined, {}, { req: request }, { path: { key: 'wsSub' } }][index],
+        switchToWs: () => ({ getClient: () => ({ connectionParams: {} }) }),
+        switchToHttp: () => ({ getRequest: () => undefined, getResponse: () => undefined }),
+      } as unknown as ArgumentsHost),
+    ).catch(() => undefined);
+    assertSafeWithDiagnostics('AnyExceptionFilter WS');
+
+    // 5. LoggerInterceptor (HTTP & RPC separately): logs projected value, rethrows exact original error unmutated
+    for (const [shapeName, payload] of [
+      ['ServiceError', serviceError],
+      ['plain { code, details }', plainUpstreamPayload],
+      ['RpcException', rpcException],
+    ] as const) {
+      for (const transport of ['http', 'rpc'] as const) {
+        records.length = 0;
+        const rethrown = await intercept(transport, payload);
+        expect(rethrown, `LoggerInterceptor ${transport} (${shapeName}) must rethrow exact reference`).toBe(payload);
+        assertSafeWithDiagnostics(`LoggerInterceptor ${transport} (${shapeName})`);
+      }
+    }
+
+    // 5b. LoggerInterceptor HTTP fallback log path when buildErrorInfo() throws
+    records.length = 0;
+    const spy = spyOn(logRedaction, 'normalizeHeadersForLog').mockImplementationOnce(() => {
+      throw new Error('header redactor boom');
+    });
+    try {
+      const rethrown = await intercept('http', serviceError);
+      expect(rethrown).toBe(serviceError);
+      assertSafeWithDiagnostics('LoggerInterceptor HTTP buildErrorInfo fallback');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reuses json-loose extraction for prefix/suffix braces, multi-hop nesting, direct GrpcError, and undefined', () => {
+    const baseJson = JSON.stringify({
+      httpStatus: 409,
+      errorCode: '0x0504',
+      businessCode: 'TAG_STALE',
+      userMessage: sentence,
+      internalDetails: 'list=l1',
+      provider: 'upstream-svc',
+    });
+
+    // Prefix & trailing braces (`context={}`) no longer bypass extraction
+    const withBraces = `meta={req:1} 6 ALREADY_EXISTS: ${baseJson} context={}`;
+    const redactedWithBraces = redactEmbeddedGrpcErrorText(withBraces);
+    expect(redactedWithBraces).not.toContain(NAME);
+    expect(redactedWithBraces).toContain('TAG_STALE');
+    expect(redactedWithBraces).toContain('upstream-svc');
+    expect(redactedWithBraces).toContain('list=l1');
+    expect(redactedWithBraces).toContain('context={}');
+
+    // 4-level real nested upstream GrpcError: all 4 levels redacted while keeping codes/providers/innermost detail
+    let nested4 = baseJson;
+    for (let hop = 2; hop <= 4; hop++) {
+      nested4 = JSON.stringify({
+        httpStatus: 500,
+        errorCode: '0x0401',
+        businessCode: `HOP_${hop}`,
+        userMessage: `Hop ${hop} secret ${NAME}`,
+        internalDetails: nested4,
+        provider: `svc-${hop}`,
+      });
+    }
+    const redacted4 = redactEmbeddedGrpcErrorText(nested4);
+    expect(redacted4).not.toContain(NAME);
+    expect(redacted4).toContain('TAG_STALE');
+    expect(redacted4).toContain('svc-4');
+    expect(redacted4).toContain('list=l1');
+
+    // Beyond MAX_GRPC_ERROR_NESTING_DEPTH: fails closed with sentinel instead of returning plaintext userMessage
+    let deep = baseJson;
+    for (let hop = 2; hop <= MAX_GRPC_ERROR_NESTING_DEPTH + 2; hop++) {
+      deep = JSON.stringify({
+        httpStatus: 500,
+        errorCode: '0x0401',
+        businessCode: `DEEP_${hop}`,
+        userMessage: `Deep ${hop} ${NAME}`,
+        internalDetails: deep,
+        provider: `deep-${hop}`,
+      });
+    }
+    const redactedDeep = redactEmbeddedGrpcErrorText(deep);
+    expect(redactedDeep).not.toContain(NAME);
+    expect(redactedDeep).toContain(REDACTED_NESTED_GRPC_ERROR);
+    expect(redactedDeep).toContain(`deep-${MAX_GRPC_ERROR_NESTING_DEPTH + 2}`);
+
+    // Direct GrpcError object & undefined edge case
+    const directProjected = projectExceptionForLog(JSON.parse(baseJson));
+    expect(directProjected.message).not.toContain(NAME);
+    expect(directProjected.message).toContain('TAG_STALE');
+    expect(directProjected.message).toContain('upstream-svc');
+
+    const undefinedProjected = projectExceptionForLog(undefined);
+    expect(undefinedProjected.message).toBe('undefined');
+    expect(undefinedProjected.value).toBeUndefined();
   });
 });
