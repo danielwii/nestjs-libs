@@ -1,5 +1,3 @@
-import { RpcException } from '@nestjs/microservices';
-
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 import { extractFirstJsonObject } from '@app/utils/json-loose';
 
@@ -39,6 +37,21 @@ export interface LogExceptionProjection {
   readonly message: string;
   /** Non-mutating log-safe representation to pass to structured loggers. */
   readonly value: unknown;
+}
+
+/**
+ * Structural shape of `@nestjs/microservices` `RpcException`.
+ *
+ * `@nestjs/microservices` is an optional peer dependency (`package.json`), so this shared
+ * projection module must not hold a top-level runtime import from it — pure HTTP consumers
+ * load `AnyExceptionFilter` and `LoggerInterceptor` without installing `@nestjs/microservices`.
+ */
+interface RpcExceptionLike extends Error {
+  getError(): unknown;
+}
+
+function isRpcExceptionLike(value: unknown): value is RpcExceptionLike {
+  return value instanceof Error && typeof Reflect.get(value, 'getError') === 'function';
 }
 
 function stripUserMessage(payload: GrpcError, depth: number): Record<string, unknown> {
@@ -140,90 +153,129 @@ function safeMessageFromProjected(projectedValue: unknown): string {
   if (projectedValue === undefined) return 'undefined';
   if (projectedValue === null) return 'null';
   if (typeof projectedValue === 'string') return projectedValue;
+  if (
+    typeof projectedValue === 'object' &&
+    !(projectedValue instanceof Error) &&
+    'details' in projectedValue &&
+    Reflect.get(projectedValue, 'details') !== undefined
+  ) {
+    try {
+      const serialized = JSON.stringify(projectedValue);
+      if (typeof serialized === 'string') return serialized;
+    } catch {
+      return '[Unserializable]';
+    }
+  }
   const msg = getErrorMessage(projectedValue);
   if (typeof msg === 'string') return msg;
   return typeof projectedValue === 'symbol' ? projectedValue.toString() : '[Unserializable]';
 }
 
-/**
- * Single exception-to-log projection boundary shared by `AnyExceptionFilter`, `GrpcExceptionFilter`,
- * and `LoggerInterceptor`.
- *
- * Projects an unknown exception ONCE without mutating the original transport error, then derives
- * `message` strictly from the projected `value` so double-encoding (`JSON.stringify` of raw `{ code, details }`)
- * can never bypass `userMessage` removal or discard upstream diagnostic fields.
- */
-export function projectExceptionForLog(exception: unknown): LogExceptionProjection {
+function projectFieldValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') {
+    return redactEmbeddedGrpcErrorText(value, depth);
+  }
+  if (typeof value === 'object' && value !== null) {
+    return projectExceptionForLogInternal(value, depth + 1, seen).value;
+  }
+  return value;
+}
+
+function projectExceptionForLogInternal(
+  exception: unknown,
+  depth: number,
+  seen: WeakSet<object>,
+): LogExceptionProjection {
   if (exception === undefined || exception === null) {
     return { name: undefined, message: String(exception), value: exception };
   }
 
   if (typeof exception === 'string') {
-    const safe = redactEmbeddedGrpcErrorText(exception);
+    const safe = redactEmbeddedGrpcErrorText(exception, depth);
     return { name: undefined, message: safe, value: safe };
   }
 
-  if (exception instanceof RpcException) {
-    const inner = projectExceptionForLog(exception.getError());
-    const copy = new Error(inner.message);
-    copy.name = exception.name || 'RpcException';
-    if (exception.stack !== undefined) {
-      copy.stack = redactEmbeddedGrpcErrorText(exception.stack);
-    }
-    return { name: copy.name, message: copy.message, value: copy };
-  }
-
-  if (exception instanceof Error) {
-    const redactedMessage = redactEmbeddedGrpcErrorText(exception.message);
-    const redactedStack = exception.stack !== undefined ? redactEmbeddedGrpcErrorText(exception.stack) : undefined;
-    const rawDetails: unknown = Reflect.get(exception, 'details');
-    const redactedDetails = typeof rawDetails === 'string' ? redactEmbeddedGrpcErrorText(rawDetails) : rawDetails;
-
-    if (redactedMessage === exception.message && redactedStack === exception.stack && redactedDetails === rawDetails) {
-      return { name: getErrorName(exception), message: exception.message, value: exception };
-    }
-
-    const copy = new Error(redactedMessage);
-    copy.name = exception.name;
-    if (redactedStack !== undefined) {
-      copy.stack = redactedStack;
-    }
-    const rawCode: unknown = Reflect.get(exception, 'code');
-    if (rawCode !== undefined) {
-      Object.assign(copy, { code: rawCode });
-    }
-    if (typeof redactedDetails === 'string') {
-      Object.assign(copy, { details: redactedDetails });
-    }
-    return { name: copy.name, message: copy.message, value: copy };
+  if (depth >= MAX_GRPC_ERROR_NESTING_DEPTH) {
+    return { name: undefined, message: REDACTED_NESTED_GRPC_ERROR, value: REDACTED_NESTED_GRPC_ERROR };
   }
 
   if (typeof exception === 'object') {
-    const directPayload = GrpcErrorSchema.safeParse(exception);
-    if (directPayload.success) {
-      const safe = stripUserMessage(directPayload.data, 0);
-      return { name: getErrorName(safe), message: safeMessageFromProjected(safe), value: safe };
+    if (seen.has(exception)) {
+      return { name: undefined, message: '[Circular]', value: '[Circular]' };
     }
+    seen.add(exception);
+    try {
+      if (isRpcExceptionLike(exception)) {
+        const inner = projectExceptionForLogInternal(exception.getError(), depth + 1, seen);
+        const copy = new Error(inner.message);
+        copy.name = exception.name || 'RpcException';
+        if (exception.stack !== undefined) {
+          copy.stack = redactEmbeddedGrpcErrorText(exception.stack, depth);
+        }
+        return { name: copy.name, message: copy.message, value: copy };
+      }
 
-    const rawDetails: unknown = Reflect.get(exception, 'details');
-    const rawMessage: unknown = Reflect.get(exception, 'message');
-    const nextDetails = typeof rawDetails === 'string' ? redactEmbeddedGrpcErrorText(rawDetails) : rawDetails;
-    const nextMessage = typeof rawMessage === 'string' ? redactEmbeddedGrpcErrorText(rawMessage) : rawMessage;
+      if (exception instanceof Error) {
+        const redactedMessage = redactEmbeddedGrpcErrorText(exception.message, depth);
+        const redactedStack =
+          exception.stack !== undefined ? redactEmbeddedGrpcErrorText(exception.stack, depth) : undefined;
+        const hasDetails = 'details' in exception;
+        const rawDetails: unknown = hasDetails ? Reflect.get(exception, 'details') : undefined;
+        const redactedDetails = hasDetails ? projectFieldValue(rawDetails, depth, seen) : undefined;
 
-    const safeValue =
-      nextDetails !== rawDetails || nextMessage !== rawMessage
-        ? {
-            ...exception,
-            ...(typeof rawDetails === 'string' ? { details: nextDetails } : {}),
-            ...(typeof rawMessage === 'string' ? { message: nextMessage } : {}),
-          }
-        : exception;
+        if (
+          redactedMessage === exception.message &&
+          redactedStack === exception.stack &&
+          redactedDetails === rawDetails
+        ) {
+          return { name: getErrorName(exception), message: exception.message, value: exception };
+        }
 
-    return {
-      name: getErrorName(safeValue),
-      message: safeMessageFromProjected(safeValue),
-      value: safeValue,
-    };
+        const copy = new Error(redactedMessage);
+        copy.name = exception.name;
+        if (redactedStack !== undefined) {
+          copy.stack = redactedStack;
+        }
+        const rawCode: unknown = Reflect.get(exception, 'code');
+        if (rawCode !== undefined) {
+          Object.assign(copy, { code: rawCode });
+        }
+        if (hasDetails && redactedDetails !== undefined) {
+          Object.assign(copy, { details: redactedDetails });
+        }
+        return { name: copy.name, message: copy.message, value: copy };
+      }
+
+      const directPayload = GrpcErrorSchema.safeParse(exception);
+      if (directPayload.success) {
+        const safe = stripUserMessage(directPayload.data, depth);
+        return { name: getErrorName(safe), message: safeMessageFromProjected(safe), value: safe };
+      }
+
+      const hasDetails = 'details' in exception;
+      const hasMessage = 'message' in exception;
+      const rawDetails: unknown = hasDetails ? Reflect.get(exception, 'details') : undefined;
+      const rawMessage: unknown = hasMessage ? Reflect.get(exception, 'message') : undefined;
+      const nextDetails = hasDetails ? projectFieldValue(rawDetails, depth, seen) : undefined;
+      const nextMessage = hasMessage ? projectFieldValue(rawMessage, depth, seen) : undefined;
+
+      const safeValue =
+        nextDetails !== rawDetails || nextMessage !== rawMessage
+          ? {
+              ...exception,
+              ...(hasDetails ? { details: nextDetails } : {}),
+              ...(hasMessage ? { message: nextMessage } : {}),
+            }
+          : exception;
+
+      return {
+        name: getErrorName(safeValue),
+        message: safeMessageFromProjected(safeValue),
+        value: safeValue,
+      };
+    } finally {
+      seen.delete(exception);
+    }
   }
 
   const fallback =
@@ -233,4 +285,17 @@ export function projectExceptionForLog(exception: unknown): LogExceptionProjecti
         ? exception.toString()
         : '[Function]';
   return { name: undefined, message: fallback, value: exception };
+}
+
+/**
+ * Single exception-to-log projection boundary shared by `AnyExceptionFilter`, `GrpcExceptionFilter`,
+ * and `LoggerInterceptor`.
+ *
+ * Projects an unknown exception without mutating the transport object (supporting `Error`,
+ * `RpcException`-like wrappers, direct `GrpcError`, structured `{ code, details, message }`
+ * objects, strings, and primitives) and derives `message` from the projected `value` so
+ * `userMessage` is stripped while upstream diagnostic fields survive structured logging.
+ */
+export function projectExceptionForLog(exception: unknown): LogExceptionProjection {
+  return projectExceptionForLogInternal(exception, 0, new WeakSet<object>());
 }

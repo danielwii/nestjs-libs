@@ -26,6 +26,7 @@ import { throwError } from 'rxjs';
 
 import type { IdentityRequest } from '../types/identity.interface';
 import type { HttpErrorDescriptor } from './error-descriptor';
+import type { LogExceptionProjection } from './exception-log-projection';
 import type { PublicError } from './public-error';
 import type { II18nService } from '@app/nest/common/i18n.interface';
 import type { ArgumentsHost, ExceptionFilter, ExecutionContext, INestApplication } from '@nestjs/common';
@@ -205,6 +206,12 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   private async catchHttpOrGraphql(exception: unknown, host: ArgumentsHost) {
+    let cachedProjection: LogExceptionProjection | undefined;
+    const getProjectedException = (): LogExceptionProjection => {
+      cachedProjection ??= projectExceptionForLog(exception);
+      return cachedProjection;
+    };
+
     const hostType = host.getType<'http' | 'graphql' | 'ws'>();
     const isGraphqlType = hostType === 'graphql';
     // GraphQL 场景 getResponse() 可能返回空对象，而非完整 Express Response
@@ -221,7 +228,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
       const params = (client as typeof client | undefined)?.connectionParams ?? {};
 
       this.logger
-        .error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${projectExceptionForLog(exception).value}`;
+        .error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${getProjectedException().value}`;
     }
 
     if (isGraphqlRequest) {
@@ -248,7 +255,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
       this.captureNormalExceptionIfReportable(exception, host, null);
-      const projected = projectExceptionForLog(exception);
+      const projected = getProjectedException();
       this.logger
         .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
       const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
@@ -271,11 +278,11 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // 自身的内部失败，上报 Sentry、记日志并尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
     // 它们的 throw / Observable 是 Nest 期望的正常传播通道，不能被这层吞掉）。
     try {
-      await this.handleHttp(exception, request, response, host);
+      await this.handleHttp(exception, request, response, host, getProjectedException);
       return;
     } catch (internalError) {
       this.captureExceptionBySentry(internalError, host);
-      const projected = projectExceptionForLog(exception);
+      const projected = getProjectedException();
       const projectedInternal = projectExceptionForLog(internalError);
       this.logger
         .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${projected.name} ${projected.value}: ${projectedInternal.value}`;
@@ -303,6 +310,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     request: IdentityRequest | undefined,
     response: Response,
     host: ArgumentsHost,
+    getProjectedException: () => LogExceptionProjection,
   ): Promise<void> {
     if (exception instanceof OopsError) {
       return this.handleOopsError(exception, request, response, host);
@@ -331,7 +339,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     this.captureNormalExceptionIfReportable(exception, host, null);
 
     // 使用单一日誌投影边界安全提取 unknown 异常的属性
-    const projected = projectExceptionForLog(exception);
+    const projected = getProjectedException();
     this.logger
       .error`(${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
 

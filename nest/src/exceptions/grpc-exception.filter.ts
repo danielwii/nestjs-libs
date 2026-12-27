@@ -219,19 +219,21 @@ export class GrpcExceptionFilter implements ExceptionFilter {
   }
 
   private handleRpcException(exception: RpcException): Observable<never> {
-    const serialized = this.serializeRpcException(exception);
+    const error = exception.getError();
+    const serialized = this.serializeRpcExceptionError(error, exception.message);
 
-    this.logger.warning`[RpcException] ${projectExceptionForLog(serialized.details).message}`;
+    this.logger.warning`[RpcException] ${projectExceptionForLog(error).message}`;
 
     return throwError(() => serialized);
   }
 
-  private serializeRpcException(exception: RpcException): { code: number; details: string; message: string } {
-    const error = exception.getError();
-
-    if (typeof error === 'object') {
+  private serializeRpcExceptionError(
+    error: unknown,
+    fallbackMessage: string,
+  ): { code: number; details: string; message: string } {
+    if (typeof error === 'object' && error !== null) {
       const payload = error as RpcExceptionPayload;
-      const details = this.stringifyRpcExceptionDetails(payload.details ?? payload.message ?? exception.message);
+      const details = this.stringifyRpcExceptionDetails(payload.details ?? payload.message ?? fallbackMessage);
 
       return {
         code: this.normalizeGrpcStatusCode(payload.code ?? payload.status),
