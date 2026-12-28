@@ -89,7 +89,7 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
   the raw tag have to be updated.
 - **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The
   configured-language sentence still triggers on `"no clear language signal"` and adds a script rule (`"If the message is in that language
-  but its script is unclear, use the script named here, if any."`); the sentences about explicit requests and the standing request now say
+  but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
   `"language and script"`. A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
 - **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
