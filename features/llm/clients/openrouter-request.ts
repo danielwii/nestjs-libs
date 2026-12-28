@@ -110,7 +110,7 @@ export interface OpenRouterRequest {
   model: string;
   /** The primary model and its fallbacks, in order; absent without a fallback. */
   models?: string[];
-  reasoning: { effort: 'none' | 'low' | 'medium' | 'high' };
+  reasoning: { effort: 'none' | 'minimal' | 'low' | 'medium' | 'high' };
   provider: Record<string, unknown>;
 }
 

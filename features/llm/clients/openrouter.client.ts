@@ -81,7 +81,7 @@ export function openrouterOptions(options: {
   /** 禁用 thinking/reasoning 输出 */
   disableThinking?: boolean;
   /** Reasoning 强度 */
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
   /** 路由策略 */
   route?: 'fallback' | string;
   /** Provider routing 配置（camelCase，返回时转成 OpenRouter payload） */

@@ -17,11 +17,13 @@ import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { z } from 'zod';
 
-import type { LLMModelKey } from '../types/model.types';
+import type { LLMModelKey, LLMModelSpec } from '../types/model.types';
 
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
+sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
 sysEnvMut.GOOGLE_VERTEX_PROJECT ??= 'test-project';
 sysEnvMut.GOOGLE_VERTEX_LOCATION ??= 'global';
@@ -87,7 +89,6 @@ describe('LLM Vertex Gemini 3.5 Flash-Lite thinking requests', () => {
 
   it('falls back to thinkingLevel low when disabling thinking is unverified', async () => {
     for (const model of [
-      'google:gemini-helium',
       'vertex:gemini-helium',
       'vertex-global:gemini-helium',
       'google:gemini-3.8-flash',
@@ -105,5 +106,41 @@ describe('LLM Vertex Gemini 3.5 Flash-Lite thinking requests', () => {
     ] as const satisfies readonly LLMModelKey[]) {
       expect(await captureThinkingConfig(model, 'low')).toEqual({ thinkingLevel: 'low' });
     }
+  });
+});
+
+const wireEffortSchema = z.object({
+  generationConfig: z.object({ thinkingConfig: z.unknown().optional() }).optional(),
+  reasoning: z.unknown().optional(),
+});
+
+/** The effort field of the request that leaves the process: Google `thinkingLevel`, OpenRouter `reasoning`. */
+async function captureEffort(model: LLMModelSpec): Promise<unknown> {
+  capturedBodies = [];
+  try {
+    await LLM.generateText({
+      id: 'minimal-effort-wire',
+      model,
+      instructions: statelessInstructions({ id: 'minimal-effort-wire', text: 'You are a test assistant.' }),
+      messages: [{ role: 'user', content: 'test' }],
+      maxRetries: 0,
+    });
+  } catch {
+    // The mock response deliberately fails after the request has been captured.
+  }
+  const body = wireEffortSchema.parse(capturedBodies[0]);
+  return body.generationConfig?.thinkingConfig ?? body.reasoning;
+}
+
+describe('minimal effort on the wire', () => {
+  it.each([
+    ['google:gemini-helium', { thinkingLevel: 'minimal' }],
+    ['google:gemini-helium?reason=minimal', { thinkingLevel: 'minimal' }],
+    ['openrouter:gemini-helium', { effort: 'minimal' }],
+    ['openrouter:gemini-helium?reason=minimal', { effort: 'minimal' }],
+    ['google:gemini-4-neon?reason=minimal', { thinkingLevel: 'low' }],
+    ['openrouter:gemini-4-neon?reason=minimal', { effort: 'low' }],
+  ] as const)('%s sends %p', async (model, sent) => {
+    expect(await captureEffort(model)).toEqual(sent);
   });
 });

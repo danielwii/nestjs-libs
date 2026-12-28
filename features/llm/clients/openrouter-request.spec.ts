@@ -82,13 +82,26 @@ describe('buildOpenRouterRequest', () => {
     });
   });
 
+  it.each(['openrouter:gemini-helium', 'openrouter:gemini-helium?reason=minimal'])(
+    'asks %s for minimal effort, also with a fallback that supports it',
+    (spec) => {
+      expect(buildOpenRouterRequest(spec).reasoning).toEqual({ effort: 'minimal' });
+      const separator = spec.includes('?') ? '&' : '?';
+      expect(buildOpenRouterRequest(`${spec}${separator}fallback=openrouter:gemini-3.5-flash`)).toMatchObject({
+        models: ['google/gemini-helium', 'google/gemini-3.5-flash'],
+        reasoning: { effort: 'minimal' },
+      });
+    },
+  );
+
   it.each([
     ['google/gemma-4-31b-it', 'not registered'],
     [`${GEMMA}?fallback=openrouter:no-such-model`, 'not registered'],
     [`${GEMMA}?fallback=google:gemini-2.5-flash`, 'not an OpenRouter model'],
     [`${GEMMA}?reason=none&fallback=openrouter:glm-5.3-flash`, 'specify reason=low explicitly'],
     [`${GEMMA}?fallback=openrouter:glm-5.3-flash`, 'specify reason=low explicitly'],
-    [`${GEMMA}?reason=minimal`, 'Unknown reason'],
+    [`${GEMMA}?reason=ultra`, 'Unknown reason'],
+    ['openrouter:gemini-helium?reason=minimal&fallback=openrouter:gemini-4-neon', 'specify reason=low explicitly'],
     [`${GEMMA}?tier=flex`, 'has been removed'],
     [`${GEMMA}?openrouter.routing=no-such-profile`, 'Unknown OpenRouter routing profile'],
   ])('refuses %s', (spec, message) => {

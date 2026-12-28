@@ -168,7 +168,7 @@ const MODELS_NEEDING_EXTRACT_JSON = new Set<LLMModelKey>(['openrouter:kimi-k2.5'
  * - medium: 中度推理
  * - high: 深度推理
  */
-export type ThinkingEffort = 'none' | 'low' | 'medium' | 'high';
+export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 
 /** 消息格式：支持纯文本和多模态内容（音频、图片等） */
 export type Message = ModelMessage;
@@ -451,7 +451,7 @@ function resolveSpec(
   // Per-key policy may conservatively map none to a non-none effort.
   const { thinking, paramFallbackApplied } = resolveThinkingForModel(parsed.key, requestedThinking);
   if (paramFallbackApplied) {
-    specLogger.warning`[resolveSpec] ${parsed.key} maps thinking=none to thinking=${thinking} by registry policy`;
+    specLogger.warning`[resolveSpec] ${parsed.key} maps thinking=${requestedThinking} to thinking=${thinking} by registry policy`;
   }
   const maxRetries = callerMaxRetries ?? parsed.maxRetries ?? SysEnv.AI_LLM_MAX_RETRIES;
   const timeout = callerTimeout ?? parsed.timeout ?? SysEnv.AI_LLM_TIMEOUT_MS;
