@@ -73,6 +73,7 @@ import { disableThinkingOptions, reasoningEffortOptions } from './options.helper
 import { createFallbackStreamModel, normalizeAbortReason } from './stream-fallback';
 import { createStreamLifecycle } from './stream-lifecycle';
 import { DEFAULT_LLM_TELEMETRY as DEFAULT_TELEMETRY } from './telemetry-policy';
+import { describeUnparseableOutputShape, formatUnparseableOutputShape } from './unparseable-output-shape';
 
 import * as Sentry from '@sentry/bun';
 import {
@@ -1531,8 +1532,9 @@ export class LLM {
     const noObjectError = findNoObjectGeneratedError(error);
     if (noObjectError) {
       const rawTextLength = noObjectError.text !== undefined ? String(noObjectError.text.length) : '-1';
+      const shapePart = formatUnparseableOutputShape(describeUnparseableOutputShape(noObjectError));
       LLM.logger
-        .warn`[LLM:no-object] id=${id}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}`;
+        .warn`[LLM:no-object] id=${id}, model=${modelKey}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}${shapePart}`;
     }
 
     const sentryProjection = projectLlmDiagnosticsForSentry({ id, method, model: modelKey }, diagnostics);
