@@ -1,5 +1,21 @@
 # Migrations
 
+## `ModelConfig.imageInput` is required
+
+Every registered model now states whether it accepts image input. A `registerModel` call without it no longer type-checks, and at
+runtime throws `Oops.Panic.Config` (`oopsCode: 'GN11'`).
+
+```ts
+registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2', imageInput: false });
+```
+
+Two functions read the fact, so callers can drop hand-written lists of models that see images:
+
+- `supportsImageInput(spec)` is `true` only when the primary model and every `fallback` are registered and accept images. Unknown keys
+  and removed parameters return `false`; `DEFAULT_LLM_MODEL` is never substituted.
+- `filterImageInputModelSpec(spec)` returns a spec that keeps only the image-capable fallbacks, plus the dropped ones, or `null` when the
+  primary model cannot take images.
+
 ## Internal, config, and upstream Decision 400/422 errors are now `Oops.Panic` (500) instead of `Oops.Validation` (400)
 
 21 call sites inside this library previously threw `Oops.Validation` (HTTP `400`, `0x0101GN01`, echoing internal/provider English text into
@@ -125,7 +141,7 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
   the raw tag have to be updated.
 - **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The
   configured-language sentence still triggers on `"no clear language signal"` and adds a script rule (`"If the message is in that language
-  but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
+but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
   `"language and script"`. A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
 - **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
@@ -134,12 +150,12 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
 
 Every HTTP and GraphQL error response now takes its text from `toPublicError` (`@app/nest/exceptions/public-error`):
 
-| Error | Text a user gets |
-| --- | --- |
+| Error                                               | Text a user gets                                                                                |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | this service's `Oops` / `Oops.Block` / `Oops.Panic` | its `userMessage`, as before; blank becomes the category's preset (was `Internal server error`) |
-| Nest `HttpException` family | a preset chosen by HTTP status, unless the product lists the sentence (below) |
-| `ZodError`, Prisma, `FetchError` | the category's preset (was a fixed English sentence) |
-| anything else | `Internal server error`, as before |
+| Nest `HttpException` family                         | a preset chosen by HTTP status, unless the product lists the sentence (below)                   |
+| `ZodError`, Prisma, `FetchError`                    | the category's preset (was a fixed English sentence)                                            |
+| anything else                                       | `Internal server error`, as before                                                              |
 
 The error code, HTTP status, response shape and gRPC payloads are unchanged. In the `errors` field, shape, `path` and `code` are
 unchanged and each sentence becomes the one shown in `message`. The replaced text is still logged, now with `route=`.

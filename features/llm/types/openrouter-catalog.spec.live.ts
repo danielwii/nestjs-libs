@@ -22,6 +22,7 @@ const CatalogModelSchema = z.object({
   id: z.string(),
   expiration_date: z.string().nullish(),
   reasoning: z.object({ mandatory: z.boolean().nullish() }).nullish(),
+  architecture: z.object({ input_modalities: z.array(z.string()).nullish() }).nullish(),
 });
 type CatalogModel = z.infer<typeof CatalogModelSchema>;
 
@@ -68,5 +69,14 @@ describe('registered OpenRouter models against the public catalog', () => {
         : [];
     });
     expect(unmarked).toEqual([]);
+  });
+
+  it('matches imageInput with the catalog input_modalities', () => {
+    const wrong = registered.flatMap(({ key, config }) => {
+      const modalities = catalog.get(catalogId(config.modelId))?.architecture?.input_modalities;
+      if (!modalities?.length || modalities.includes('image') === config.imageInput) return [];
+      return [`${key}: catalog input_modalities=${modalities.join('+')}, imageInput=${config.imageInput}`];
+    });
+    expect(wrong).toEqual([]);
   });
 });

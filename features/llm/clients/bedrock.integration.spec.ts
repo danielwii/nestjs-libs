@@ -988,7 +988,11 @@ describe('bedrock request payload', () => {
   it('adaptive-only model emits thinking.type=adaptive + output_config.effort', async () => {
     // 注册的 12 个 key 均非 adaptive-only（opus-4.7 因账户未开通已移除），
     // 用 registerModel 扩展点注册测试专用 key 覆盖 adaptive 家族 wire shape。
-    registerModel('bedrock:test-adaptive-only', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-8' });
+    registerModel('bedrock:test-adaptive-only', {
+      provider: 'bedrock',
+      modelId: 'us.anthropic.claude-opus-4-8',
+      imageInput: true,
+    });
 
     await callIgnoringError(() =>
       LLM.generateText({
