@@ -177,6 +177,58 @@ describe('describeUnparseableOutputShape', () => {
     });
   });
 
+  it('counts nested objects as one top-level object', () => {
+    const error = makeJsonParseNoObjectError('{"outer":{"ok":true},"next":1} trailing');
+
+    expect(describeUnparseableOutputShape(error)).toEqual({
+      startsWith: 'object',
+      hasCodeFence: false,
+      topLevelObjects: 1,
+      charsAfterFirstObject: 9,
+      firstObjectParses: true,
+      hasBareNewlineInString: false,
+    });
+  });
+
+  it('trims leading whitespace and newlines before classifying startsWith', () => {
+    const error = makeJsonParseNoObjectError('  \n  {"ok":true} trailing');
+
+    expect(describeUnparseableOutputShape(error)).toEqual({
+      startsWith: 'object',
+      hasCodeFence: false,
+      topLevelObjects: 1,
+      charsAfterFirstObject: 9,
+      firstObjectParses: true,
+      hasBareNewlineInString: false,
+    });
+  });
+
+  it('detects code fences that appear after leading prose', () => {
+    const error = makeJsonParseNoObjectError('Sure, here is JSON:\n```json\n{"ok":true}\n```');
+
+    expect(describeUnparseableOutputShape(error)).toEqual({
+      startsWith: 'other',
+      hasCodeFence: true,
+      topLevelObjects: 1,
+      charsAfterFirstObject: 4,
+      firstObjectParses: true,
+      hasBareNewlineInString: false,
+    });
+  });
+
+  it('keeps scanning past 5 objects to detect bare newlines in later objects', () => {
+    const error = makeJsonParseNoObjectError('{}{}{}{}{}{"s":"a\nb"}');
+
+    expect(describeUnparseableOutputShape(error)).toEqual({
+      startsWith: 'object',
+      hasCodeFence: false,
+      topLevelObjects: 5,
+      charsAfterFirstObject: 19,
+      firstObjectParses: true,
+      hasBareNewlineInString: true,
+    });
+  });
+
   it('caps topLevelObjects at 5 when 6 complete objects appear', () => {
     const error = makeJsonParseNoObjectError('{"a":1}{"a":2}{"a":3}{"a":4}{"a":5}{"a":6}');
 
@@ -448,7 +500,7 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
     });
     expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
 
-    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(events)}`;
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
     expect(allText).not.toContain(secretMarker);
     expect(allText).not.toContain('LINE2');
     expect(allText).not.toContain('PRIVATE_PROMPT_1');
@@ -500,20 +552,23 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
 
     const events = sentEvents();
     expect(events).toHaveLength(2);
-    expect(events[0]?.contexts?.llm).toMatchObject({
-      id: 'shape-fallback-type-error',
-      method: 'generateObject',
-      model: 'openrouter:gemini-2.5-flash',
-    });
-    expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
-    expect(events[1]?.contexts?.llm).toMatchObject({
-      id: 'shape-fallback-type-error',
-      method: 'generateObject',
-      model: 'openrouter:gemini-2.5-flash-lite',
-    });
-    expect(events[1]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+    const primaryEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash');
+    const fallbackEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash-lite');
+    expect(primaryEvent).toBeDefined();
+    expect(fallbackEvent).toBeDefined();
+    for (const [model, event] of [
+      ['openrouter:gemini-2.5-flash', primaryEvent],
+      ['openrouter:gemini-2.5-flash-lite', fallbackEvent],
+    ] as const) {
+      expect(event?.contexts?.llm).toMatchObject({
+        id: 'shape-fallback-type-error',
+        method: 'generateObject',
+        model,
+      });
+      expect(event?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+    }
 
-    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(events)}`;
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
     expect(allText).not.toContain(primarySecret);
     expect(allText).not.toContain(fallbackSecret);
     expect(allText).not.toContain('PRIVATE_PROMPT_2');
