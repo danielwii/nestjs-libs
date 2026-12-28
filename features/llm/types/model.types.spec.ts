@@ -1229,7 +1229,9 @@ describe('bedrock:claude-sonnet-5.6', () => {
 
 describe('imageInput: the registry states which models accept images', () => {
   it('is a boolean on every registered model', () => {
-    const missing = getRegisteredModels().filter((key) => typeof getModel(key as LLMModelKey).imageInput !== 'boolean');
+    const registered = getRegisteredModels().filter(isModelRegistered);
+    expect(registered.length).toBeGreaterThan(0);
+    const missing = registered.filter((key) => typeof getModel(key).imageInput !== 'boolean');
     expect(missing).toEqual([]);
   });
 
@@ -1263,6 +1265,9 @@ describe('supportsImageInput', () => {
     'google:gemini-3.8-flash',
     'openrouter:openrouter/auto',
     `${sees}?reason=low&fallback=google:gemini-3.8-flash,bedrock:claude-sonnet-4.6`,
+    `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=fast`,
+    'vertex:gemini-3.8-flash?vertex.tier=flex&vertex.requestType=shared',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=flex',
   ])('accepts %p', (spec) => {
     expect(supportsImageInput(spec)).toBe(true);
   });
@@ -1287,7 +1292,8 @@ describe('supportsImageInput', () => {
     process.env.DEFAULT_LLM_MODEL = sees;
     try {
       // The premise: getModel answers an unknown key with the image-capable default here
-      expect(getModel('openrouter:not-registered' as LLMModelKey).imageInput).toBe(true);
+      // @ts-expect-error an unregistered key, as an untyped caller would pass it
+      expect(getModel('openrouter:not-registered').imageInput).toBe(true);
       expect(supportsImageInput('openrouter:not-registered')).toBe(false);
       expect(filterImageInputModelSpec('openrouter:not-registered')).toBeNull();
     } finally {
@@ -1333,11 +1339,12 @@ describe('filterImageInputModelSpec', () => {
   });
 
   it('drops text-only and unregistered fallbacks once each, in order, and keeps the other parameters', () => {
-    const spec =
+    const result = filterImageInputModelSpec(
       `${primary}?reason=low&fallback=${otherTextOnly},${gemini},openrouter:not-registered,${otherTextOnly},${textOnly}` +
-      '&openrouter.routing=fast';
-    expect(filterImageInputModelSpec(spec)).toEqual({
-      model: `${primary}?reason=low&fallback=${gemini}&openrouter.routing=fast`,
+        '&openrouter.routing=fast',
+    );
+    expect(result).toEqual({
+      model: `${primary}?reason=low&openrouter.routing=fast&fallback=google%3Agemini-3.8-flash`,
       primaryKey: primary,
       allowedModels: [primary, gemini],
       droppedFallbacks: [otherTextOnly, 'openrouter:not-registered', textOnly],
@@ -1353,19 +1360,48 @@ describe('filterImageInputModelSpec', () => {
     });
   });
 
-  it('merges repeated fallback parameters and skips the primary and duplicates', () => {
-    const spec = `${primary}?fallback=${primary}, ${gemini}&retry=2&fallback=${claude},${gemini},${textOnly}`;
-    expect(filterImageInputModelSpec(spec)).toEqual({
-      model: `${primary}?fallback=${gemini},${claude}&retry=2`,
-      primaryKey: primary,
-      allowedModels: [primary, gemini, claude],
-      droppedFallbacks: [textOnly],
-    });
+  it('skips the primary and duplicates among the fallbacks', () => {
+    const result = filterImageInputModelSpec(
+      `${primary}?fallback=${primary}, ${gemini},${claude},${gemini},${textOnly}&retry=2`,
+    );
+    expect([result?.allowedModels, result?.droppedFallbacks]).toEqual([[primary, gemini, claude], [textOnly]]);
+    expect(parseModelSpec(result!.model)).toEqual(parseModelSpec(`${primary}?retry=2&fallback=${gemini},${claude}`));
   });
 
-  it('returns null rather than a model string that would no longer resolve', () => {
-    // '%2B' names this key in the input, but written back as '+' it reads as a space
+  it('writes back a fallback key containing "+" so that it still names that model', () => {
     registerModel('test:sees+plus', { provider: 'test', modelId: 'test/plus', imageInput: true });
-    expect(filterImageInputModelSpec(`${primary}?fallback=test:sees%2Bplus`)).toBeNull();
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent('test:sees+plus')}`);
+    expect(parseModelSpec(result!.model).fallbackModels.map(String)).toEqual(['test:sees+plus']);
+  });
+
+  it('does not let "&" inside a fallback key turn into a parameter', () => {
+    const key = 'openrouter:gpt-4o-mini&retry=5';
+    registerModel(key, { provider: 'openrouter', modelId: 'openai/gpt-4o-mini', imageInput: true });
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent(key)}&retry=2`);
+    const parsed = parseModelSpec(result!.model);
+    expect([parsed.fallbackModels.map(String), parsed.maxRetries]).toEqual([[key], 2]);
+  });
+});
+
+describe('image input: what parseModelSpec tolerates is refused', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it.each([
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:deepseek-v3.2`,
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:not-registered`,
+    `${sees}?reason=ultra`,
+    `${sees}?retry=-1`,
+    `${sees}?timeout=1`,
+    'vertex:gemini-3.8-flash?vertex.tier=bogus',
+    'vertex:gemini-3.8-flash?vertex.requestType=bogus',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=bogus',
+    `${sees}?vertex.tier=flex`,
+    `${sees}?vertex.requestType=shared`,
+    `${sees}?bedrock.serviceTier=flex`,
+    'google:gemini-3.8-flash?openrouter.routing=fast',
+  ])('refuses %p in both functions', (spec) => {
+    // The premise: the spec passes the lenient check, so the refusal comes from the strict one
+    expect(isModelSpecValid(spec)).toBe(true);
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
   });
 });

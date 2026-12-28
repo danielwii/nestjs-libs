@@ -28,6 +28,8 @@ import { getAppLogger } from '@app/utils/app-logger';
 
 import { isBedrockConfigured } from './bedrock-auth';
 
+import { isDeepStrictEqual } from 'node:util';
+
 /**
  * Vertex 特有概念，通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递。
  * `vertex-global:*` 是与 Google 官方 Priority/Flex PayGo URL 完全一致的路径；
@@ -1211,6 +1213,14 @@ function parseProviderFromKey(key: LLMModelKey): LLMProviderType {
   return key.slice(0, key.indexOf(':')) as LLMProviderType;
 }
 
+/** 备援候选的唯一读法：只读第一个 `fallback=`，逗号切分、去空白、丢掉空项。 */
+function readFallbackCandidates(params: URLSearchParams): string[] {
+  return (params.get('fallback') ?? '')
+    .split(',')
+    .map((key) => key.trim())
+    .filter(Boolean);
+}
+
 /**
  * 解析 LLMModelSpec 为 base key + 参数
  *
@@ -1247,6 +1257,29 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     throw new Error(`Model spec parameter "${removed}" has been removed; use "${canonical}" in "${spec}"`);
   }
 
+  const { ignored, ...options } = readModelSpecParams(spec, provider, params);
+  for (const warn of ignored) warn();
+
+  // fallback → fallback model chain（未注册的 warning + 跳过）
+  const fallbackModels: LLMModelKey[] = [];
+  for (const candidate of readFallbackCandidates(params)) {
+    if (!isModelRegistered(candidate)) {
+      logger.warning`[parseModelSpec] Fallback model "${candidate}" in "${spec}" not registered, skipping.`;
+      continue;
+    }
+    fallbackModels.push(candidate);
+  }
+
+  return { key, provider, fallbackModels, ...options };
+}
+
+/**
+ * `fallback` 以外的参数的唯一合法值规则。不认得的值不进结果，对应的警告放进 `ignored`：
+ * `parseModelSpec` 发出警告后继续调用；图片能力判定则只要有一条就拒绝。
+ */
+function readModelSpecParams(spec: string, provider: LLMProviderType, params: URLSearchParams) {
+  const ignored: Array<() => void> = [];
+
   // reason → thinking effort（无效值 warning + 忽略，不阻断；invalidReason 留给 validate）
   const reason = params.get('reason');
   let thinking: ThinkingEffortLevel | undefined;
@@ -1256,7 +1289,10 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
       thinking = reason as ThinkingEffortLevel;
     } else {
       invalidReason = reason;
-      logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`; },
+      );
     }
   }
 
@@ -1268,7 +1304,10 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (/^\d+$/.test(retryRaw) && n >= 0) {
       maxRetries = n;
     } else {
-      logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`; },
+      );
     }
   }
 
@@ -1280,22 +1319,10 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (/^\d+$/.test(timeoutRaw) && n >= 1000) {
       timeout = n;
     } else {
-      logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`;
-    }
-  }
-
-  // fallback → fallback model chain（未注册的 warning + 跳过）
-  const fallbackRaw = params.get('fallback');
-  const fallbackModels: LLMModelKey[] = [];
-  if (fallbackRaw) {
-    for (const fb of fallbackRaw.split(',')) {
-      const trimmed = fb.trim();
-      if (!trimmed) continue;
-      if (!modelRegistry.has(trimmed)) {
-        logger.warning`[parseModelSpec] Fallback model "${trimmed}" in "${spec}" not registered, skipping.`;
-        continue;
-      }
-      fallbackModels.push(trimmed as LLMModelKey);
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`; },
+      );
     }
   }
 
@@ -1304,11 +1331,17 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let tier: VertexTier | undefined;
   if (tierRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`; },
+      );
     } else if (VALID_VERTEX_TIERS.has(tierRaw)) {
       tier = tierRaw as VertexTier;
     } else {
-      logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`; },
+      );
     }
   }
 
@@ -1317,11 +1350,17 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let vertexRequestType: VertexRequestType | undefined;
   if (vertexRequestTypeRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`; },
+      );
     } else if (VALID_VERTEX_REQUEST_TYPES.has(vertexRequestTypeRaw)) {
       vertexRequestType = vertexRequestTypeRaw as VertexRequestType;
     } else {
-      logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`; },
+      );
     }
   }
 
@@ -1332,7 +1371,10 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (provider === 'openrouter') {
       openrouter = { routing: openrouterRoutingRaw };
     } else {
-      logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`; },
+      );
     }
   }
 
@@ -1341,11 +1383,17 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let serviceTier: BedrockServiceTier | undefined;
   if (serviceTierRaw !== null) {
     if (provider !== 'bedrock') {
-      logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`; },
+      );
     } else if (VALID_BEDROCK_SERVICE_TIERS.has(serviceTierRaw)) {
       serviceTier = serviceTierRaw as BedrockServiceTier;
     } else {
-      logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`;
+      ignored.push(
+        () =>{ 
+          logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`; },
+      );
     }
   }
 
@@ -1359,18 +1407,20 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
         }
       : undefined;
 
-  return {
-    key,
-    provider,
-    thinking,
-    invalidReason,
-    maxRetries,
-    timeout,
-    fallbackModels,
-    vertex,
-    openrouter,
-    bedrock,
-  };
+  return { thinking, invalidReason, maxRetries, timeout, vertex, openrouter, bedrock, ignored };
+}
+
+/** 严格读法：重复的 `fallback=`，或任何 `parseModelSpec` 会警告后忽略的值，都算不通过。 */
+function hasStrictModelSpecParams(spec: string): boolean {
+  const qIdx = spec.indexOf('?');
+  if (qIdx === -1) return true;
+  const key = spec.slice(0, qIdx);
+  if (!isModelRegistered(key)) return false;
+  const params = new URLSearchParams(spec.slice(qIdx + 1));
+  return (
+    params.getAll('fallback').length <= 1 &&
+    readModelSpecParams(spec, parseProviderFromKey(key), params).ignored.length === 0
+  );
 }
 
 /**
@@ -2555,19 +2605,20 @@ export function isModelSpecValid(spec: string): spec is LLMModelSpec {
 export function findUnregisteredModel(spec: string): string | undefined {
   const qIdx = spec.indexOf('?');
   const baseKey = qIdx === -1 ? spec : spec.slice(0, qIdx);
-  const fallbacks = qIdx === -1 ? [] : (new URLSearchParams(spec.slice(qIdx + 1)).get('fallback') ?? '').split(',');
-  return [baseKey, ...fallbacks.map((key) => key.trim()).filter(Boolean)].find((key) => !modelRegistry.has(key));
+  const fallbacks = qIdx === -1 ? [] : readFallbackCandidates(new URLSearchParams(spec.slice(qIdx + 1)));
+  return [baseKey, ...fallbacks].find((key) => !modelRegistry.has(key));
 }
 
 /**
  * 这个 spec 能否带图发送：主模型和每个 fallback 都已注册且 `imageInput` 为 true。
  *
- * Fail-closed：空白、`isModelSpecValid` 不通过的 spec 一律 false，不走 `getModel` 的 `DEFAULT_LLM_MODEL` 回退。
+ * Fail-closed：空白、`isModelSpecValid` 不通过、重复 `fallback=`、或带 `parseModelSpec` 会忽略的参数值一律 false，
+ * 不走 `getModel` 的 `DEFAULT_LLM_MODEL` 回退。
  */
 export function supportsImageInput(spec: string): boolean {
   if (typeof spec !== 'string') return false;
   const trimmed = spec.trim();
-  if (!isModelSpecValid(trimmed)) return false;
+  if (!isModelSpecValid(trimmed) || !hasStrictModelSpecParams(trimmed)) return false;
   const { key, fallbackModels } = parseModelSpec(trimmed);
   return [key, ...fallbackModels].every((model) => modelRegistry.get(model)?.imageInput === true);
 }
@@ -2587,41 +2638,32 @@ export interface FilteredImageInputModelSpec {
 /**
  * 带图请求用：保留能看图的部分 fallback 链，而不是整条拒绝。
  *
- * 主模型不能看图（或未注册、带已移除参数）时返回 null。非 fallback 参数原样保留；
- * 多个 `fallback=` 合并为一个（`parseModelSpec` 对原始 spec 只读第一个）；与主模型重复的 fallback 直接略过。
+ * 主模型不能看图、未注册，或参数不通过与 `supportsImageInput` 相同的严格读法时返回 null。
+ * 非 fallback 参数的值保留；查询字串由 `URLSearchParams` 重建，因此是百分号编码的。与主模型重复的 fallback 直接略过。
  */
 export function filterImageInputModelSpec(spec: string): FilteredImageInputModelSpec | null {
   if (typeof spec !== 'string') return null;
   const trimmed = spec.trim();
   const qIdx = trimmed.indexOf('?');
   const primaryKey = qIdx === -1 ? trimmed : trimmed.slice(0, qIdx);
-  const params = qIdx === -1 ? [] : trimmed.slice(qIdx + 1).split('&');
-  const isFallback = (param: string) => new URLSearchParams(param).has('fallback');
-  const withQuery = (query: string[]) => (query.length ? `${primaryKey}?${query.join('&')}` : primaryKey);
+  if (!isModelRegistered(primaryKey) || !hasStrictModelSpecParams(trimmed)) return null;
 
-  if (!isModelRegistered(primaryKey)) return null;
-
-  const candidates = new URLSearchParams(params.join('&'))
-    .getAll('fallback')
-    .flatMap((value) => value.split(','))
-    .map((key) => key.trim())
-    .filter((key) => key && key !== primaryKey);
+  const params = new URLSearchParams(qIdx === -1 ? '' : trimmed.slice(qIdx + 1));
   const kept: LLMModelKey[] = [];
   const droppedFallbacks: string[] = [];
-  for (const key of new Set(candidates)) {
+  for (const key of new Set(readFallbackCandidates(params))) {
+    if (key === primaryKey) continue;
     if (isModelRegistered(key) && modelRegistry.get(key)?.imageInput === true) kept.push(key);
     else droppedFallbacks.push(key);
   }
 
-  const firstFallback = params.findIndex(isFallback);
-  const model = withQuery(
-    params.flatMap((param, index) => {
-      if (!isFallback(param)) return [param];
-      return index === firstFallback && kept.length ? [`fallback=${kept.join(',')}`] : [];
-    }),
-  );
-  // 唯一的关卡：主模型不能看图、带已移除参数、或重建后无法解析，都在这里返回 null
+  params.delete('fallback');
+  if (kept.length) params.set('fallback', kept.join(','));
+  const query = params.toString();
+  const model = query ? `${primaryKey}?${query}` : primaryKey;
+  // 主模型能否看图在这里判定；重建后读出的备援链必须就是保留下来的那一串
   if (!isModelSpecValid(model) || !supportsImageInput(model)) return null;
+  if (!isDeepStrictEqual(parseModelSpec(model).fallbackModels, kept)) return null;
 
   return { model, primaryKey, allowedModels: [primaryKey, ...kept], droppedFallbacks };
 }

@@ -72,11 +72,15 @@ describe('registered OpenRouter models against the public catalog', () => {
   });
 
   it('matches imageInput with the catalog input_modalities', () => {
+    let checked = 0;
     const wrong = registered.flatMap(({ key, config }) => {
       const modalities = catalog.get(catalogId(config.modelId))?.architecture?.input_modalities;
-      if (!modalities?.length || modalities.includes('image') === config.imageInput) return [];
+      if (!modalities?.length) return [];
+      checked += 1;
+      if (modalities.includes('image') === config.imageInput) return [];
       return [`${key}: catalog input_modalities=${modalities.join('+')}, imageInput=${config.imageInput}`];
     });
+    expect(checked).toBeGreaterThan(0);
     expect(wrong).toEqual([]);
   });
 });
