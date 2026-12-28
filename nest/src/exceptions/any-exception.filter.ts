@@ -83,23 +83,76 @@ const routeForLog = (request: IdentityRequest | undefined): string => (request ?
 
 /**
  * What each field failed on, nested issues included. The response replaces these texts (`toPublicErrors`), so the log is
- * the only place left that has them. Capped, because a caller decides how many items are invalid.
+ * the only place left that has them. Collected breadth-first (top-level entries before nested `errors`/`issues`) and
+ * capped at 10, so a deeply nested union cannot evict later top-level fields from the log.
  */
 function validationDetailsForLog(errors: unknown): string[] {
-  if (!Array.isArray(errors) || errors.length === 0) return [];
-  const details = flattenIssues(errors, []);
-  return [`${details.slice(0, 10).join('; ')}${details.length > 10 ? ` (+${details.length - 10})` : ''}`];
+  if (Array.isArray(errors)) {
+    if (errors.length === 0) return [];
+    const details = collectIssuesBreadthFirst(errors);
+    return [`${details.slice(0, 10).join('; ')}${details.length > 10 ? ` (+${details.length - 10})` : ''}`];
+  }
+  if (typeof errors === 'object' && errors !== null && !('message' in errors)) {
+    const fieldErrors = (errors as Record<string, unknown>).fieldErrors;
+    if (typeof fieldErrors === 'object' && fieldErrors !== null && !Array.isArray(fieldErrors)) {
+      const fields = Object.keys(fieldErrors);
+      if (fields.length > 0) {
+        return [
+          `fieldErrors=[${fields.slice(0, 10).join(', ')}${fields.length > 10 ? `, +${fields.length - 10}` : ''}]`,
+        ];
+      }
+    }
+    return [`{${Object.keys(errors).join(', ')}}`];
+  }
+  return [];
 }
 
-function flattenIssues(value: unknown, parentPath: readonly unknown[]): string[] {
-  if (Array.isArray(value)) return value.flatMap((item: unknown) => flattenIssues(item, parentPath));
-  if (typeof value !== 'object' || value === null) return [String(value)];
-  // Its fields may hold the rejected input, so only their names are logged
-  if (!('message' in value)) return [`{${Object.keys(value).join(', ')}}`];
-  const { path, message, errors, issues } = value as Record<string, unknown>;
-  const fullPath = [...parentPath, ...(Array.isArray(path) ? (path as unknown[]) : [])];
-  const nested = [errors, issues].filter(Array.isArray).flatMap((inner) => flattenIssues(inner, fullPath));
-  return [`${fullPath.map(String).join('.')}: ${String(message)}`, ...nested];
+interface IssueQueueEntry {
+  value: unknown;
+  parentPath: readonly unknown[];
+}
+
+function collectIssuesBreadthFirst(items: readonly unknown[]): string[] {
+  const details: string[] = [];
+  const queue: IssueQueueEntry[] = items.map((value) => ({ value, parentPath: [] }));
+
+  for (let idx = 0; idx < queue.length; idx++) {
+    const entry = queue[idx];
+    if (!entry) continue;
+    const { value, parentPath } = entry;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        queue.push({ value: item, parentPath });
+      }
+      continue;
+    }
+    if (typeof value !== 'object' || value === null) {
+      details.push(String(value));
+      continue;
+    }
+    const rec = value as Record<string, unknown>;
+    // Its fields may hold the rejected input, so only field names (never values) are logged
+    if (!('message' in rec)) {
+      details.push(
+        typeof rec.property === 'string' && rec.property.length > 0
+          ? `property=${rec.property}`
+          : `{${Object.keys(rec).join(', ')}}`,
+      );
+      continue;
+    }
+    const { path, message, errors, issues } = rec;
+    const fullPath = [...parentPath, ...(Array.isArray(path) ? (path as unknown[]) : [])];
+    details.push(`${fullPath.map(String).join('.')}: ${String(message)}`);
+    for (const inner of [errors, issues]) {
+      if (Array.isArray(inner)) {
+        for (const child of inner) {
+          queue.push({ value: child, parentPath: fullPath });
+        }
+      }
+    }
+  }
+
+  return details;
 }
 
 /**
