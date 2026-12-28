@@ -16,6 +16,7 @@ import {
   isReasoningMandatory,
   parseModelSpec,
   registerModel,
+  registerOpenRouterRoutingProfile,
   resolveThinkingForModel,
   supportsForcedToolChoice,
   supportsImageInput,
@@ -1265,7 +1266,7 @@ describe('supportsImageInput', () => {
     'google:gemini-3.8-flash',
     'openrouter:openrouter/auto',
     `${sees}?reason=low&fallback=google:gemini-3.8-flash,bedrock:claude-sonnet-4.6`,
-    `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=fast`,
+    `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=latency`,
     'vertex:gemini-3.8-flash?vertex.tier=flex&vertex.requestType=shared',
     'bedrock:claude-sonnet-4.6?bedrock.serviceTier=flex',
   ])('accepts %p', (spec) => {
@@ -1341,10 +1342,10 @@ describe('filterImageInputModelSpec', () => {
   it('drops text-only and unregistered fallbacks once each, in order, and keeps the other parameters', () => {
     const result = filterImageInputModelSpec(
       `${primary}?reason=low&fallback=${otherTextOnly},${gemini},openrouter:not-registered,${otherTextOnly},${textOnly}` +
-        '&openrouter.routing=fast',
+        '&openrouter.routing=latency',
     );
     expect(result).toEqual({
-      model: `${primary}?reason=low&openrouter.routing=fast&fallback=google%3Agemini-3.8-flash`,
+      model: `${primary}?reason=low&openrouter.routing=latency&fallback=google%3Agemini-3.8-flash`,
       primaryKey: primary,
       allowedModels: [primary, gemini],
       droppedFallbacks: [otherTextOnly, 'openrouter:not-registered', textOnly],
@@ -1402,6 +1403,36 @@ describe('image input: what parseModelSpec tolerates is refused', () => {
   ])('refuses %p in both functions', (spec) => {
     // The premise: the spec passes the lenient check, so the refusal comes from the strict one
     expect(isModelSpecValid(spec)).toBe(true);
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+});
+
+describe('image input: parameters are read strictly', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it('accepts a routing profile only once it is registered', () => {
+    const spec = `${sees}?openrouter.routing=image-input-test-profile`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+    registerOpenRouterRoutingProfile('image-input-test-profile', { kind: 'auto' });
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)?.model]).toEqual([true, spec]);
+  });
+
+  it('refuses a routing profile nobody registered', () => {
+    const spec = `${sees}?openrouter.routing=fast`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+
+  it.each([
+    ['openrouter:gpt-4o-mini', 'reason=low', 'reason=ultra'],
+    ['openrouter:gpt-4o-mini', 'retry=2', 'retry=-1'],
+    ['openrouter:gpt-4o-mini', 'timeout=1000', 'timeout=1'],
+    ['vertex:gemini-3.8-flash', 'vertex.tier=flex', 'vertex.tier=bogus'],
+    ['vertex:gemini-3.8-flash', 'vertex.requestType=shared', 'vertex.requestType=bogus'],
+    ['bedrock:claude-sonnet-4.6', 'bedrock.serviceTier=flex', 'bedrock.serviceTier=bogus'],
+    ['openrouter:gpt-4o-mini', 'openrouter.routing=latency', 'openrouter.routing=bogus'],
+  ])('refuses a repeated parameter on %s: %s then %s', (key, first, second) => {
+    expect(supportsImageInput(`${key}?${first}`)).toBe(true);
+    const spec = `${key}?${first}&${second}`;
     expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
   });
 });

@@ -91,6 +91,22 @@ export interface OpenRouterProviderRouting {
   extra?: Record<string, unknown>;
 }
 
+export type OpenRouterRoutingProfile = { kind: 'auto' } | { kind: 'provider'; provider: OpenRouterProviderRouting };
+
+const openRouterRoutingProfiles = new Map<string, OpenRouterRoutingProfile>([
+  ['auto', { kind: 'auto' }],
+  ['latency', { kind: 'provider', provider: { sort: 'latency' } }],
+  ['bedrock', { kind: 'provider', provider: { only: ['amazon-bedrock'], allowFallbacks: false } }],
+]);
+
+export function registerOpenRouterRoutingProfile(name: string, profile: OpenRouterRoutingProfile): void {
+  openRouterRoutingProfiles.set(name, profile);
+}
+
+export function getOpenRouterRoutingProfile(name: string): OpenRouterRoutingProfile | undefined {
+  return openRouterRoutingProfiles.get(name);
+}
+
 /** OpenRouter-specific options parsed from model specs or accepted by call sites. */
 export interface OpenRouterModelOptions {
   /** Named routing profile, resolved by the OpenRouter adapter. */
@@ -1400,15 +1416,29 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
   return { thinking, invalidReason, maxRetries, timeout, vertex, openrouter, bedrock, ignored };
 }
 
-/** 严格读法：重复的 `fallback=`，或任何 `parseModelSpec` 会警告后忽略的值，都算不通过。 */
+/** spec 认得的查询参数。严格读法下每个最多出现一次。 */
+const MODEL_SPEC_PARAMS = [
+  'fallback',
+  'reason',
+  'retry',
+  'timeout',
+  'vertex.tier',
+  'vertex.requestType',
+  'openrouter.routing',
+  'bedrock.serviceTier',
+] as const;
+
+/** 严格读法：重复的已知参数、未登记的路由名，或任何 `parseModelSpec` 会警告后忽略的值，都算不通过。 */
 function hasStrictModelSpecParams(spec: string): boolean {
   const qIdx = spec.indexOf('?');
   if (qIdx === -1) return true;
   const key = spec.slice(0, qIdx);
   if (!isModelRegistered(key)) return false;
   const params = new URLSearchParams(spec.slice(qIdx + 1));
+  const routing = params.get('openrouter.routing');
   return (
-    params.getAll('fallback').length <= 1 &&
+    MODEL_SPEC_PARAMS.every((name) => params.getAll(name).length <= 1) &&
+    (routing === null || getOpenRouterRoutingProfile(routing) !== undefined) &&
     readModelSpecParams(spec, parseProviderFromKey(key), params).ignored.length === 0
   );
 }
