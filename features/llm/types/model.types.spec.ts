@@ -60,10 +60,14 @@ describe('parseModelSpec', () => {
   });
 
   it('should parse all valid reason values', () => {
-    for (const level of ['none', 'low', 'medium', 'high'] as const) {
+    for (const level of ['none', 'minimal', 'low', 'medium', 'high'] as const) {
       const result = parseModelSpec(`${KNOWN_KEY}?reason=${level}` as LLMModelSpec);
       expect(result.thinking).toBe(level);
     }
+  });
+
+  it('keeps reason=minimal as written', () => {
+    expect(parseModelSpec('openrouter:gemini-3-flash-preview?reason=minimal').thinking).toBe('minimal');
   });
 
   it('should ignore invalid reason with warning (not throw)', () => {
@@ -309,7 +313,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
   it('M1: marks openrouter gemini-3.5-flash as reasoningRequired', () => {
     expect(getModel('openrouter:gemini-3.5-flash').reasoningRequired).toBe(true);
     expect(getModel('openrouter:google/gemini-3.5-flash').reasoningRequired).toBe(true);
-    expect(getModel('openrouter:gemini-3.5-flash').reasoningDefaultEffort).toBe('low');
+    expect(getModel('openrouter:gemini-3.5-flash').reasoningDefaultEffort).toBe('minimal');
   });
 
   it('registers both OpenRouter gemini-3.6-flash aliases with mandatory reasoning', () => {
@@ -317,7 +321,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
       const config = getModel(key);
       expect(config.modelId).toBe('google/gemini-3.6-flash');
       expect(config.reasoningRequired).toBe(true);
-      expect(config.reasoningDefaultEffort).toBe('low');
+      expect(config.reasoningDefaultEffort).toBe('minimal');
     }
   });
 
@@ -534,9 +538,9 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(isReasoningMandatory('vertex-global:gemini-3.6-flash')).toBe(false);
   });
 
-  it('param-fallbacks OpenRouter 3.6 none → low but keeps live-probed Vertex Express none', () => {
+  it('param-fallbacks OpenRouter 3.6 none → minimal but keeps live-probed Vertex Express none', () => {
     expect(resolveThinkingForModel('openrouter:gemini-3.6-flash', 'none')).toEqual({
-      thinking: 'low',
+      thinking: 'minimal',
       paramFallbackApplied: true,
     });
     expect(resolveThinkingForModel('vertex:gemini-3.6-flash', 'none')).toEqual({
@@ -579,19 +583,19 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     if (result.ok) expect(result.effectiveThinking).toBe('low');
   });
 
-  it('warns and suggests reason=low for OpenRouter 3.6 no-thinking intent', () => {
+  it('warns and suggests reason=minimal for OpenRouter 3.6 no-thinking intent', () => {
     const result = validateModelSpec('openrouter:gemini-3.6-flash', { thinking: 'none' });
     const issues = result.ok ? result.warnings : result.issues;
     expect(issues.find((issue) => issue.code === 'REASONING_DISABLE_FORBIDDEN')?.suggestions).toEqual([
-      'openrouter:gemini-3.6-flash?reason=low',
+      'openrouter:gemini-3.6-flash?reason=minimal',
     ]);
-    if (result.ok) expect(result.effectiveThinking).toBe('low');
+    if (result.ok) expect(result.effectiveThinking).toBe('minimal');
   });
 
-  it('resolveThinkingForModel param-fallbacks none → low on OR 3.5-flash', () => {
+  it('resolveThinkingForModel param-fallbacks none → minimal on OR 3.5-flash', () => {
     const { thinking, paramFallbackApplied } = resolveThinkingForModel('openrouter:gemini-3.5-flash', 'none');
     expect(paramFallbackApplied).toBe(true);
-    expect(thinking).toBe('low');
+    expect(thinking).toBe('minimal');
   });
 
   it('resolveThinkingForModel keeps none on vertex 3.5-flash', () => {
@@ -605,9 +609,9 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     const issues = result.ok ? result.warnings : result.issues;
     const w = issues.find((i) => i.code === 'REASONING_DISABLE_FORBIDDEN');
     expect(w).toBeDefined();
-    expect(w?.suggestions).toEqual(['openrouter:gemini-3.5-flash?reason=low']);
+    expect(w?.suggestions).toEqual(['openrouter:gemini-3.5-flash?reason=minimal']);
     if (result.ok) {
-      expect(result.effectiveThinking).toBe('low');
+      expect(result.effectiveThinking).toBe('minimal');
     }
   });
 
@@ -661,7 +665,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(issues.some((i) => i.code === 'REASONING_DISABLE_FORBIDDEN')).toBe(false);
     if (result.ok) {
       // param-fallback still applies for effective effort (request path)
-      expect(result.effectiveThinking).toBe('low');
+      expect(result.effectiveThinking).toBe('minimal');
     }
   });
 });
@@ -791,11 +795,12 @@ describe('OpenRouter 2026-07 model catalog additions', () => {
     }
   });
 
-  it('falls none back to low only for mandatory-reasoning additions', () => {
+  it('falls none back to the lowest effort only for mandatory-reasoning additions', () => {
     for (const entry of openRouterCatalogAdditions) {
+      const lowest = entry.modelId === 'google/gemini-3.5-flash-lite' ? 'minimal' : 'low';
       for (const key of entry.keys) {
         expect(resolveThinkingForModel(key, 'none')).toEqual({
-          thinking: entry.reasoningRequired ? 'low' : 'none',
+          thinking: entry.reasoningRequired ? lowest : 'none',
           paramFallbackApplied: entry.reasoningRequired,
         });
       }
@@ -803,13 +808,16 @@ describe('OpenRouter 2026-07 model catalog additions', () => {
   });
 
   it('suggests the lowest public effort for mandatory Gemini and Grok keys', () => {
-    for (const key of ['openrouter:gemini-3.5-flash-lite', 'openrouter:grok-4.5'] as const) {
+    for (const [key, lowest] of [
+      ['openrouter:gemini-3.5-flash-lite', 'minimal'],
+      ['openrouter:grok-4.5', 'low'],
+    ] as const) {
       const result = validateModelSpec(key, { thinking: 'none' });
       const issues = result.ok ? result.warnings : result.issues;
       expect(issues.find((issue) => issue.code === 'REASONING_DISABLE_FORBIDDEN')?.suggestions).toEqual([
-        `${key}?reason=low`,
+        `${key}?reason=${lowest}`,
       ]);
-      if (result.ok) expect(result.effectiveThinking).toBe('low');
+      if (result.ok) expect(result.effectiveThinking).toBe(lowest);
     }
   });
 });
@@ -1435,5 +1443,83 @@ describe('image input: parameters are read strictly', () => {
     expect(supportsImageInput(`${key}?${first}`)).toBe(true);
     const spec = `${key}?${first}&${second}`;
     expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+});
+
+describe('reason=minimal capability, route by route', () => {
+  // [key, what none resolves to, what an explicit minimal resolves to]
+  it.each([
+    ['google:gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.5-flash', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.5-flash', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.5-flash-lite', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.5-flash-lite', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.6-flash', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.6-flash', 'minimal', 'minimal'],
+    ['openrouter:gemini-3-flash-preview', 'none', 'minimal'],
+    ['openrouter:google/gemini-3-flash-preview', 'none', 'minimal'],
+    ['google:gemini-3-flash-preview', 'none', 'minimal'],
+    ['openrouter:gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['openrouter:google/gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.5-flash', 'none', 'minimal'],
+    ['google:gemini-3.5-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.6-flash', 'none', 'minimal'],
+    ['google:gemini-4-neon', 'low', 'low'],
+    ['google:gemini-4-hydrogen', 'low', 'low'],
+    ['google:gemini-4-carbon', 'low', 'low'],
+    ['openrouter:gemini-4-neon', 'low', 'low'],
+    ['openrouter:gemini-4-hydrogen', 'low', 'low'],
+    ['openrouter:gemini-4-carbon', 'low', 'low'],
+    ['google:gemini-3.8-flash', 'low', 'low'],
+    ['openrouter:gemini-3.8-flash', 'low', 'low'],
+    ['openrouter:gemini-3.7-flash', 'low', 'low'],
+    ['google:gemini-2.5-flash', 'none', 'low'],
+    ['google:gemini-3.7-flash', 'none', 'low'],
+    ['bedrock:claude-sonnet-4.6', 'none', 'low'],
+    ['bedrock:claude-sonnet-5.6', 'low', 'low'],
+    // vertex routes are deliberately unchanged
+    ['vertex:gemini-helium', 'low', 'low'],
+    ['vertex-global:gemini-helium', 'low', 'low'],
+    ['vertex:gemini-3.5-flash', 'none', 'low'],
+  ] as const)('%s: none → %s, minimal → %s', (key, forNone, forMinimal) => {
+    expect([resolveThinkingForModel(key, 'none'), resolveThinkingForModel(key, 'minimal')]).toEqual([
+      { thinking: forNone, paramFallbackApplied: forNone !== 'none' },
+      { thinking: forMinimal, paramFallbackApplied: forMinimal !== 'minimal' },
+    ]);
+  });
+
+  it.each([
+    ['openrouter:gemini-4-neon?reason=minimal', ['REASONING_EFFORT_UNSUPPORTED']],
+    ['openrouter:gemini-4-neon', ['REASONING_DISABLE_FORBIDDEN']],
+    ['openrouter:gemini-helium?reason=minimal', []],
+  ] as const)('validateModelSpec(%s) reports %p', (spec, codes) => {
+    const result = validateModelSpec(spec);
+    const issues = result.ok ? result.warnings : result.issues;
+    const reported: string[] = issues.map((issue) => issue.code);
+    expect(reported.filter((code) => code !== 'PROVIDER_NOT_CONFIGURED')).toEqual([...codes]);
+  });
+});
+
+describe('reason=minimal on a model without it', () => {
+  it('validates as a supported value that is raised, not as an unknown one', () => {
+    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
+    const savedKey = sysEnvMut.AI_OPENROUTER_API_KEY;
+    sysEnvMut.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
+    try {
+      const result = validateModelSpec('openrouter:gemini-4-neon?reason=minimal');
+      expect(result).toMatchObject({
+        ok: true,
+        effectiveThinking: 'low',
+        warnings: [
+          { code: 'REASONING_EFFORT_UNSUPPORTED', message: expect.stringContaining('"minimal" adjusted to "low"') },
+        ],
+      });
+      expect(result.ok && result.parsed.invalidReason).toBeUndefined();
+    } finally {
+      sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
+    }
   });
 });

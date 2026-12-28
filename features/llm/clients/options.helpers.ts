@@ -68,7 +68,7 @@ export function disableThinkingOptions(
  */
 export function reasoningEffortOptions(
   provider: LLMProviderType,
-  effort: 'low' | 'medium' | 'high',
+  effort: 'minimal' | 'low' | 'medium' | 'high',
   modelId?: string,
   googleThinkingMode: GoogleThinkingMode = 'budget',
 ) {
@@ -84,11 +84,11 @@ export function reasoningEffortOptions(
       // Budget-mode routes 没有离散 effort 参数，用 thinkingBudget 近似。
       // low: 1024, medium: 4096, high: 8192
       const budgetMap = { low: 1024, medium: 4096, high: 8192 };
-      return googleOptions({ thinkingBudget: budgetMap[effort] });
+      return googleOptions({ thinkingBudget: budgetMap[effort === 'minimal' ? 'low' : effort] });
     }
     case 'bedrock':
       // anthropic → budgetTokens；nova 2 → maxReasoningEffort；其他家族内部 warn + 空
-      return modelId ? bedrockThinkingOptions(modelId, effort) : {};
+      return modelId ? bedrockThinkingOptions(modelId, effort === 'minimal' ? 'low' : effort) : {};
     default:
       return {};
   }

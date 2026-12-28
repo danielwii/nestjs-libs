@@ -42,3 +42,23 @@ describe('Google/Vertex thinking parameter modes', () => {
     });
   });
 });
+
+describe('minimal effort per adapter', () => {
+  it('passes minimal through where the route has effort levels', () => {
+    expect(reasoningEffortOptions('openrouter', 'minimal')).toEqual({
+      openrouter: { reasoning: { effort: 'minimal' } },
+    });
+    expect(reasoningEffortOptions('google', 'minimal', 'gemini-helium', 'level')).toEqual(
+      googleOptions({ thinkingLevel: 'minimal' }),
+    );
+  });
+
+  it('uses the low setting where the route only has budgets', () => {
+    expect(reasoningEffortOptions('google', 'minimal', 'gemini-2.5-flash', 'budget')).toEqual(
+      googleOptions({ thinkingBudget: 1024 }),
+    );
+    expect(reasoningEffortOptions('bedrock', 'minimal', 'us.anthropic.claude-sonnet-4-6')).toEqual({
+      bedrock: { reasoningConfig: { type: 'enabled', budgetTokens: 1024 } },
+    });
+  });
+});

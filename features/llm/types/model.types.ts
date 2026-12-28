@@ -198,7 +198,16 @@ export interface ModelConfig<P extends string = string> {
    * 仅 `reasoningRequired` 表达“无法关闭 reasoning”的能力事实；本字段只表达
    * runtime fallback policy。不得为 none。
    */
-  reasoningDefaultEffort?: 'low' | 'medium' | 'high';
+  reasoningDefaultEffort?: 'minimal' | 'low' | 'medium' | 'high';
+  /**
+   * 能接受显式 `reason=minimal`。
+   *
+   * Why：用于「`none` 可以关闭思考、同时也支持 `minimal`」的模型；不标记的话显式 `minimal` 会被提高到 `low`。
+   * `reasoningDefaultEffort: 'minimal'` 与 `googleNoneThinking: 'level-minimal'` 已表明支持，不必再标。
+   * Source：Google 官方 thinking 文档与 OpenRouter 目录的 `reasoning.supported_efforts`。
+   * Consumer：`resolveThinkingForModel`。
+   */
+  supportsMinimalReasoning?: boolean;
   /**
    * Google/Vertex thinking 参数模式（缺省 = budget，保持既有模型兼容性）。
    *
@@ -604,7 +613,7 @@ export interface LLMModelRegistry {
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
   /**
    * Gemini Helium / Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
-   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 時 Helium 改送 minimal，Gemini 4 改送 low。
    *
    * @see https://aistudio.google.com/docs/latest-model
    */
@@ -1069,7 +1078,7 @@ export interface LLMModelRegistry {
   /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'google:gemini-3.7-flash': ModelConfig<'google'>;
   'google:gemini-3.8-flash': ModelConfig<'google'>;
-  // Gemini Helium / Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
+  // Gemini Helium / Gemini 4：官方 latest-model 頁。disable 未 live-probed；Helium none→minimal，Gemini 4 none→low。
   'google:gemini-helium': ModelConfig<'google'>;
   'google:gemini-4-hydrogen': ModelConfig<'google'>;
   'google:gemini-4-neon': ModelConfig<'google'>;
@@ -1167,7 +1176,7 @@ export type LLMModelKey = keyof LLMModelRegistry;
  *
  * 在 model.types.ts 中重新定义以避免循环依赖（model.types → llm.class → model.types）
  */
-type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
+type ThinkingEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 
 /**
  * Model Spec — 携带运行时参数的 Model Key
@@ -1181,7 +1190,8 @@ type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
  * - 调用方仍可通过显式参数覆盖
  *
  * 支持的参数：
- * - reason: thinking effort（none/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高）
+ * - reason: thinking effort（none/minimal/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高；
+ *   不支持 minimal 的模型把 minimal 提高到该模型的默认强度）
  *
  * @example
  * 'openrouter:grok-4.3?reason=low'  // Grok + low reasoning
@@ -1215,7 +1225,7 @@ export interface ParsedModelSpec {
   bedrock: BedrockModelOptions | undefined;
 }
 
-const VALID_THINKING_EFFORTS = new Set<string>(['none', 'low', 'medium', 'high']);
+const VALID_THINKING_EFFORTS = new Set<string>(['none', 'minimal', 'low', 'medium', 'high']);
 const VALID_VERTEX_TIERS = new Set<string>(['standard', 'flex', 'priority']);
 const VALID_VERTEX_REQUEST_TYPES = new Set<string>(['shared']);
 const VALID_BEDROCK_SERVICE_TIERS = new Set<string>(['default', 'reserved', 'priority', 'flex']);
@@ -1491,11 +1501,21 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Gemini 3 Flash Preview — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
   [
     'openrouter:gemini-3-flash-preview',
-    { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview', imageInput: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3-flash-preview',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
   ],
   [
     'openrouter:google/gemini-3-flash-preview',
-    { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview', imageInput: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3-flash-preview',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
   ],
   // Claude 3.5 Sonnet — 不考虑使用（output ≥ $10/M）
   // ['openrouter:claude-3.5-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-sonnet' }],
@@ -1606,14 +1626,24 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Gemini 3.1 Flash Lite — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
   [
     'openrouter:gemini-3.1-flash-lite',
-    { provider: 'openrouter', modelId: 'google/gemini-3.1-flash-lite', imageInput: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3.1-flash-lite',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
   ],
   [
     'openrouter:google/gemini-3.1-flash-lite',
-    { provider: 'openrouter', modelId: 'google/gemini-3.1-flash-lite', imageInput: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3.1-flash-lite',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
   ],
 
-  // Gemini 3.5 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.5 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.5-flash',
     {
@@ -1621,7 +1651,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.5-flash',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
   [
@@ -1631,11 +1661,11 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.5-flash',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
 
-  // Gemini 3.5 Flash-Lite via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.5 Flash-Lite via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.5-flash-lite',
     {
@@ -1643,7 +1673,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.5-flash-lite',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
   [
@@ -1653,11 +1683,11 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.5-flash-lite',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
 
-  // Gemini 3.6 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.6 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.6-flash',
     {
@@ -1665,7 +1695,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.6-flash',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
       deprecated: true,
     },
   ],
@@ -1676,7 +1706,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'google/gemini-3.6-flash',
       imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
       deprecated: true,
     },
   ],
@@ -1726,14 +1756,26 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini Helium and Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
+  // Gemini Helium and Gemini 4 via OpenRouter. 目录 supported_efforts（2026-12-28）：只有 Helium 含 minimal。
   [
     'openrouter:gemini-helium',
-    { provider: 'openrouter', modelId: 'google/gemini-helium', imageInput: true, reasoningRequired: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-helium',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'minimal',
+    },
   ],
   [
     'openrouter:google/gemini-helium',
-    { provider: 'openrouter', modelId: 'google/gemini-helium', imageInput: true, reasoningRequired: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-helium',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'minimal',
+    },
   ],
   [
     'openrouter:gemini-4-hydrogen',
@@ -2086,16 +2128,34 @@ const modelRegistry = new Map<string, ModelConfig>([
   // LIVE 2026-08-15：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
     'google:gemini-3-flash-preview',
-    { provider: 'google', modelId: 'gemini-3-flash-preview', imageInput: true, googleThinkingMode: 'level' },
+    {
+      provider: 'google',
+      modelId: 'gemini-3-flash-preview',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
   ],
   [
     'google:gemini-3.1-flash-lite',
-    { provider: 'google', modelId: 'gemini-3.1-flash-lite', imageInput: true, googleThinkingMode: 'level' },
+    {
+      provider: 'google',
+      modelId: 'gemini-3.1-flash-lite',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
   ],
   // LIVE：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
     'google:gemini-3.5-flash',
-    { provider: 'google', modelId: 'gemini-3.5-flash', imageInput: true, googleThinkingMode: 'level' },
+    {
+      provider: 'google',
+      modelId: 'gemini-3.5-flash',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
   ],
   // LIVE：thinkingBudget:0 → 400；thinkingLevel:minimal → reasoning_tokens=0
   [
@@ -2139,7 +2199,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini Helium and Gemini 4 direct. disable 未 live-probed，none→low。
+  // Gemini Helium and Gemini 4 direct. disable 未 live-probed；Helium 支持 minimal（none→minimal），Gemini 4 none→low。
   [
     'google:gemini-helium',
     {
@@ -2147,7 +2207,7 @@ const modelRegistry = new Map<string, ModelConfig>([
       modelId: 'gemini-helium',
       imageInput: true,
       googleThinkingMode: 'level',
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
   [
@@ -2892,6 +2952,15 @@ export function allowsSystemInMessages(key: LLMModelKey): boolean {
   return getModel(key).systemInMessages !== false;
 }
 
+/** 这个登记项能否接受 `minimal`。唯一的能力判定。 */
+function supportsMinimalThinking(config: ModelConfig): boolean {
+  return (
+    config.reasoningDefaultEffort === 'minimal' ||
+    config.googleNoneThinking === 'level-minimal' ||
+    config.supportsMinimalReasoning === true
+  );
+}
+
 /**
  * Resolve caller thinking intent against the per-key runtime fallback policy.
  *
@@ -2904,10 +2973,17 @@ export function resolveThinkingForModel(
   key: LLMModelKey,
   requested: ThinkingEffortLevel,
 ): { thinking: ThinkingEffortLevel; paramFallbackApplied: boolean } {
-  if (requested !== 'none') {
+  if (requested !== 'none' && requested !== 'minimal') {
     return { thinking: requested, paramFallbackApplied: false };
   }
   const config = getModel(key);
+  if (requested === 'minimal') {
+    if (supportsMinimalThinking(config)) return { thinking: 'minimal', paramFallbackApplied: false };
+    return {
+      thinking: config.reasoningDefaultEffort ?? DEFAULT_MANDATORY_REASONING_EFFORT,
+      paramFallbackApplied: true,
+    };
+  }
   const effort =
     config.reasoningDefaultEffort ?? (config.reasoningRequired ? DEFAULT_MANDATORY_REASONING_EFFORT : undefined);
   if (effort === undefined) {
@@ -2975,7 +3051,12 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
   const { thinking: effectiveThinking, paramFallbackApplied } = resolveThinkingForModel(parsed.key, requested);
 
   // Skip disable warning when the root cause was an invalid reason= typo (not an intentional none)
-  if (paramFallbackApplied && isReasoningMandatory(parsed.key) && parsed.invalidReason === undefined) {
+  if (
+    requested === 'none' &&
+    paramFallbackApplied &&
+    isReasoningMandatory(parsed.key) &&
+    parsed.invalidReason === undefined
+  ) {
     const suggestion = buildParamFallbackSuggestion(parsed.key);
     warnings.push({
       code: 'REASONING_DISABLE_FORBIDDEN',
@@ -2987,7 +3068,7 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
     });
   }
 
-  if (requested !== 'none' && requested !== effectiveThinking && !paramFallbackApplied) {
+  if (requested !== 'none' && requested !== effectiveThinking) {
     warnings.push({
       code: 'REASONING_EFFORT_UNSUPPORTED',
       message: `Thinking effort "${requested}" adjusted to "${effectiveThinking}" for "${parsed.key}".`,

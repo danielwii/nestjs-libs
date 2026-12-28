@@ -1,5 +1,17 @@
 # Migrations
 
+## `reason=minimal`, and several Gemini routes now default to `minimal`
+
+`ThinkingEffort` and `?reason=` accept `minimal`. A model that does not support it is raised to its default effort (`low`) instead of
+failing. With no reason (or `reason=none`), these routes now send `minimal` where they sent `low`: `google:gemini-helium`,
+`openrouter:gemini-helium`, and OpenRouter `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`. `vertex:` and
+`vertex-global:` routes are unchanged.
+
+**Check `buildOpenRouterRequest` specs.** One request carries one effort, so a spec whose primary is one of the models above now throws
+when any fallback does not support `minimal`. That is most models, not only newer Gemini ones: `gemini-4-neon`, `gemini-3.8-flash`,
+`claude-sonnet-5`, `gpt-6-luna`, `grok-4.5`, `glm-5.3-flash` and `gemma-4-31b-it` were all accepted before and are refused now. Add
+`?reason=low` to keep the chain.
+
 ## `ModelConfig.imageInput` is required
 
 Every registered model now states whether it accepts image input. A `registerModel` call without it no longer type-checks, and at
