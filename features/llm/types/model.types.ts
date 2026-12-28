@@ -400,9 +400,11 @@ export interface LLMModelRegistry {
    *
    * 建议：openrouter.provider.sort: 'price' 优先 SiliconFlow
    *
+   * @deprecated OpenRouter catalog `expiration_date: 2027-01-26`; explicit calls remain resolvable until removal.
    * @see https://openrouter.ai/moonshotai/kimi-k2.5
    */
   'openrouter:kimi-k2.5': ModelConfig<'openrouter'>;
+  /** @deprecated OpenRouter catalog `expiration_date: 2027-01-26`; explicit calls remain resolvable until removal. */
   'openrouter:moonshotai/kimi-k2.5': ModelConfig<'openrouter'>;
   /**
    * OpenRouter Auto — 路由器，不是固定模型：底层模型/供应商由 OpenRouter 按请求选择，
@@ -1423,9 +1425,9 @@ const modelRegistry = new Map<string, ModelConfig>([
   // DeepSeek V3.2
   ['openrouter:deepseek-v3.2', { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2' }],
   ['openrouter:deepseek/deepseek-v3.2', { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2' }],
-  // Kimi K2.5
-  ['openrouter:kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5' }],
-  ['openrouter:moonshotai/kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5' }],
+  // Kimi K2.5 — OpenRouter catalog expiration_date: 2027-01-26
+  ['openrouter:kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5', deprecated: true }],
+  ['openrouter:moonshotai/kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5', deprecated: true }],
   // GLM 5 - 不考虑使用
   // ['openrouter:glm-5', { provider: 'openrouter', modelId: 'z-ai/glm-5' }],
   // ['openrouter:z-ai/glm-5', { provider: 'openrouter', modelId: 'z-ai/glm-5' }],
