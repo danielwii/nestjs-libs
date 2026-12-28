@@ -1400,7 +1400,7 @@ describe('image input: what parseModelSpec tolerates is refused', () => {
     `${sees}?vertex.tier=flex`,
     `${sees}?vertex.requestType=shared`,
     `${sees}?bedrock.serviceTier=flex`,
-    'google:gemini-3.8-flash?openrouter.routing=fast',
+    'google:gemini-3.8-flash?openrouter.routing=latency',
   ])('refuses %p in both functions', (spec) => {
     // The premise: the spec passes the lenient check, so the refusal comes from the strict one
     expect(isModelSpecValid(spec)).toBe(true);
