@@ -57,7 +57,7 @@ describeOpenRouterLive('OpenRouter Gemini 3.6 Flash reasoning capability (live)'
     expect(body).toMatch(/reasoning is mandatory|cannot be disabled/i);
   }, 45_000);
 
-  it('maps LLM thinking=none to low and remains invocable', async () => {
+  it('maps LLM thinking=none to the model default and remains invocable', async () => {
     const result = await LLM.generateText({
       id: 'gemini-3.6-openrouter-live-param-fallback',
       model: 'openrouter:gemini-3.6-flash',

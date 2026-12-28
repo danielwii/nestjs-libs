@@ -10,23 +10,36 @@
 import 'reflect-metadata';
 
 import { SysEnv } from '@app/env';
+import { APP_NAME } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
 
 import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { configure, reset as resetLogTape } from '@logtape/logtape';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
 import type { LLMModelKey, LLMModelSpec } from '../types/model.types';
 
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
-sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
-sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
-sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
-sysEnvMut.GOOGLE_VERTEX_PROJECT ??= 'test-project';
-sysEnvMut.GOOGLE_VERTEX_LOCATION ??= 'global';
+const testEnv = {
+  AI_GOOGLE_API_KEY: 'test-google-key',
+  AI_OPENROUTER_API_KEY: 'test-openrouter-key',
+  AI_GOOGLE_VERTEX_API_KEY: 'test-vertex-key',
+  GOOGLE_VERTEX_PROJECT: 'test-project',
+  GOOGLE_VERTEX_LOCATION: 'global',
+};
+const savedEnv = Object.fromEntries(Object.keys(testEnv).map((name) => [name, sysEnvMut[name]]));
+
+beforeAll(() => {
+  for (const [name, value] of Object.entries(testEnv)) sysEnvMut[name] ??= value;
+});
+
+afterAll(() => {
+  Object.assign(sysEnvMut, savedEnv);
+});
 
 const originalFetch = ApiFetcher.fetch;
 let capturedBodies: unknown[] = [];
@@ -140,7 +153,34 @@ describe('minimal effort on the wire', () => {
     ['openrouter:gemini-helium?reason=minimal', { effort: 'minimal' }],
     ['google:gemini-4-neon?reason=minimal', { thinkingLevel: 'low' }],
     ['openrouter:gemini-4-neon?reason=minimal', { effort: 'low' }],
+    // Routes where an omitted reason stays off, so an explicit minimal has to survive the public entry
+    ['google:gemini-3-flash-preview', { thinkingBudget: 0 }],
+    ['google:gemini-3-flash-preview?reason=minimal', { thinkingLevel: 'minimal' }],
+    ['openrouter:gemini-3-flash-preview', { effort: 'none', enabled: false }],
+    ['openrouter:gemini-3-flash-preview?reason=minimal', { effort: 'minimal' }],
   ] as const)('%s sends %p', async (model, sent) => {
     expect(await captureEffort(model)).toEqual(sent);
+  });
+});
+
+describe('a raised effort is logged with what was asked for', () => {
+  const lines: string[] = [];
+
+  beforeEach(async () => {
+    lines.length = 0;
+    await resetLogTape();
+    await configure({
+      sinks: { capture: (record) => void lines.push(record.message.join('')) },
+      loggers: [
+        { category: [APP_NAME], lowestLevel: 'warning', sinks: ['capture'] },
+        { category: ['logtape', 'meta'], lowestLevel: 'warning', sinks: [] },
+      ],
+    });
+  });
+  afterEach(() => resetLogTape());
+
+  it('names minimal and the effort that replaced it', async () => {
+    await captureEffort('google:gemini-4-neon?reason=minimal');
+    expect(lines).toContainEqual(expect.stringContaining('maps thinking=minimal to thinking=low'));
   });
 });

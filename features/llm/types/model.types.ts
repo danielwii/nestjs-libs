@@ -602,7 +602,7 @@ export interface LLMModelRegistry {
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
   /**
    * Gemini Helium / Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
-   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 時 Helium 改送 minimal，Gemini 4 改送 low。
    *
    * @see https://aistudio.google.com/docs/latest-model
    */
@@ -1180,7 +1180,7 @@ type ThinkingEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high';
  *
  * 支持的参数：
  * - reason: thinking effort（none/minimal/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高；
- *   不支持 minimal 的模型把 minimal 提高到 low 一档）
+ *   不支持 minimal 的模型把 minimal 提高到该模型的默认强度）
  *
  * @example
  * 'openrouter:grok-4.3?reason=low'  // Grok + low reasoning

@@ -60,10 +60,14 @@ describe('parseModelSpec', () => {
   });
 
   it('should parse all valid reason values', () => {
-    for (const level of ['none', 'low', 'medium', 'high'] as const) {
+    for (const level of ['none', 'minimal', 'low', 'medium', 'high'] as const) {
       const result = parseModelSpec(`${KNOWN_KEY}?reason=${level}` as LLMModelSpec);
       expect(result.thinking).toBe(level);
     }
+  });
+
+  it('keeps reason=minimal as written', () => {
+    expect(parseModelSpec('openrouter:gemini-3-flash-preview?reason=minimal').thinking).toBe('minimal');
   });
 
   it('should ignore invalid reason with warning (not throw)', () => {
@@ -1473,6 +1477,7 @@ describe('reason=minimal capability, route by route', () => {
     ['openrouter:gemini-3.8-flash', 'low', 'low'],
     ['openrouter:gemini-3.7-flash', 'low', 'low'],
     ['google:gemini-2.5-flash', 'none', 'low'],
+    ['google:gemini-3.7-flash', 'none', 'low'],
     ['bedrock:claude-sonnet-4.6', 'none', 'low'],
     ['bedrock:claude-sonnet-5.6', 'low', 'low'],
     // vertex routes are deliberately unchanged
@@ -1480,8 +1485,8 @@ describe('reason=minimal capability, route by route', () => {
     ['vertex-global:gemini-helium', 'low', 'low'],
     ['vertex:gemini-3.5-flash', 'none', 'low'],
   ] as const)('%s: none → %s, minimal → %s', (key, forNone, forMinimal) => {
-    expect([resolveThinkingForModel(key, 'none').thinking, resolveThinkingForModel(key, 'minimal')]).toEqual([
-      forNone,
+    expect([resolveThinkingForModel(key, 'none'), resolveThinkingForModel(key, 'minimal')]).toEqual([
+      { thinking: forNone, paramFallbackApplied: forNone !== 'none' },
       { thinking: forMinimal, paramFallbackApplied: forMinimal !== 'minimal' },
     ]);
   });
@@ -1495,5 +1500,26 @@ describe('reason=minimal capability, route by route', () => {
     const issues = result.ok ? result.warnings : result.issues;
     const reported: string[] = issues.map((issue) => issue.code);
     expect(reported.filter((code) => code !== 'PROVIDER_NOT_CONFIGURED')).toEqual([...codes]);
+  });
+});
+
+describe('reason=minimal on a model without it', () => {
+  it('validates as a supported value that is raised, not as an unknown one', () => {
+    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
+    const savedKey = sysEnvMut.AI_OPENROUTER_API_KEY;
+    sysEnvMut.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
+    try {
+      const result = validateModelSpec('openrouter:gemini-4-neon?reason=minimal');
+      expect(result).toMatchObject({
+        ok: true,
+        effectiveThinking: 'low',
+        warnings: [
+          { code: 'REASONING_EFFORT_UNSUPPORTED', message: expect.stringContaining('"minimal" adjusted to "low"') },
+        ],
+      });
+      expect(result.ok && result.parsed.invalidReason).toBeUndefined();
+    } finally {
+      sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
+    }
   });
 });

@@ -164,6 +164,7 @@ const MODELS_NEEDING_EXTRACT_JSON = new Set<LLMModelKey>(['openrouter:kimi-k2.5'
  * Thinking 强度
  *
  * - none: 关闭推理（默认，适合结构化输出）
+ * - minimal: 最低限度推理（不支持的模型提高到该模型默认强度）
  * - low: 轻度推理
  * - medium: 中度推理
  * - high: 深度推理

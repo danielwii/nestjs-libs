@@ -95,6 +95,13 @@ describe('buildOpenRouterRequest', () => {
   );
 
   it.each([
+    ['openrouter:gemini-3-flash-preview', 'none'],
+    ['openrouter:gemini-3-flash-preview?reason=minimal', 'minimal'],
+  ] as const)('%s asks for effort %s', (spec, effort) => {
+    expect(buildOpenRouterRequest(spec).reasoning).toEqual({ effort });
+  });
+
+  it.each([
     ['google/gemma-4-31b-it', 'not registered'],
     [`${GEMMA}?fallback=openrouter:no-such-model`, 'not registered'],
     [`${GEMMA}?fallback=google:gemini-2.5-flash`, 'not an OpenRouter model'],
