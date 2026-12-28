@@ -15,7 +15,7 @@ import type { DataContent, FilePart, TextPart } from '@ai-sdk/provider-utils';
 // 1. Model Keys & Provider Capabilities (`[CFT-01]`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type TypeSafeDecisionModelKey = 'typesafe:jev-1.14.0' | 'typesafe:jev-latest';
+export type TypeSafeDecisionModelKey = 'typesafe:jev-1.16.0' | 'typesafe:jev-1.14.0' | 'typesafe:jev-latest';
 export type GoogleDecisionModelKey = 'google:gemini-decision-1';
 export type OpenAIDecisionModelKey = 'openai:gpt-6-luna';
 

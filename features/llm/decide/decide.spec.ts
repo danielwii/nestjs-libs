@@ -173,10 +173,44 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       confidence: 0.91,
     });
 
-    // 2000 tokens * $0.05 / 1M = $0.0001
+    // 2000 tokens * $0.042 / 1M = $0.000084
     expect(result.usage.inputTokens).toBe(2000);
     expect(result.usage.outputTokens).toBe(0);
-    expect(result.usage.cost).toBeCloseTo(0.0001, 8);
+    expect(result.usage.cost).toBeCloseTo(0.000084, 9);
+  });
+
+  it('sends typesafe:jev-1.16.0 with noul and box questions and bills input tokens only', async () => {
+    let capturedBody: unknown;
+    setDecideFetcherForTest((async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({
+          model: 'jev-1.16.0',
+          answers: {
+            isInvoice: { type: 'noul', noul: 0.9 },
+            total: { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.3, right: 0.4 }, confidence: 0.8 },
+          },
+          usage: { input_tokens: 2000, output_tokens: 300 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch);
+
+    const result = await LLM.decide({
+      id: 'ts-jev-1-16',
+      model: 'typesafe:jev-1.16.0',
+      input: 'Invoice total: 42',
+      questions: { isInvoice: D.noul('Is this an invoice?'), total: D.box('Locate the total') },
+    });
+
+    expect(capturedBody).toMatchObject({
+      model: 'jev-1.16.0',
+      questions: { isInvoice: { type: 'noul' }, total: { type: 'box' } },
+    });
+    expect([result.answers.isInvoice.type, result.answers.total.type]).toEqual(['noul', 'box']);
+    // Output is free: the adapter records no output tokens even when the response reports some
+    expect([result.usage.inputTokens, result.usage.outputTokens]).toEqual([2000, 0]);
+    expect(result.usage.cost).toBeCloseTo(0.000084, 9);
   });
 
   it('compiles Google (google:gemini-decision-1) wire request with PDF + fileUri parts, strips symmetric confidence on noul, and bills cached tokens at $0.006/1M', async () => {
@@ -853,8 +887,18 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
   });
 
   it('keeps decision models isolated from generative LLMModelRegistry while computing cost for both prefixed and bare decision model keys', () => {
-    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'typesafe:jev-1.14.0')).toBeCloseTo(0.05, 6);
-    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'typesafe:jev-latest')).toBeCloseTo(0.05, 6);
+    for (const key of [
+      'typesafe:jev-1.16.0',
+      'jev-1.16.0',
+      'typesafe:jev-1.14.0',
+      'jev-1.14.0',
+      'typesafe:jev-latest',
+      'jev-latest',
+      'typesafe:jev-preview',
+      'jev-preview',
+    ]) {
+      expect([key, getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 500_000 }, key)]).toEqual([key, 0.042]);
+    }
     expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'google:gemini-decision-1')).toBeCloseTo(
       0.06,
       6,
@@ -909,6 +953,23 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { ok: D.noul('is valid?') },
     };
 
+    // 3. jev-1.16.0 has the same capabilities as 1.14.0: box accepted, pdf rejected
+    const _validJev116Box: DecideParams<'typesafe:jev-1.16.0'> = {
+      id: 'compile-check-6',
+      model: 'typesafe:jev-1.16.0',
+      input: 'hello',
+      questions: { loc: D.box('find button') },
+    };
+
+    const _invalidJev116Pdf: DecideParams<'typesafe:jev-1.16.0'> = {
+      id: 'compile-check-7',
+      model: 'typesafe:jev-1.16.0',
+      // @ts-expect-error D.pdf is only supported on google:* models
+      input: [D.pdf(new Uint8Array([1, 2, 3]))],
+      questions: { ok: D.noul('is valid?') },
+    };
+
+    expect([_validJev116Box.model, _invalidJev116Pdf.model]).toEqual(['typesafe:jev-1.16.0', 'typesafe:jev-1.16.0']);
     expect(_invalidGoogleBox.model).toBe('google:gemini-decision-1');
     expect(_invalidOpenAIBox.model).toBe('openai:gpt-6-luna');
     expect(_invalidTypeSafePdf.model).toBe('typesafe:jev-1.14.0');
