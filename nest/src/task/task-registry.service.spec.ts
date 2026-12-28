@@ -134,6 +134,48 @@ describe('TaskRegistryService', () => {
     await registry.beforeApplicationShutdown('SIGTERM');
     expect(registry.shuttingDown).toBe(true);
   });
+
+  it('runTracked + stopAccepting + drain 幂等排空：停接新任务、等待在途完成，且超时后二次调用不重复等待', async () => {
+    const registry = createRegistry();
+    let stoppedCount = 0;
+    registry.registerStopHandler('timers', () => {
+      stoppedCount += 1;
+    });
+
+    let releaseTask!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseTask = resolve;
+    });
+    const inFlight = registry.runTracked('cron:batch', async () => {
+      await gate;
+      return 'done';
+    });
+
+    expect(registry.activeTaskCount).toBe(1);
+    expect(registry.activeTaskNames).toEqual(['cron:batch']);
+
+    await registry.stopAccepting('SIGTERM');
+    expect(stoppedCount).toBe(1);
+    expect(registry.shuttingDown).toBe(true);
+    // stopAccepting 幂等
+    await registry.stopAccepting('SIGTERM');
+    expect(stoppedCount).toBe(1);
+
+    // shutdown 后新任务被跳过
+    expect(registry.runTracked('cron:after-stop', async () => 'nope')).toBeUndefined();
+
+    // drain 超时返回 remaining，且随后的 beforeApplicationShutdown 复用结果不二次等待
+    const firstDrain = await registry.drain(40, 'SIGTERM');
+    expect(firstDrain).toEqual({ drained: false, remaining: ['cron:batch'] });
+
+    const beforeStart = Date.now();
+    await registry.beforeApplicationShutdown('SIGTERM');
+    expect(Date.now() - beforeStart).toBeLessThan(30);
+
+    releaseTask();
+    await expect(inFlight).resolves.toBe('done');
+    expect(registry.activeTaskCount).toBe(0);
+  });
 });
 
 describe('TaskRegistryService Sentry capture (LIBS-SPEC-003 S2 · T9)', () => {

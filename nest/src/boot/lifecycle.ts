@@ -6,14 +6,18 @@ import {
   exitWithSentryFlush,
   registerAppProcessErrorPolicy,
 } from '@app/nest/sentry/sentry-runtime';
+import { TaskRegistryService } from '@app/nest/task/task-registry.service';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage } from '@app/utils/error';
 
 import os from 'node:os';
 
-import * as _ from 'radash';
-
 import type { INestApplication } from '@nestjs/common';
+
+export interface RunAppOptions {
+  /** 进程启动模式：scheduler 模式无外部 LB 流量，跳过 Phase 2 DRAIN_DELAY_MS */
+  mode?: 'api' | 'grpc' | 'scheduler';
+}
 
 /** 提取 unhandledRejection 的完整信息（含类型、stack、cause）用于日志 */
 function formatRejectionDetail(err: unknown): string {
@@ -70,7 +74,7 @@ function formatRejectionDetail(err: unknown): string {
   return parts.join('\n');
 }
 
-export const runApp = <App extends INestApplication>(app: App) => {
+export const runApp = <App extends INestApplication>(app: App, options?: RunAppOptions) => {
   const logger = getAppLogger('boot', 'AppRunner');
   logger.info`(${os.hostname}) runApp in (${SysEnv.environment.env}) env`;
 
@@ -149,19 +153,36 @@ export const runApp = <App extends INestApplication>(app: App) => {
     const shutdownStart = Date.now();
     const elapsed = () => `${Date.now() - shutdownStart}ms`;
 
-    // --- Phase 1: 标记下线 ---
+    // --- Phase 1: 标记下线 + 立即停止新后台/定时任务触发 ---
     shutdownState.value = true;
     logger.info`(${os.hostname}) [${signal}] Phase 1: marked as shutting down (${process.pid}) at +${elapsed()}`;
 
+    let taskRegistry: TaskRegistryService | undefined;
+    try {
+      taskRegistry = app.get(TaskRegistryService);
+    } catch {
+      // 未注入 TaskModule 的精简应用或单测 mockApp
+    }
+    if (taskRegistry) {
+      try {
+        await taskRegistry.stopAccepting(signal);
+        logger.info`(${os.hostname}) [${signal}] Phase 1: background task triggers stopped (inFlight=${taskRegistry.activeTaskCount}) at +${elapsed()}`;
+      } catch (e) {
+        logger.warning`(${os.hostname}) [${signal}] Phase 1: stopAccepting failed: ${getErrorMessage(e)}`;
+      }
+    }
+
     // --- Phase 2: 排空等待 — 让 K8s/LB 传播端点变更 ---
-    // SIGINT（Ctrl+C）跳过 drain delay，本地开发不需要等 LB
-    const DRAIN_DELAY_MS = signal === 'SIGINT' ? 0 : SysEnv.DRAIN_DELAY_MS;
+    // SIGINT（Ctrl+C）与 scheduler 模式（无对外 LB 流量）跳过 drain delay
+    const skipDrainDelay = signal === 'SIGINT' || options?.mode === 'scheduler';
+    const DRAIN_DELAY_MS = skipDrainDelay ? 0 : SysEnv.DRAIN_DELAY_MS;
     if (DRAIN_DELAY_MS > 0) {
       logger.info`(${os.hostname}) [${signal}] Phase 2: drain delay ${DRAIN_DELAY_MS}ms at +${elapsed()}`;
       await new Promise((r) => setTimeout(r, DRAIN_DELAY_MS));
       logger.info`(${os.hostname}) [${signal}] Phase 2: drain delay complete at +${elapsed()}`;
     } else {
-      logger.info`(${os.hostname}) [${signal}] Phase 2: drain delay skipped (${signal}) at +${elapsed()}`;
+      const reason = signal === 'SIGINT' ? signal : `mode=${options?.mode ?? 'api'}`;
+      logger.info`(${os.hostname}) [${signal}] Phase 2: drain delay skipped (${reason}) at +${elapsed()}`;
     }
 
     // --- Phase 2.5: 通知 SSE/WS 客户端断开 ---
@@ -201,6 +222,8 @@ export const runApp = <App extends INestApplication>(app: App) => {
     const httpServer = app.getHttpServer();
     let httpDrained = false;
     let grpcDrained = false;
+    let tasksDrained = false;
+    let remainingTasks: string[] = [];
 
     httpServer.getConnections?.((err: Error | null, count: number) => {
       if (!err) logger.info`(${os.hostname}) [${signal}] Phase 3: HTTP connections=${count} at +${elapsed()}`;
@@ -241,11 +264,25 @@ export const runApp = <App extends INestApplication>(app: App) => {
       });
     });
 
+    // 后台/定时任务：在 Phase 4 app.close() 断开 Prisma/Redis 之前等待所有在途任务完成
+    const tasksDrainPromise = (async () => {
+      if (!taskRegistry) {
+        tasksDrained = true;
+        return;
+      }
+      const result = await taskRegistry.drain(IN_FLIGHT_TIMEOUT_MS, signal);
+      tasksDrained = result.drained;
+      remainingTasks = result.remaining;
+    })();
+
     // 总超时 — drain 先完成则清理 timer，避免空转
     let phase3Timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<void>((resolve) => {
       phase3Timer = setTimeout(() => {
-        logger.warning`(${os.hostname}) [${signal}] Phase 3: timeout (${IN_FLIGHT_TIMEOUT_MS}ms), forcing at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained}`;
+        if (taskRegistry && !tasksDrained) {
+          remainingTasks = taskRegistry.activeTaskNames;
+        }
+        logger.warning`(${os.hostname}) [${signal}] Phase 3: timeout (${IN_FLIGHT_TIMEOUT_MS}ms), forcing at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained} tasksDrained=${tasksDrained}${remainingTasks.length > 0 ? ` remainingTasks=[${remainingTasks.join(', ')}]` : ''}`;
         if (grpcServer?.forceShutdown) {
           logger.warning`(${os.hostname}) [${signal}] Phase 3: gRPC forceShutdown at +${elapsed()}`;
           grpcServer.forceShutdown();
@@ -254,9 +291,9 @@ export const runApp = <App extends INestApplication>(app: App) => {
       }, IN_FLIGHT_TIMEOUT_MS);
     });
 
-    await Promise.race([Promise.all([httpDrainPromise, grpcDrainPromise]), timeoutPromise]);
+    await Promise.race([Promise.all([httpDrainPromise, grpcDrainPromise, tasksDrainPromise]), timeoutPromise]);
     clearTimeout(phase3Timer);
-    logger.info`(${os.hostname}) [${signal}] Phase 3: servers stopped at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained}`;
+    logger.info`(${os.hostname}) [${signal}] Phase 3: servers and tasks stopped at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained} tasksDrained=${tasksDrained}${remainingTasks.length > 0 ? ` remainingTasks=[${remainingTasks.join(', ')}]` : ''}`;
 
     // --- Phase 4: 销毁依赖 ---
     logger.info`(${os.hostname}) [${signal}] Phase 4: app.close() at +${elapsed()}`;

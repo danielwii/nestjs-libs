@@ -301,4 +301,65 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
 
     client.flush = origFlush;
   }, 40_000);
+
+  it('T11: runApp stops background triggers at Phase 1, skips DRAIN_DELAY_MS in scheduler mode, and drains TaskRegistryService in Phase 3 before app.close()', async () => {
+    const receiver = startReceiver();
+    const script = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+      SysEnv.DRAIN_DELAY_MS = 15_000;
+      SysEnv.IN_FLIGHT_TIMEOUT_MS = 2_000;
+
+      const events = [];
+      const taskRegistry = new TaskRegistryService();
+      taskRegistry.registerStopHandler('cron-timers', () => {
+        events.push('phase1:stop-timers');
+      });
+
+      let releaseJob;
+      const gate = new Promise((r) => { releaseJob = r; });
+      const inFlight = taskRegistry.runTracked('cron:classify', async () => {
+        events.push('job:start');
+        await gate;
+        events.push('job:end');
+      });
+
+      runApp(
+        {
+          get: (token) => {
+            if (token === TaskRegistryService) return taskRegistry;
+            throw new Error('not-registered');
+          },
+          getHttpServer: () => ({
+            close: (cb) => cb?.(),
+            on: (ev, fn) => { if (ev === 'close') setTimeout(fn, 5); },
+          }),
+          close: async () => {
+            events.push('phase4:app.close(active=' + taskRegistry.activeTaskCount + ')');
+            await taskRegistry.beforeApplicationShutdown('SIGTERM');
+          },
+        },
+        { mode: 'scheduler' },
+      );
+
+      const t0 = Date.now();
+      setTimeout(() => process.kill(process.pid, 'SIGTERM'), 15);
+      setTimeout(() => releaseJob(), 75);
+      process.on('exit', () => {
+        void inFlight;
+        console.log('__ORDER__' + JSON.stringify({ events, elapsedMs: Date.now() - t0 }));
+      });
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    const line = res.stdout.split('\n').find((l) => l.startsWith('__ORDER__'));
+    expect(line).toBeDefined();
+    const parsed = JSON.parse(line!.slice('__ORDER__'.length)) as { events: string[]; elapsedMs: number };
+    expect(parsed.events).toEqual(['job:start', 'phase1:stop-timers', 'job:end', 'phase4:app.close(active=0)']);
+    // Scheduler mode skipped the 15s DRAIN_DELAY_MS
+    expect(parsed.elapsedMs).toBeLessThan(3_000);
+  }, 20_000);
 });
