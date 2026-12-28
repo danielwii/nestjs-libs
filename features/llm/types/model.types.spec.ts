@@ -1263,6 +1263,7 @@ describe('supportsImageInput', () => {
     sees,
     `  ${sees}  `,
     'bedrock:claude-sonnet-4.6',
+    'bedrock:claude-sonnet-5.6',
     'google:gemini-3.8-flash',
     'openrouter:openrouter/auto',
     `${sees}?reason=low&fallback=google:gemini-3.8-flash,bedrock:claude-sonnet-4.6`,
