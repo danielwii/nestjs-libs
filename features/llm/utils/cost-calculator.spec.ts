@@ -319,6 +319,8 @@ describe('getCostFromUsage: Claude Sonnet 5.6 on Bedrock, with cache pricing', (
   it('never bills more cached tokens than the input total', () => {
     const usage = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: 80_000, cacheWriteTokens: 80_000 } };
     expect(getCostFromUsage(usage, key)).toBeCloseTo(0.08 * 0.11 + 0.02 * 2.75, 10);
+    const readOnly = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: 150_000 } };
+    expect(getCostFromUsage(readOnly, key)).toBeCloseTo(0.1 * 0.11, 10);
     const negative = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: -5, cacheWriteTokens: -5 } };
     expect(getCostFromUsage(negative, key)).toBeCloseTo(0.22, 10);
   });
