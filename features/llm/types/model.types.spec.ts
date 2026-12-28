@@ -4,6 +4,7 @@ import { LLMModelField, SysEnv } from '@app/env';
 import { APP_NAME } from '@app/utils/app-logger';
 
 import {
+  filterImageInputModelSpec,
   getModel,
   getModelId,
   getModelsEligibleForNewDefault,
@@ -15,8 +16,10 @@ import {
   isReasoningMandatory,
   parseModelSpec,
   registerModel,
+  registerOpenRouterRoutingProfile,
   resolveThinkingForModel,
   supportsForcedToolChoice,
+  supportsImageInput,
   validateLLMConfiguration,
   validateModelKey,
   validateModelSpec,
@@ -1144,6 +1147,7 @@ describe('DeepSeek V4.1 Flash 1017 (:nitro)', () => {
       expect(getModel(key)).toEqual({
         provider: 'openrouter',
         modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro',
+        imageInput: true,
       });
       expect(isReasoningMandatory(key)).toBe(false);
       expect(supportsForcedToolChoice(key)).toBe(true);
@@ -1198,7 +1202,7 @@ describe('getModel: a deprecated model still in use', () => {
 
   it('is reported once, with its key, and resolves as before', () => {
     const key = 'test:deprecated-once' as LLMModelKey;
-    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', deprecated: true });
+    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', imageInput: false, deprecated: true });
 
     expect(getModel(`${key}?reason=low`).modelId).toBe('test/deprecated-once');
     getModel(key);
@@ -1207,7 +1211,7 @@ describe('getModel: a deprecated model still in use', () => {
 
   it('says nothing about an active model', () => {
     const key = 'test:active-first-use' as LLMModelKey;
-    registerModel(key, { provider: 'test', modelId: 'test/active' });
+    registerModel(key, { provider: 'test', modelId: 'test/active', imageInput: false });
     getModel(key);
     expect(lines).toEqual([]);
   });
@@ -1221,5 +1225,215 @@ describe('bedrock:claude-sonnet-5.6', () => {
     ]);
     expect(isReasoningMandatory('bedrock:claude-sonnet-5.6')).toBe(true);
     expect(supportsForcedToolChoice('bedrock:claude-sonnet-5.6')).toBe(false);
+  });
+});
+
+describe('imageInput: the registry states which models accept images', () => {
+  it('is a boolean on every registered model', () => {
+    const registered = getRegisteredModels().filter(isModelRegistered);
+    expect(registered.length).toBeGreaterThan(0);
+    const missing = registered.filter((key) => typeof getModel(key).imageInput !== 'boolean');
+    expect(missing).toEqual([]);
+  });
+
+  it('refuses a registration that omits it or passes a non-boolean', () => {
+    const attempts = [
+      // @ts-expect-error imageInput is required: `bun run verify` fails here if it ever becomes optional
+      () => registerModel('test:no-image-fact', { provider: 'test', modelId: 'test/x' }),
+      // @ts-expect-error imageInput must be a boolean
+      () => registerModel('test:string-image-fact', { provider: 'test', modelId: 'test/x', imageInput: 'yes' }),
+    ];
+    for (const attempt of attempts) {
+      expect(attempt).toThrow(
+        expect.objectContaining({ oopsCode: 'GN11', internalDetails: expect.stringContaining('imageInput') }),
+      );
+    }
+    expect([isModelRegistered('test:no-image-fact'), isModelRegistered('test:string-image-fact')]).toEqual([
+      false,
+      false,
+    ]);
+  });
+});
+
+describe('supportsImageInput', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+  const textOnly = 'openrouter:deepseek-v3.2';
+
+  it.each([
+    sees,
+    `  ${sees}  `,
+    'bedrock:claude-sonnet-4.6',
+    'bedrock:claude-sonnet-5.6',
+    'google:gemini-3.8-flash',
+    'openrouter:openrouter/auto',
+    `${sees}?reason=low&fallback=google:gemini-3.8-flash,bedrock:claude-sonnet-4.6`,
+    `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=latency`,
+    'vertex:gemini-3.8-flash?vertex.tier=flex&vertex.requestType=shared',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=flex',
+  ])('accepts %p', (spec) => {
+    expect(supportsImageInput(spec)).toBe(true);
+  });
+
+  it.each([
+    textOnly,
+    'openrouter:qwen3.7-max',
+    'bedrock:deepseek-v3.2',
+    'openrouter:not-registered',
+    `${sees}?fallback=google:gemini-3.8-flash,${textOnly}`,
+    `${sees}?fallback=openrouter:not-registered`,
+    `${sees}?tier=flex`,
+    '',
+    '   ',
+  ])('rejects %p', (spec) => {
+    expect(supportsImageInput(spec)).toBe(false);
+  });
+
+  it('does not borrow DEFAULT_LLM_MODEL for an unknown key in production', () => {
+    const saved = { env: SysEnv.ENV, fallback: process.env.DEFAULT_LLM_MODEL };
+    SysEnv.ENV = 'prd';
+    process.env.DEFAULT_LLM_MODEL = sees;
+    try {
+      // The premise: getModel answers an unknown key with the image-capable default here
+      // @ts-expect-error an unregistered key, as an untyped caller would pass it
+      expect(getModel('openrouter:not-registered').imageInput).toBe(true);
+      expect(supportsImageInput('openrouter:not-registered')).toBe(false);
+      expect(filterImageInputModelSpec('openrouter:not-registered')).toBeNull();
+    } finally {
+      SysEnv.ENV = saved.env;
+      if (saved.fallback === undefined) delete process.env.DEFAULT_LLM_MODEL;
+      else process.env.DEFAULT_LLM_MODEL = saved.fallback;
+    }
+  });
+});
+
+describe('filterImageInputModelSpec', () => {
+  it('fails closed on a value that is not a string, as does supportsImageInput', () => {
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(supportsImageInput(undefined)).toBe(false);
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(filterImageInputModelSpec(undefined)).toBeNull();
+  });
+
+  const primary = 'openrouter:claude-sonnet-5.6';
+  const gemini = 'google:gemini-3.8-flash';
+  const claude = 'bedrock:claude-sonnet-4.6';
+  const textOnly = 'openrouter:deepseek-v3.2';
+  const otherTextOnly = 'openrouter:qwen3.7-max';
+
+  it.each(['openrouter:deepseek-v3.2', 'openrouter:not-registered', `${textOnly}?fallback=${gemini}`, '', '   '])(
+    'returns null when the primary cannot take images: %p',
+    (spec) => {
+      expect(filterImageInputModelSpec(spec)).toBeNull();
+    },
+  );
+
+  it('returns null for a removed parameter', () => {
+    expect(filterImageInputModelSpec(`${primary}?tier=flex&fallback=${gemini}`)).toBeNull();
+  });
+
+  it('keeps a plain key as it is', () => {
+    expect(filterImageInputModelSpec(` ${primary} `)).toEqual({
+      model: primary,
+      primaryKey: primary,
+      allowedModels: [primary],
+      droppedFallbacks: [],
+    });
+  });
+
+  it('drops text-only and unregistered fallbacks once each, in order, and keeps the other parameters', () => {
+    const result = filterImageInputModelSpec(
+      `${primary}?reason=low&fallback=${otherTextOnly},${gemini},openrouter:not-registered,${otherTextOnly},${textOnly}` +
+        '&openrouter.routing=latency',
+    );
+    expect(result).toEqual({
+      model: `${primary}?reason=low&openrouter.routing=latency&fallback=google%3Agemini-3.8-flash`,
+      primaryKey: primary,
+      allowedModels: [primary, gemini],
+      droppedFallbacks: [otherTextOnly, 'openrouter:not-registered', textOnly],
+    });
+  });
+
+  it('leaves only the primary and its parameters when every fallback is dropped', () => {
+    expect(filterImageInputModelSpec(`${primary}?fallback=${textOnly}&reason=low`)).toEqual({
+      model: `${primary}?reason=low`,
+      primaryKey: primary,
+      allowedModels: [primary],
+      droppedFallbacks: [textOnly],
+    });
+  });
+
+  it('skips the primary and duplicates among the fallbacks', () => {
+    const result = filterImageInputModelSpec(
+      `${primary}?fallback=${primary}, ${gemini},${claude},${gemini},${textOnly}&retry=2`,
+    );
+    expect([result?.allowedModels, result?.droppedFallbacks]).toEqual([[primary, gemini, claude], [textOnly]]);
+    expect(parseModelSpec(result!.model)).toEqual(parseModelSpec(`${primary}?retry=2&fallback=${gemini},${claude}`));
+  });
+
+  it('writes back a fallback key containing "+" so that it still names that model', () => {
+    registerModel('test:sees+plus', { provider: 'test', modelId: 'test/plus', imageInput: true });
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent('test:sees+plus')}`);
+    expect(parseModelSpec(result!.model).fallbackModels.map(String)).toEqual(['test:sees+plus']);
+  });
+
+  it('does not let "&" inside a fallback key turn into a parameter', () => {
+    const key = 'openrouter:gpt-4o-mini&retry=5';
+    registerModel(key, { provider: 'openrouter', modelId: 'openai/gpt-4o-mini', imageInput: true });
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent(key)}&retry=2`);
+    const parsed = parseModelSpec(result!.model);
+    expect([parsed.fallbackModels.map(String), parsed.maxRetries]).toEqual([[key], 2]);
+  });
+});
+
+describe('image input: what parseModelSpec tolerates is refused', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it.each([
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:deepseek-v3.2`,
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:not-registered`,
+    `${sees}?reason=ultra`,
+    `${sees}?retry=-1`,
+    `${sees}?timeout=1`,
+    'vertex:gemini-3.8-flash?vertex.tier=bogus',
+    'vertex:gemini-3.8-flash?vertex.requestType=bogus',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=bogus',
+    `${sees}?vertex.tier=flex`,
+    `${sees}?vertex.requestType=shared`,
+    `${sees}?bedrock.serviceTier=flex`,
+    'google:gemini-3.8-flash?openrouter.routing=latency',
+  ])('refuses %p in both functions', (spec) => {
+    // The premise: the spec passes the lenient check, so the refusal comes from the strict one
+    expect(isModelSpecValid(spec)).toBe(true);
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+});
+
+describe('image input: parameters are read strictly', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it('accepts a routing profile only once it is registered', () => {
+    const spec = `${sees}?openrouter.routing=image-input-test-profile`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+    registerOpenRouterRoutingProfile('image-input-test-profile', { kind: 'auto' });
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)?.model]).toEqual([true, spec]);
+  });
+
+  it('refuses a routing profile nobody registered', () => {
+    const spec = `${sees}?openrouter.routing=fast`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+
+  it.each([
+    ['openrouter:gpt-4o-mini', 'reason=low', 'reason=ultra'],
+    ['openrouter:gpt-4o-mini', 'retry=2', 'retry=-1'],
+    ['openrouter:gpt-4o-mini', 'timeout=1000', 'timeout=1'],
+    ['vertex:gemini-3.8-flash', 'vertex.tier=flex', 'vertex.tier=bogus'],
+    ['vertex:gemini-3.8-flash', 'vertex.requestType=shared', 'vertex.requestType=bogus'],
+    ['bedrock:claude-sonnet-4.6', 'bedrock.serviceTier=flex', 'bedrock.serviceTier=bogus'],
+    ['openrouter:gpt-4o-mini', 'openrouter.routing=latency', 'openrouter.routing=bogus'],
+  ])('refuses a repeated parameter on %s: %s then %s', (key, first, second) => {
+    expect(supportsImageInput(`${key}?${first}`)).toBe(true);
+    const spec = `${key}?${first}&${second}`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
   });
 });

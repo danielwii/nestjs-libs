@@ -1,5 +1,24 @@
 # Migrations
 
+## `ModelConfig.imageInput` is required
+
+Every registered model now states whether it accepts image input. A `registerModel` call without it no longer type-checks, and at
+runtime throws `Oops.Panic.Config` (`oopsCode: 'GN11'`).
+
+```ts
+registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2', imageInput: false });
+```
+
+Two functions read the fact, so callers can drop hand-written lists of models that see images:
+
+- `supportsImageInput(spec)` is `true` only when the primary model and every `fallback` are registered and accept images. Unknown keys
+  and removed parameters return `false`; `DEFAULT_LLM_MODEL` is never substituted.
+- `filterImageInputModelSpec(spec)` returns a spec that keeps only the image-capable fallbacks, plus the dropped ones, or `null` when the
+  primary model cannot take images.
+- Both refuse any known parameter given more than once, an `openrouter.routing` name that is not registered (register it with
+  `registerOpenRouterRoutingProfile` first), and any value that `parseModelSpec` would warn about and ignore. The query string returned by
+  `filterImageInputModelSpec` is percent-encoded.
+
 ## Internal, config, and upstream Decision 400/422 errors are now `Oops.Panic` (500) instead of `Oops.Validation` (400)
 
 21 call sites inside this library previously threw `Oops.Validation` (HTTP `400`, `0x0101GN01`, echoing internal/provider English text into

@@ -14,7 +14,7 @@
  *
  * // 2. 运行时注册
  * import { registerModel } from '@app/features/llm';
- * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2-turbo' });
+ * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2-turbo', imageInput: false });
  * ```
  */
 
