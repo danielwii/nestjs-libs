@@ -330,17 +330,23 @@ interface DecisionModelPricing {
 /**
  * 闭集决策模型定价表（美元 / 百万输入 Token）
  *
- * - TypeSafe Jev (`jev-1.14.0` / `jev-latest`): $0.05 / 1M input
+ * - TypeSafe Jev (`jev-1.16.0` / `jev-1.14.0` / `jev-latest`): $0.042 / 1M input，标准价，输出免费
+ *   来源 https://docs.typesafe.ai/models.md（2026-12-28 读取）。此表只记标准价，不按日期分支：
+ *   - `jev-1.16.0` 有 50% 推广价 $0.021，到 2026-12-31（UTC）止
+ *   - `jev-1.16.0` 是 LTSafe 版本（自 2026-12-16 发布起保证 24 个月）
+ *   - 美区端点 `api.us.typesafe.ai` 按 1.1× 计费，本表未计
  * - Google Gemini Decision 1 (`gemini-decision-1`): $0.06 / 1M input ($0.006 / 1M cached)
  * - OpenAI Decisions API (`gpt-6-luna`): $0.10 / 1M input ($0.01 / 1M cached)
  */
 const DECISION_MODEL_PRICING: Readonly<Record<string, DecisionModelPricing>> = {
-  'typesafe:jev-1.14.0': { input: 0.05 },
-  'typesafe:jev-latest': { input: 0.05 },
-  'typesafe:jev-preview': { input: 0.05 },
-  'jev-1.14.0': { input: 0.05 },
-  'jev-latest': { input: 0.05 },
-  'jev-preview': { input: 0.05 },
+  'typesafe:jev-1.16.0': { input: 0.042 },
+  'typesafe:jev-1.14.0': { input: 0.042 },
+  'typesafe:jev-latest': { input: 0.042 },
+  'typesafe:jev-preview': { input: 0.042 },
+  'jev-1.16.0': { input: 0.042 },
+  'jev-1.14.0': { input: 0.042 },
+  'jev-latest': { input: 0.042 },
+  'jev-preview': { input: 0.042 },
   'google:gemini-decision-1': { input: 0.06, cachedInput: 0.006 },
   'gemini-decision-1': { input: 0.06, cachedInput: 0.006 },
   'openai:gpt-6-luna': { input: 0.1, cachedInput: 0.01 },
