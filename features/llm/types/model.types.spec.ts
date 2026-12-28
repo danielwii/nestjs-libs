@@ -1212,3 +1212,14 @@ describe('getModel: a deprecated model still in use', () => {
     expect(lines).toEqual([]);
   });
 });
+
+describe('bedrock:claude-sonnet-5.6', () => {
+  it('is registered next to 4.6, with mandatory reasoning and no forced tool choice', () => {
+    expect([isModelRegistered('bedrock:claude-sonnet-5.6'), isModelRegistered('bedrock:claude-sonnet-4.6')]).toEqual([
+      true,
+      true,
+    ]);
+    expect(isReasoningMandatory('bedrock:claude-sonnet-5.6')).toBe(true);
+    expect(supportsForcedToolChoice('bedrock:claude-sonnet-5.6')).toBe(false);
+  });
+});

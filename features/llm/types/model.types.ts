@@ -1091,6 +1091,12 @@ export interface LLMModelRegistry {
   'bedrock:claude-sonnet-4.5': ModelConfig<'bedrock'>;
   /** Claude Sonnet 4.6 */
   'bedrock:claude-sonnet-4.6': ModelConfig<'bedrock'>;
+  /**
+   * Claude Sonnet 5.6（US inference profile）。adaptive thinking，reasoning 不能关闭。
+   *
+   * @see https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
+   */
+  'bedrock:claude-sonnet-5.6': ModelConfig<'bedrock'>;
   /** Claude Opus 4.5 — 停用于 2026-09-05（input ≥ $5/M） */
   // 'bedrock:claude-opus-4.5': ModelConfig<'bedrock'>;
   /** Claude Opus 4.6 — 停用于 2026-09-05（input ≥ $5/M） */
@@ -2134,6 +2140,10 @@ const modelRegistry = new Map<string, ModelConfig>([
   ['bedrock:claude-haiku-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0' }],
   ['bedrock:claude-sonnet-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' }],
   ['bedrock:claude-sonnet-4.6', { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-6' }],
+  [
+    'bedrock:claude-sonnet-5.6',
+    { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-5-6', reasoningRequired: true },
+  ],
   // 停用于 2026-09-05（input ≥ $5/M）
   // ['bedrock:claude-opus-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-5-20251101-v1:0' }],
   // ['bedrock:claude-opus-4.6', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-6-v1' }],
