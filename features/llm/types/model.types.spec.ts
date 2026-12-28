@@ -1299,6 +1299,13 @@ describe('supportsImageInput', () => {
 });
 
 describe('filterImageInputModelSpec', () => {
+  it('fails closed on a value that is not a string, as does supportsImageInput', () => {
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(supportsImageInput(undefined)).toBe(false);
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(filterImageInputModelSpec(undefined)).toBeNull();
+  });
+
   const primary = 'openrouter:claude-sonnet-5.6';
   const gemini = 'google:gemini-3.8-flash';
   const claude = 'bedrock:claude-sonnet-4.6';

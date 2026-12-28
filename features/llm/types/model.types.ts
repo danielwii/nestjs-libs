@@ -2599,9 +2599,7 @@ export function filterImageInputModelSpec(spec: string): FilteredImageInputModel
   const isFallback = (param: string) => new URLSearchParams(param).has('fallback');
   const withQuery = (query: string[]) => (query.length ? `${primaryKey}?${query.join('&')}` : primaryKey);
 
-  if (!isModelRegistered(primaryKey) || !supportsImageInput(withQuery(params.filter((p) => !isFallback(p))))) {
-    return null;
-  }
+  if (!isModelRegistered(primaryKey)) return null;
 
   const candidates = new URLSearchParams(params.join('&'))
     .getAll('fallback')
@@ -2622,7 +2620,7 @@ export function filterImageInputModelSpec(spec: string): FilteredImageInputModel
       return index === firstFallback && kept.length ? [`fallback=${kept.join(',')}`] : [];
     }),
   );
-  // 自检：永远不返回一个自己判定为不可带图的 spec
+  // 唯一的关卡：主模型不能看图、带已移除参数、或重建后无法解析，都在这里返回 null
   if (!isModelSpecValid(model) || !supportsImageInput(model)) return null;
 
   return { model, primaryKey, allowedModels: [primaryKey, ...kept], droppedFallbacks };
