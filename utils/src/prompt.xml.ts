@@ -85,7 +85,7 @@ function renderLanguagePart(
   }
   const dominantLanguage = `dominant language of the user's current message: judge dominance by the whole message body — occasional foreign words, loanwords, proper nouns, or short quoted phrases never switch the reply language by themselves. Keep the writing script of that message as well: answer Traditional Chinese in Traditional and Simplified Chinese in Simplified. Honor explicit requests to use another language or script (e.g., "Please speak Spanish"). An explicit request takes precedence over the dominant language and script of the current message. Unless the request itself names a scope or duration (e.g., "answer only this question in French"), it stays in effect until the user makes a new explicit request — simply continuing to speak another language is not a revocation. For translation queries ("how do you say X in Y"), the translation target named in the query is content, not a language request: determine the reply language by the same rules above and embed only the requested translation.`;
   const languageInstruction = languageLabel
-    ? `Preferred response language: "${languageLabel}". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here, if any. Otherwise reply in the ${dominantLanguage}`
+    ? `Preferred response language: "${languageLabel}". Use it when the user's message gives no clear language signal. If the message is in that language but its script is unclear, use the script named here. Otherwise reply in the ${dominantLanguage}`
     : `Reply in the ${dominantLanguage}`;
   // standing 与 language 是独立两层: 任一层存在即渲染 <language> 块, 只组合存在的部分
   const standingPart = languageStanding
