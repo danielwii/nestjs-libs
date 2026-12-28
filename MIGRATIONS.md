@@ -15,8 +15,9 @@ Two functions read the fact, so callers can drop hand-written lists of models th
   and removed parameters return `false`; `DEFAULT_LLM_MODEL` is never substituted.
 - `filterImageInputModelSpec(spec)` returns a spec that keeps only the image-capable fallbacks, plus the dropped ones, or `null` when the
   primary model cannot take images.
-- Both refuse a repeated `fallback=` parameter and any parameter value that `parseModelSpec` would warn about and ignore. The query
-  string returned by `filterImageInputModelSpec` is percent-encoded.
+- Both refuse any known parameter given more than once, an `openrouter.routing` name that is not registered (register it with
+  `registerOpenRouterRoutingProfile` first), and any value that `parseModelSpec` would warn about and ignore. The query string returned by
+  `filterImageInputModelSpec` is percent-encoded.
 
 ## Internal, config, and upstream Decision 400/422 errors are now `Oops.Panic` (500) instead of `Oops.Validation` (400)
 
