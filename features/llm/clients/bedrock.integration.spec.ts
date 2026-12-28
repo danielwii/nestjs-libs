@@ -1008,6 +1008,34 @@ describe('bedrock request payload', () => {
     expect(JSON.stringify(additional)).not.toContain('budget_tokens');
   });
 
+  it.each([
+    ['none', 'low'],
+    ['medium', 'medium'],
+  ])('claude-sonnet-5.6 reason=%s sends adaptive thinking at effort %s and no temperature', async (reason, effort) => {
+    await callIgnoringError(() =>
+      LLM.generateText({
+        id: 'bedrock-sonnet-5-6',
+        model: `bedrock:claude-sonnet-5.6?reason=${reason}` as LLMModelSpec,
+        instructions: TEST_INSTRUCTIONS,
+        messages: SIMPLE_MESSAGE,
+        temperature: 0.7,
+        maxRetries: 0,
+      }),
+    );
+
+    expect(capturedRequests[0]?.url).toContain('us.anthropic.claude-sonnet-5-6');
+    const body = firstJsonBody();
+    // The whole field, so a change in what the SDK adds is seen. block_binding and its beta come from
+    // @ai-sdk/amazon-bedrock's capability entry for this model, not from this library.
+    expect(body.additionalModelRequestFields).toEqual({
+      anthropic_beta: ['thinking-binding-controls-2026-08-01'],
+      thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+      output_config: { effort },
+    });
+    expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    expect(JSON.stringify(body)).not.toContain('temperature');
+  });
+
   it('M12: reasoningRequired model with reason=none never receives disable options', async () => {
     await callIgnoringError(() =>
       LLM.generateText({

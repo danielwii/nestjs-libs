@@ -93,3 +93,16 @@ describe('bedrockServiceTierOptions', () => {
     expect(bedrockServiceTierOptions('flex')).toEqual({ bedrock: { serviceTier: 'flex' } });
   });
 });
+
+describe('Claude Sonnet 5.6', () => {
+  const modelId = 'us.anthropic.claude-sonnet-5-6';
+
+  it('is adaptive: effort only, no token budget', () => {
+    expect(inferBedrockReasoningFamily(modelId)).toBe('anthropic-adaptive');
+    for (const effort of ['low', 'medium'] as const) {
+      expect(bedrockThinkingOptions(modelId, effort)).toEqual({
+        bedrock: { reasoningConfig: { type: 'adaptive', maxReasoningEffort: effort } },
+      });
+    }
+  });
+});
