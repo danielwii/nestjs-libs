@@ -10,6 +10,7 @@ import { LLM, statelessInstructions } from './index';
 import { resetLLMClients } from './llm.clients';
 import { describeUnparseableOutputShape, formatUnparseableOutputShape } from './unparseable-output-shape';
 
+import { isParsableJson } from '@ai-sdk/provider-utils';
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
 import { JSONParseError, NoObjectGeneratedError, RetryError, TypeValidationError } from 'ai';
@@ -17,6 +18,64 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
 import type { LogRecord } from '@logtape/logtape';
+
+const LogLineSchema = z.object({ message: z.string() });
+const RequestBodySchema = z.object({ model: z.string().optional() });
+const SentryEnvelopeEventSchema = z.object({
+  tags: z.record(z.string(), z.string()).optional(),
+  contexts: z
+    .object({
+      llm: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
+  exception: z
+    .object({
+      values: z
+        .array(
+          z.object({
+            type: z.string().optional(),
+            value: z.string().optional(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
+});
+const SentryEnvelopeSchema = z.tuple([
+  z.unknown(),
+  z.array(z.tuple([z.object({ type: z.string().optional() }), z.unknown()])),
+]);
+
+type CapturedSentryEvent = z.infer<typeof SentryEnvelopeEventSchema>;
+
+function buildSentryStructureBunOptions(): Partial<Sentry.BunOptions> {
+  const structureOptions = sentryStructureOptions();
+  return {
+    traceLifecycle: structureOptions.traceLifecycle,
+    beforeSendTransaction: structureOptions.beforeSendTransaction,
+    beforeSendLog: structureOptions.beforeSendLog,
+    beforeSend: (event, hint) => {
+      const cleaned = structureOptions.beforeSend(Object.fromEntries(Object.entries(event)), hint);
+      if (cleaned === null) return null;
+      for (const key of Object.keys(event)) {
+        if (!(key in cleaned)) {
+          Reflect.deleteProperty(event, key);
+        }
+      }
+      return Object.assign(event, cleaned);
+    },
+    beforeBreadcrumb: (crumb) => {
+      const cleaned = structureOptions.beforeBreadcrumb(Object.fromEntries(Object.entries(crumb)));
+      if (cleaned === null) return null;
+      for (const key of Object.keys(crumb)) {
+        if (!(key in cleaned)) {
+          Reflect.deleteProperty(crumb, key);
+        }
+      }
+      return Object.assign(crumb, cleaned);
+    },
+  };
+}
 
 const EMPTY_USAGE = {
   inputTokens: 5,
@@ -29,6 +88,10 @@ const EMPTY_USAGE = {
 const BASE_RESPONSE = { id: 'resp-1', timestamp: new Date(1700000000000), modelId: 'google/gemini-2.5-flash' };
 
 function makeJsonParseNoObjectError(text: string | undefined): NoObjectGeneratedError {
+  if (text !== undefined) {
+    // Structural guard: ensure every fixture genuinely fails JSON.parse rather than mimicking a parse error.
+    expect(isParsableJson(text)).toBe(false);
+  }
   return new NoObjectGeneratedError({
     message: 'No object generated: could not parse the response.',
     cause: new JSONParseError({ text: text ?? '', cause: new SyntaxError('Unexpected token') }),
@@ -151,11 +214,12 @@ describe('describeUnparseableOutputShape', () => {
       hasBareNewlineInString: true,
     });
 
-    expect(describeUnparseableOutputShape(makeJsonParseNoObjectError('{"a":"x\\ny"}'))).toEqual({
+    const tail = ' trailing';
+    expect(describeUnparseableOutputShape(makeJsonParseNoObjectError(`{"a":"x\\ny"}${tail}`))).toEqual({
       startsWith: 'object',
       hasCodeFence: false,
       topLevelObjects: 1,
-      charsAfterFirstObject: 0,
+      charsAfterFirstObject: tail.length,
       firstObjectParses: true,
       hasBareNewlineInString: false,
     });
@@ -175,19 +239,20 @@ describe('describeUnparseableOutputShape', () => {
     });
 
     // \\" ends the string cleanly, so the brace closes the object and the trailing newline is outside strings.
-    const escapedBackslash = '{"a":"path\\\\"}\n';
+    const tail = '\ntrailing';
+    const escapedBackslash = `{"a":"path\\\\"}${tail}`;
     expect(describeUnparseableOutputShape(makeJsonParseNoObjectError(escapedBackslash))).toEqual({
       startsWith: 'object',
       hasCodeFence: false,
       topLevelObjects: 1,
-      charsAfterFirstObject: 0,
+      charsAfterFirstObject: tail.length,
       firstObjectParses: true,
       hasBareNewlineInString: false,
     });
   });
 
-  it('ignores stray quotes in leading prose when depth is 0', () => {
-    const error = makeJsonParseNoObjectError('Here\'s "my" answer: {"ok":true}');
+  it('ignores an unpaired quote in leading prose when depth is 0', () => {
+    const error = makeJsonParseNoObjectError('Note "unclosed quote before JSON: {"ok":true}');
 
     expect(describeUnparseableOutputShape(error)).toEqual({
       startsWith: 'other',
@@ -209,11 +274,12 @@ describe('describeUnparseableOutputShape', () => {
       hasBareNewlineInString: false,
     });
 
-    expect(describeUnparseableOutputShape(makeJsonParseNoObjectError('[{"ok":true}]'))).toEqual({
+    const tail = '] trailing';
+    expect(describeUnparseableOutputShape(makeJsonParseNoObjectError(`[{"ok":true}${tail}`))).toEqual({
       startsWith: 'array',
       hasCodeFence: false,
       topLevelObjects: 1,
-      charsAfterFirstObject: 1,
+      charsAfterFirstObject: tail.length,
       firstObjectParses: true,
       hasBareNewlineInString: false,
     });
@@ -282,7 +348,15 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
   const noObjectMessages = (): string[] =>
     formattedLogs()
       .filter((line) => line.includes('[LLM:no-object]'))
-      .map((line) => (JSON.parse(line) as { message: string }).message);
+      .map((line) => LogLineSchema.parse(JSON.parse(line)).message);
+
+  const sentEvents = (): CapturedSentryEvent[] =>
+    envelopes.flatMap((envelope) => {
+      const [, items] = SentryEnvelopeSchema.parse(envelope);
+      return items
+        .filter(([header]) => header.type === 'event')
+        .map(([, payload]) => SentryEnvelopeEventSchema.parse(payload));
+    });
 
   beforeEach(async () => {
     capturedLogs.length = 0;
@@ -300,7 +374,7 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
         },
         flush: async () => true,
       }),
-      ...(sentryStructureOptions() as unknown as Partial<Sentry.BunOptions>),
+      ...buildSentryStructureBunOptions(),
     });
 
     await resetLogTape();
@@ -333,7 +407,7 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
 
     ApiFetcher.fetch = Object.assign(
       async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as { model?: string }) : {};
+        const body = typeof init?.body === 'string' ? RequestBodySchema.parse(JSON.parse(init.body)) : {};
         const requestedModel = body.model ?? '';
         calledModels.push(requestedModel);
         if (requestedModel.includes('gemini-2.5-flash-lite')) {
@@ -365,7 +439,16 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
       `[LLM:no-object] id=shape-fallback-ok, model=openrouter:gemini-2.5-flash, finishReason=stop, rawTextLength=${badPrimaryText.length}, startsWith=fence, hasCodeFence=true, topLevelObjects=2, charsAfterFirstObject=${tail.length}, firstObjectParses=false, hasBareNewlineInString=true`,
     );
 
-    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+    const events = sentEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.contexts?.llm).toMatchObject({
+      id: 'shape-fallback-ok',
+      method: 'generateObject',
+      model: 'openrouter:gemini-2.5-flash',
+    });
+    expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(events)}`;
     expect(allText).not.toContain(secretMarker);
     expect(allText).not.toContain('LINE2');
     expect(allText).not.toContain('PRIVATE_PROMPT_1');
@@ -380,7 +463,7 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
 
     ApiFetcher.fetch = Object.assign(
       async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as { model?: string }) : {};
+        const body = typeof init?.body === 'string' ? RequestBodySchema.parse(JSON.parse(init.body)) : {};
         const requestedModel = body.model ?? '';
         calledModels.push(requestedModel);
         if (requestedModel.includes('gemini-2.5-flash-lite')) {
@@ -415,7 +498,22 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
       `[LLM:no-object] id=shape-fallback-type-error, model=openrouter:gemini-2.5-flash-lite, finishReason=stop, rawTextLength=${wrongTypeFallbackText.length}`,
     );
 
-    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
+    const events = sentEvents();
+    expect(events).toHaveLength(2);
+    expect(events[0]?.contexts?.llm).toMatchObject({
+      id: 'shape-fallback-type-error',
+      method: 'generateObject',
+      model: 'openrouter:gemini-2.5-flash',
+    });
+    expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+    expect(events[1]?.contexts?.llm).toMatchObject({
+      id: 'shape-fallback-type-error',
+      method: 'generateObject',
+      model: 'openrouter:gemini-2.5-flash-lite',
+    });
+    expect(events[1]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+
+    const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(events)}`;
     expect(allText).not.toContain(primarySecret);
     expect(allText).not.toContain(fallbackSecret);
     expect(allText).not.toContain('PRIVATE_PROMPT_2');
