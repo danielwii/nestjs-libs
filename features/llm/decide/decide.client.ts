@@ -111,7 +111,7 @@ function googleDecisionContentType(mediaType: string): 'audio' | 'document' | 'i
   if (mediaType === 'application/pdf') return 'document';
   decideLogger.error`Google Decision API rejected media type ${mediaType}`;
   const reason = `Google Decision API does not support media type "${mediaType}"`;
-  throw Oops.Validation(reason, reason);
+  throw Oops.Validation('不支持该文件格式，请更换后重试', reason);
 }
 
 function toGoogleDecisionContent(part: DecisionInputPart<DecisionModelKey>): Record<string, unknown> {
@@ -145,8 +145,7 @@ function toBase64(data: DataContent): string {
   if (data instanceof ArrayBuffer) {
     return Buffer.from(data).toString('base64');
   }
-  const reason = 'Unsupported binary DataContent format';
-  throw Oops.Validation(reason, reason);
+  throw Oops.Panic.Invariant('Unsupported binary DataContent format');
 }
 
 function toDataUrl(data: DataContent, mediaType: string): string {
@@ -391,8 +390,7 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
         textChunks.push(part.text);
       } else {
         if ('fileUri' in part) {
-          const reason = 'TypeSafe Jev does not support fileUri parts; use inline D.image()';
-          throw Oops.Validation(reason, reason);
+          throw Oops.Panic.Invariant('TypeSafe Jev does not support fileUri parts; use inline D.image()');
         }
         const assetKey = part.key ?? `image_${imageIdx++}`;
         assets[assetKey] = toDataUrl(part.data, part.mediaType);
@@ -570,8 +568,7 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
         criteria: [...q.criteria],
       };
     } else {
-      const reason = `Google Decision API does not support question type "${q.type}"`;
-      throw Oops.Validation(reason, reason);
+      throw Oops.Panic.Invariant(`Google Decision API does not support question type "${q.type}"`);
     }
   }
 
@@ -681,8 +678,7 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
         return { type: 'input_text', text: part.text };
       }
       if ('fileUri' in part) {
-        const reason = 'OpenAI Decisions API does not support fileUri parts; use D.image()';
-        throw Oops.Validation(reason, reason);
+        throw Oops.Panic.Invariant('OpenAI Decisions API does not support fileUri parts; use D.image()');
       }
       return {
         type: 'input_image',
@@ -725,8 +721,7 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
         levels,
       });
     } else {
-      const reason = `OpenAI Decisions API does not support question type "${q.type}"`;
-      throw Oops.Validation(reason, reason);
+      throw Oops.Panic.Invariant(`OpenAI Decisions API does not support question type "${q.type}"`);
     }
   }
 
@@ -947,8 +942,7 @@ export async function executeDecide<const M extends DecisionModelKey, const Q ex
 ): Promise<DecideResult<Q>> {
   const questionKeys = Object.keys(params.questions);
   if (questionKeys.length === 0) {
-    const reason = 'LLM.decide requires at least one question in `questions`';
-    throw Oops.Validation(reason, reason);
+    throw Oops.Panic.Invariant('LLM.decide requires at least one question in `questions`');
   }
 
   const provider = resolveDecisionProvider(params.model);

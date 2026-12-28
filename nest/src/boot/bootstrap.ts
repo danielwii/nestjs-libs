@@ -87,7 +87,7 @@ export interface AppStandardSchemaValidationPipeOptions extends StandardSchemaVa
    * 当入站参数（`@Body` / `@Query` / `@Param` / GraphQL `@Args`）的 `metatype` 是自定义 DTO 类，
    * 但既未在参数上绑定 `{ schema }`、类自身也无 `static schema` 时的处置策略：
    * - `'allow'`（迁移期默认）：原样放行，配合静态覆盖率门禁 `collectInboundContractCoverage` 分批推进存量迁移（Expand -> Contract）。
-   * - `'reject'`（终态 Default-Deny）：立即抛出 `Oops.Validation` 拒绝请求，封死运行时静默裸奔漏洞。
+   * - `'reject'`（终态 Default-Deny）：立即抛出 `Oops.Panic.Config` 拒绝请求，封死运行时静默裸奔漏洞。
    */
   missingSchema?: MissingSchemaPolicy;
 }
@@ -330,8 +330,9 @@ export class AppStandardSchemaValidationPipe extends StandardSchemaValidationPip
         (metadata.type === 'body' || metadata.type === 'query' || metadata.type === 'param') &&
         isCustomClassMetatype(metadata.metatype)
       ) {
-        const reason = `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`;
-        throw Oops.Validation(reason, reason);
+        throw Oops.Panic.Config(
+          `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`,
+        );
       }
       return value;
     }

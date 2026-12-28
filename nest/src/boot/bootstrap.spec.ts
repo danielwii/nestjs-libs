@@ -29,11 +29,11 @@ import {
   resolveGrpcProvider,
 } from './bootstrap';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import { createServer } from 'node:net';
 
 import * as grpc from '@grpc/grpc-js';
 import { loadSync } from '@grpc/proto-loader';
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import { throwError } from 'rxjs';
 import { z } from 'zod';
 
@@ -860,10 +860,22 @@ describe('validation mode, pagination inputs, and Default-Deny boundary', () => 
     expect(out).toEqual({ first: 5, after: 'c1' });
   });
 
-  it('standard-schema: missingSchema=reject blocks custom DTO classes missing a bound Standard Schema while allowing built-in Date/Buffer', async () => {
+  it('standard-schema: missingSchema=reject fails fast with Oops.Panic.Config for custom DTO classes missing a bound Standard Schema while allowing built-in Date/Buffer', async () => {
     const input = { first: 5, after: 'c1' };
     const strictPipes = createGlobalValidationPipes('standard-schema', { missingSchema: 'reject' });
-    await expect(runPipes(strictPipes, input)).rejects.toThrow(
+    let caught: unknown;
+    try {
+      await runPipes(strictPipes, input);
+      expect.unreachable('expected missingSchema=reject to throw');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Oops.Panic);
+    const oops = caught as Oops.Panic;
+    expect(oops.httpStatus).toBe(500);
+    expect(oops.getCombinedCode()).toBe('0x0402GN11');
+    expect(oops.userMessage).toBe('服务配置异常，请联系管理员');
+    expect(oops.internalDetails).toContain(
       "Inbound DTO 'CursoredRequestInput' is missing a bound Standard Schema in standard-schema validation mode",
     );
 

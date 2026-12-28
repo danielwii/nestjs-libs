@@ -215,7 +215,11 @@ describe('schema configuration sync', () => {
     const before = structuredClone(config.vars);
     const result = await config.sync(db.client);
     expect(result.isErr()).toBe(true);
-    expect(result._unsafeUnwrapErr()).toBeInstanceOf(Oops.Block);
+    const err = result._unsafeUnwrapErr();
+    expect(err).toBeInstanceOf(Oops.Panic);
+    expect(err.httpStatus).toBe(500);
+    expect(err.getCombinedCode()).toBe('0x0402GN11');
+    expect(err.userMessage).toBe('服务配置异常，请联系管理员');
     expect(db.writes).toEqual([]);
     expect(config.vars).toEqual(before);
     expect(db.rows.find((r) => r.key === 'OLD_FIELD')?.deprecatedAt).toBeUndefined();
@@ -225,7 +229,10 @@ describe('schema configuration sync', () => {
     test(`rejects invalid stored boolean ${bad} without publishing a valid sibling`, async () => {
       const config = configured();
       const db = store([row('SAMPLE_LIMIT', '0'), row('SAMPLE_ENABLED', bad, { format: 'boolean' })]);
-      expect((await config.sync(db.client)).isErr()).toBe(true);
+      const res = await config.sync(db.client);
+      expect(res.isErr()).toBe(true);
+      expect(res._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(res._unsafeUnwrapErr().getCombinedCode()).toBe('0x0402GN11');
       expect(config.vars.SAMPLE_LIMIT).toBe(4);
       expect(config.vars.SAMPLE_ENABLED).toBe(true);
       expect(db.writes).toEqual([]);
@@ -236,7 +243,10 @@ describe('schema configuration sync', () => {
     const config = configured();
     for (const format of ['json', 'unknown-format']) {
       const db = store([row('SAMPLE_LIMIT', null, { format })]);
-      expect((await config.sync(db.client)).isErr()).toBe(true);
+      const res = await config.sync(db.client);
+      expect(res.isErr()).toBe(true);
+      expect(res._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(res._unsafeUnwrapErr().getCombinedCode()).toBe('0x0402GN11');
       expect(db.writes).toEqual([]);
     }
   });
