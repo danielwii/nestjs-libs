@@ -31,15 +31,26 @@ import { isBedrockConfigured } from './bedrock-auth';
 import { isDeepStrictEqual } from 'node:util';
 
 /**
- * Vertex 特有概念，通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递。
- * `vertex-global:*` 是与 Google 官方 Priority/Flex PayGo URL 完全一致的路径；
- * `vertex:*` 是 Express Mode 兼容路径。
- * 具体哪些模型支持以 Google 官方文档为准（运行时由 `supportedTiers` 标注 + 降级）。
+ * Google AI Studio（`google:*`）与 Vertex AI（`vertex:*` / `vertex-global:*`）路由、延迟与配额选型说明（2026-12 实证整理）：
  *
- * - `standard`: 共享配额池（默认）
- * - `flex`: 低优先级 / 低价，请求可能排队
- * - `priority`: 独立配额桶，价格溢价
+ * - **路由与排队（体感差距主因）**：
+ *   - `google:*`（Gemini Developer API，`generativelanguage.googleapis.com`）采用单一全球入口、不锁区域；
+ *   - Vertex 区域端点及 US/EU 多区域驻留端点受单区容量与排队抖动限制（公开案例中 EU 驻留端点在高峰窗口出现 30–120s TTFT 长尾，而同负载走 Developer API p90 约 4s，见 Google Issue #590940686）；
+ *   - **`vertex-global:*`（Vertex Global 端点）**跨区调度以降低 429 与排队抖动（不保证数据驻留）。改用 Global 端点或购买 Provisioned Throughput 后，“AI Studio 更快更稳”并非普遍定律；2026 下半年多组实测与基准（如 Gemini 4 Argon / 3.8 Flash）显示 Vertex Global 延迟与尾延迟可持平或优于 AI Studio。
+ * - **Express Mode（`vertex:*`）**：以 API key 访问 Vertex 子集，公开 RPM 较低（部分 Gemini 仅 10 RPM），且 URL 并非官方 Priority/Flex PayGo 路径；无证据表明其速度等同 `google:*` 或 `vertex-global:*`。
+ * - **企业网关边界**：Vertex 提供 IAM/服务账号、VPC-SC、审计与区域驻留等产品边界；目前无官方文档或可复核基准证明 IAM/审计本身造成可观固定延迟。
+ * - **配额与容量池**：两边限额口径独立（Developer API 按项目计 RPM/TPM/RPD 与 10 分钟滚动花费上限；Vertex Standard PayGo 按组织近 30 天消费从共享池分配 TPM 基线、无单模型 RPM）。**底层算力池是否共用 Google 未公开说明**。
+ * - **Vertex PayGo 层级（`VertexTier`）**：通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递；`vertex-global:*` 与官方 Priority/Flex PayGo URL 一致，`vertex:*` 为 Express Mode 兼容路径。具体支持列表以 `supportedTiers` + 运行时降级为准：
+ *   - `standard`：组织级共享配额池（默认）；
+ *   - `flex`：低优先级 / 低价，主动接受更长响应与更多限流（不适合延迟敏感交互）；
+ *   - `priority`：买排队优先级与价格溢价，并非稳定的提速手段（OpenRouter 日读数与实测显示常与 standard 接近）；
+ *   - 需稳定隔离容量应选用 **Provisioned Throughput**（预留容量，与共享 PayGo 池隔离）。
  *
+ * @see https://aistudio.google.com/api-reference
+ * @see https://aistudio.google.com/docs/rate-limits
+ * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations
+ * @see https://cloud.google.com/blog/products/ai-machine-learning/reduce-429-errors-on-vertex-ai
+ * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/dynamic-shared-quota
  * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/flex-paygo
  * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/priority-paygo
  */
