@@ -2,10 +2,11 @@
  * Google Vertex AI Client Factory (Express Mode)
  *
  * 使用 AI SDK + Vertex Provider，通过 API key 直接访问 Gemini。
- * Express Mode 不需要配置 project/location，URL 不是 Google Priority/Flex PayGo 文档里的
- * `/v1/projects/{project}/locations/global/...` 路径。
+ * Express Mode 不需要配置 project/location，公开 RPM 较低（部分 Gemini 仅 10 RPM），且 URL 不是 Google
+ * Priority/Flex PayGo 文档里的 `/v1/projects/{project}/locations/global/...` 路径。
  *
- * 需要官方 Priority/Flex PayGo 语义时，使用 `vertex-global:*` model key。
+ * 需要官方 Priority/Flex PayGo 或跨区全局调度以降低单区排队抖动 / 429 时，使用 `vertex-global:*` model key。
+ * `google:*`、`vertex:*` 与 `vertex-global:*` 的路由、延迟与配额对比见 `features/llm/types/model.types.ts`（`VertexTier` 注释）。
  */
 
 import { createVertex } from '@ai-sdk/google-vertex';
