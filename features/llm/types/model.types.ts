@@ -1289,10 +1289,9 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
       thinking = reason as ThinkingEffortLevel;
     } else {
       invalidReason = reason;
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`;
+      });
     }
   }
 
@@ -1304,10 +1303,9 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
     if (/^\d+$/.test(retryRaw) && n >= 0) {
       maxRetries = n;
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`;
+      });
     }
   }
 
@@ -1319,10 +1317,9 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
     if (/^\d+$/.test(timeoutRaw) && n >= 1000) {
       timeout = n;
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`;
+      });
     }
   }
 
@@ -1331,17 +1328,15 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
   let tier: VertexTier | undefined;
   if (tierRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_VERTEX_TIERS.has(tierRaw)) {
       tier = tierRaw as VertexTier;
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`;
+      });
     }
   }
 
@@ -1350,17 +1345,15 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
   let vertexRequestType: VertexRequestType | undefined;
   if (vertexRequestTypeRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_VERTEX_REQUEST_TYPES.has(vertexRequestTypeRaw)) {
       vertexRequestType = vertexRequestTypeRaw as VertexRequestType;
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`;
+      });
     }
   }
 
@@ -1371,10 +1364,9 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
     if (provider === 'openrouter') {
       openrouter = { routing: openrouterRoutingRaw };
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`;
+      });
     }
   }
 
@@ -1383,17 +1375,15 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
   let serviceTier: BedrockServiceTier | undefined;
   if (serviceTierRaw !== null) {
     if (provider !== 'bedrock') {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_BEDROCK_SERVICE_TIERS.has(serviceTierRaw)) {
       serviceTier = serviceTierRaw as BedrockServiceTier;
     } else {
-      ignored.push(
-        () =>{ 
-          logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`; },
-      );
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`;
+      });
     }
   }
 
