@@ -9,6 +9,7 @@ import { D } from './d';
 import { setDecideFetcherForTest } from './decide.client';
 import { classifyDecideError, DecideHttpError } from './decide.errors';
 
+import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import type { DecideParams, ScoreAnswer } from './decide.types';
@@ -29,6 +30,42 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     SysEnv.AI_TYPESAFE_API_KEY = prevTypeSafeKey;
     SysEnv.AI_GOOGLE_API_KEY = prevGoogleKey;
     SysEnv.AI_OPENAI_API_KEY = prevOpenAIKey;
+  });
+
+  it('marks the locally priced decision cost as estimated on the usage and in the end-of-call log', async () => {
+    setDecideFetcherForTest(
+      Object.assign(
+        async () =>
+          Response.json({
+            model: 'jev-1.14.0',
+            answers: { ok: { type: 'noul', noul: 0.9 } },
+            usage: { input_tokens: 2000 },
+          }),
+        { preconnect: fetch.preconnect },
+      ),
+    );
+    const lines: string[] = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+    });
+
+    try {
+      const result = await LLM.decide({
+        id: 'decide-cost-source',
+        model: 'typesafe:jev-1.14.0',
+        input: 'text',
+        questions: { ok: D.noul('Is it ok?') },
+      });
+
+      // 2000 input tokens at Jev's $0.042 per million, worked out by hand rather than through the price table.
+      expect(result.usage.cost).toBeCloseTo(0.000084, 9);
+      expect(result.usage.costSource).toBe('estimated');
+      expect(lines.find((line) => line.includes('[LLM:end]'))).toContain('cost=$0.000084(est)');
+    } finally {
+      await resetLogTape();
+    }
   });
 
   it('compiles TypeSafe (typesafe:jev-1.14.0) wire request with multimodal assets, headers, and normalizes noul/choice/score/box answers + cost', async () => {

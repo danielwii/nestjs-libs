@@ -9,6 +9,7 @@ import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
+import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { stepCountIs, tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
@@ -166,6 +167,35 @@ describe('LLM actual execution model', () => {
         expect(result.sources).toEqual([]);
       } else expect(result.object).toEqual(payload);
       expect(result.usage).toMatchObject({ inputTokens: 1000, outputTokens: 1000, totalTokens: 2000 });
+    }
+  });
+
+  it('labels the cost source on the usage and in the end-of-call log', async () => {
+    const lines: string[] = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+    });
+    const endLines = () => lines.filter((line) => line.includes('[LLM:end]'));
+    try {
+      providerCost = 0.123;
+      const reported = await invoke('text', PRIMARY);
+      expect(reported.usage.costSource).toBe('reported');
+      expect(endLines().at(-1)).toContain('cost=$0.123000(reported)');
+
+      providerCost = 0;
+      const zero = await invoke('text', PRIMARY);
+      expect(zero.usage.cost).toBe(0);
+      expect(zero.usage.costSource).toBe('reported');
+      expect(endLines().at(-1)).toContain('cost=$0.000000(reported)');
+
+      providerCost = undefined;
+      const estimated = await invoke('text', PRIMARY);
+      expect(estimated.usage.costSource).toBeUndefined();
+      expect(endLines().at(-1)).toContain('cost=$0.018000(est)');
+    } finally {
+      await resetLogTape();
     }
   });
 });

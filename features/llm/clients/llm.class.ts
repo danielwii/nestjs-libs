@@ -174,6 +174,9 @@ export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 /** 消息格式：支持纯文本和多模态内容（音频、图片等） */
 export type Message = ModelMessage;
 
+/** `TokenUsage.cost` 的来源：`reported`＝供应商回报的实际扣费额；`estimated`＝本地价表估算。 */
+export type TokenCostSource = 'reported' | 'estimated';
+
 /** Token 使用量 */
 export interface TokenUsage {
   promptTokens?: number;
@@ -187,10 +190,16 @@ export interface TokenUsage {
    */
   raw?: unknown;
   /**
-   * Provider 报告的权威成本（USD）。存在时优先于 MODEL_PRICING 估算。
+   * 费用（USD），来源由 `costSource` 区分；未填 `costSource` 时视为供应商实报。
+   * 存在时 getCostFromUsage 直接采用，不再按 MODEL_PRICING 重算。
    * @see sumProviderReportedCost
    */
   cost?: number;
+  /**
+   * `cost` 的来源。`reported`＝供应商回报的实际扣费额，`estimated`＝本地价表估算。
+   * 为向后兼容，未填且 `cost !== undefined` 时视为 `reported`。
+   */
+  costSource?: TokenCostSource;
   /**
    * 命中/写入提示缓存的输入 token。AI SDK v7 把它放在 usage.inputTokenDetails 下，
    * 不是顶层 cachedInputTokens（那是 provider 层 LanguageModelV2Usage 的字段）。
@@ -975,7 +984,11 @@ function withProviderUsage(usage: TokenUsage, steps: readonly StepProviderMetada
   const cost = sumProviderReportedCost(steps);
   const raw = extractProviderUsageMetadata(steps);
   if (cost === undefined && raw === undefined) return usage;
-  return { ...usage, ...(cost !== undefined && { cost }), ...(raw !== undefined && { raw }) };
+  return {
+    ...usage,
+    ...(cost !== undefined && { cost, costSource: 'reported' as const }),
+    ...(raw !== undefined && { raw }),
+  };
 }
 
 function extractTrafficType(usage: TokenUsage): string | undefined {
@@ -1481,7 +1494,7 @@ export class LLM {
     const totalTokens = inputTokens + outputTokens;
     const cost = getCostFromUsage(usage, modelKey, { bedrockServiceTier });
     // 标注来源：reported=provider 实际扣费额，est=MODEL_PRICING 标价估算（可能过期/档位不符）
-    const costSource = usage.cost !== undefined ? 'reported' : 'est';
+    const costSource = usage.costSource === 'estimated' || usage.cost === undefined ? 'est' : 'reported';
     const costStr = cost !== null ? `, cost=$${cost.toFixed(6)}(${costSource})` : '';
     const fbPart = fb && fb.total > 1 ? `, attempt=${fb.attempt}/${fb.total}` : '';
     // 缓存命中此前只能从 cost 的数量级反推：同样输入量、成本差一个量级。直接报出来，
