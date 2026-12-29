@@ -67,7 +67,7 @@ jobs:
           set -o pipefail
 
           # 运行测试，捕获输出
-          bun test --coverage 2>&1 | tee test-output.log
+          bun run test:cov 2>&1 | tee test-output.log
 
           TEST_EXIT_CODE=$?
 
