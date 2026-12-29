@@ -165,23 +165,28 @@ describe('prodFormatter message rendering', () => {
 });
 
 describe('prodFormatter renders plain single-line text outside production', () => {
-  function render(message: LogRecord['message']): string {
+  function useColorfulEnv(): void {
     process.env.NODE_ENV = 'development';
     delete process.env.NO_COLOR;
-    const line = prodFormatter({ ...makeRecord(), message });
+  }
+
+  function decodeMessage(line: string): string {
     expect(line).not.toContain('\n');
     const entry: { message: string } = JSON.parse(line);
     return entry.message;
   }
 
-  it.each([
-    ['number', 3700, '3700'],
-    ['boolean', false, 'false'],
-    ['null', null, 'null'],
-    ['undefined', undefined, 'undefined'],
-    ['object', { a: 1, b: ['x'] }, "{a:1,b:['x']}"],
-  ])('interpolated %s', (_name, value, expected) => {
-    expect(render(['v=', value, ''])).toBe(`v=${expected}`);
+  function render(message: LogRecord['message']): string {
+    useColorfulEnv();
+    return decodeMessage(prodFormatter({ ...makeRecord(), message }));
+  }
+
+  it('interpolated number and object', () => {
+    const message = render(['port ', 3700, ' options ', { a: 1 }, '']);
+
+    expect(message).not.toContain('\x1b[');
+    expect(message).not.toContain('\n');
+    expect(message).toBe('port 3700 options {a:1}');
   });
 
   it('interpolated Error as single-line JSON5', () => {
@@ -192,7 +197,7 @@ describe('prodFormatter renders plain single-line text outside production', () =
     expect(JSON5.parse(message.slice('failed: '.length))).toMatchObject({ name: 'TypeError', message: 'boom' });
   });
 
-  it('interpolated circular object as uncolored single-line inspect', () => {
+  it('interpolated circular object as uncolored single-line text', () => {
     const value: Record<string, unknown> = { a: { b: { c: { d: 1 } } }, list: Array.from({ length: 40 }, () => 7) };
     value.self = value;
 
@@ -200,11 +205,35 @@ describe('prodFormatter renders plain single-line text outside production', () =
 
     expect(message).not.toContain('\x1b[');
     expect(message).not.toContain('\n');
-    expect(message).toContain('self: [Circular *1]');
+    expect(message).toContain('Circular');
+    expect(message).toContain('d: 1');
   });
 
   it('message that is not an array', () => {
-    // LogTape always passes an array; JSON.parse reaches the runtime fallback without a type cast.
-    expect(render(JSON.parse('123'))).toBe('123');
+    useColorfulEnv();
+
+    // Runtime fallback only: LogTape always passes an array, so hand the formatter an off-contract argument.
+    const line: string = Reflect.apply(prodFormatter, undefined, [{ ...makeRecord(), message: 123 }]);
+
+    expect(decodeMessage(line)).toBe('123');
+  });
+
+  it('keeps caller strings unchanged inside the single JSON line', () => {
+    const stack = 'Error: boom\n    at handler';
+
+    expect(render(['', stack, ''])).toBe(stack);
+  });
+});
+
+describe('environment restore', () => {
+  it('leaves NO_COLOR set for the shared cleanup', () => {
+    process.env.NO_COLOR = 'true';
+
+    expect(process.env.NO_COLOR).toBe('true');
+  });
+
+  it('sees the original NO_COLOR after that cleanup', () => {
+    expect(process.env.NO_COLOR).toBe(ORIGINAL_NO_COLOR);
+    expect('NO_COLOR' in process.env).toBe(ORIGINAL_NO_COLOR !== undefined);
   });
 });

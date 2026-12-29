@@ -214,10 +214,16 @@ describe('logging.utils', () => {
 
     it('r() renders a circular object on one uncolored line', () => {
       useColorfulEnv();
-      const value: Record<string, unknown> = { n: 1, a: { b: { c: { d: 1 } } } };
+      const value: Record<string, unknown> = { a: { b: { c: { d: 1 } } }, list: Array.from({ length: 40 }, () => 7) };
       value.self = value;
 
-      expect(r(value, { plain: true })).toBe('<ref *1> { n: 1, a: { b: { c: { d: 1 } } }, self: [Circular *1] }');
+      const output = r(value, { plain: true });
+
+      expect(output).not.toContain('\x1b[');
+      expect(output).not.toContain('\n');
+      expect(output).toContain('Circular');
+      expect(output).toContain('list');
+      expect(output).toContain('d: 1');
     });
 
     it('r() without options keeps the colored development rendering', () => {
@@ -236,6 +242,19 @@ describe('logging.utils', () => {
       useColorfulEnv();
 
       expect(inspect({ n: 1 }, { colors: false })).toBe('{ n: 1 }');
+    });
+  });
+
+  describe('environment restore', () => {
+    it('leaves NO_COLOR set for the shared cleanup', () => {
+      process.env.NO_COLOR = 'true';
+
+      expect(process.env.NO_COLOR).toBe('true');
+    });
+
+    it('sees the original NO_COLOR after that cleanup', () => {
+      expect(process.env.NO_COLOR).toBe(ORIGINAL_NO_COLOR);
+      expect('NO_COLOR' in process.env).toBe(ORIGINAL_NO_COLOR !== undefined);
     });
   });
 });

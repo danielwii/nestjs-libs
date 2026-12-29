@@ -24,8 +24,10 @@ export function f(strings: TemplateStringsArray, ...values: unknown[]): string {
 
 export interface RenderValueOptions {
   /**
-   * For structured log sinks: plain text, no ANSI, errors and objects as single-line JSON5 (circular structures as
-   * uncolored `util.inspect`), regardless of `NODE_ENV` / `NO_COLOR`. Defaults to `NODE_ENV === 'production'`.
+   * Render as under `NODE_ENV=production`, regardless of `NODE_ENV` / `NO_COLOR`: the renderer adds no ANSI colors and
+   * no multi-line dev `util.inspect` (top-level `Error`s and objects become single-line JSON5, circular structures an
+   * uncolored compact `util.inspect`). Caller strings pass through unchanged; an outer sink keeps its line single by
+   * `JSON.stringify`. Defaults to `NODE_ENV === 'production'`.
    */
   plain?: boolean;
 }
