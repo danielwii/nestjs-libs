@@ -142,12 +142,9 @@ describe('TaskRegistryService', () => {
       stoppedCount += 1;
     });
 
-    let releaseTask!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      releaseTask = resolve;
-    });
+    const gate = Promise.withResolvers<void>();
     const inFlight = registry.runTracked('cron:batch', async () => {
-      await gate;
+      await gate.promise;
       return 'done';
     });
 
@@ -173,7 +170,7 @@ describe('TaskRegistryService', () => {
     await registry.beforeApplicationShutdown('SIGTERM');
     expect(registry.activeTaskCount).toBe(1);
 
-    releaseTask();
+    gate.resolve();
     await expect(inFlight).resolves.toBe('done');
     expect(registry.activeTaskCount).toBe(0);
   });
