@@ -28,4 +28,4 @@ jobs:
         with:
           bun-version-file: .bun-version
       - run: bun install
-      - run: bun test ./features/llm/types/openrouter-catalog.spec.live.ts
+      - run: bun run test ./features/llm/types/openrouter-catalog.spec.live.ts
