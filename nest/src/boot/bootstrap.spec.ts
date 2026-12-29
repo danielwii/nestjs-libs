@@ -48,6 +48,7 @@ import type {
   OnModuleInit,
 } from '@nestjs/common';
 import type { CustomTransportStrategy } from '@nestjs/microservices';
+import type { EventEmitter } from 'node:events';
 
 const ORIGINAL_TOKEN = process.env.GRPC_SERVICE_TOKEN;
 const GRPC_BOOTSTRAP_OPTIONS = {
@@ -992,16 +993,16 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
   };
   let activeApp: INestApplication | undefined;
   let suiteBaselineListenerCounts = new Map<string, number>();
-  let beforeEachListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  let beforeEachListeners = new Map<string, Set<ReturnType<EventEmitter['listeners']>[number]>>();
+  // Plain EventEmitter view of `process`: its per-event overloads reject a union of event names.
+  const emitter: EventEmitter = process;
 
   beforeAll(() => {
     suiteBaselineListenerCounts = new Map(TRACKED_PROCESS_EVENTS.map((ev) => [ev, process.listenerCount(ev)]));
   });
 
   beforeEach(() => {
-    beforeEachListeners = new Map(
-      TRACKED_PROCESS_EVENTS.map((ev) => [ev, new Set(process.listeners(ev) as Array<(...args: unknown[]) => void>)]),
-    );
+    beforeEachListeners = new Map(TRACKED_PROCESS_EVENTS.map((ev) => [ev, new Set(emitter.listeners(ev))]));
   });
 
   afterEach(async () => {
@@ -1016,8 +1017,8 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
       for (const ev of TRACKED_PROCESS_EVENTS) {
         const baseline = beforeEachListeners.get(ev);
         if (!baseline) continue;
-        for (const listener of process.listeners(ev) as Array<(...args: unknown[]) => void>) {
-          if (!baseline.has(listener)) process.removeListener(ev, listener);
+        for (const listener of emitter.listeners(ev)) {
+          if (!baseline.has(listener)) emitter.removeListener(ev, listener);
         }
       }
       SysEnv.PORT = savedEnv.PORT;
@@ -1365,7 +1366,7 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
     expect(await probeTcpPort(httpPort)).toBe('connected');
     expect(counts).toEqual({ moduleInit: 1, appBootstrap: 1, moduleDestroy: 0, appShutdown: 0 });
     expect(storedGrpcPort).toBe(grpcPort);
-    expect(typeof (grpcMicroserviceRef as { close?: unknown } | undefined)?.close).toBe('function');
+    expect(grpcMicroserviceRef).toHaveProperty('close', expect.any(Function));
 
     await activeApp.close();
     activeApp = undefined;
@@ -1409,7 +1410,7 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
     expect(await probeTcpPort(httpPort)).toBe('connected');
     expect(counts).toEqual({ moduleInit: 1, appBootstrap: 1, moduleDestroy: 0, appShutdown: 0 });
     expect(storedGrpcPort).toBe(grpcPort);
-    expect(typeof (grpcMicroserviceRef as { close?: unknown } | undefined)?.close).toBe('function');
+    expect(grpcMicroserviceRef).toHaveProperty('close', expect.any(Function));
 
     const res = await fetch(`http://127.0.0.1:${httpPort}/probe-health`);
     expect(res.status).toBe(200);
