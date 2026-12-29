@@ -242,7 +242,7 @@
     "lint-staged": "^17.7.1",
     "morgan": "^1.12.1",
     "nice-grpc": "^2.2.0",
-    "oxc-parser": "^0.164.0",
+    "oxc-parser": "^0.165.1",
     "oxlint": "^1.99.0",
     "oxlint-tsgolint": "^7.1.2000",
     "prettier": "^3.10.3",
