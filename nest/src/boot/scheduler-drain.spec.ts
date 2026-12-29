@@ -9,6 +9,20 @@ import { TaskRegistryService } from '@app/nest/task/task-registry.service';
 
 import { describe, expect, it } from 'bun:test';
 
+interface CronOptions {
+  name?: string;
+  cronTime?: unknown;
+  waitForCompletion?: boolean;
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 /**
  * Minimal structural stand-in for `@nestjs/schedule`'s `SchedulerOrchestrator`
  * (exposing the same 6 public methods without importing `@nestjs/schedule`).
@@ -18,10 +32,14 @@ class FakeSchedulerOrchestrator {
   readonly crons = new Map<string, (...args: unknown[]) => unknown>();
   readonly intervals = new Map<string, (...args: unknown[]) => unknown>();
   readonly timeouts = new Map<string, (...args: unknown[]) => unknown>();
+  readonly cronOptions = new Map<string, CronOptions>();
   stopCalls = { crons: 0, intervals: 0, timeouts: 0 };
+  onCloseCronJobs: () => void = () => undefined;
 
-  addCron(methodRef: (...args: unknown[]) => unknown, options: { name?: string; cronTime?: unknown }): void {
-    this.crons.set(options.name ?? String(options.cronTime), methodRef);
+  addCron(methodRef: (...args: unknown[]) => unknown, options: CronOptions): void {
+    const key = options.name ?? String(options.cronTime);
+    this.crons.set(key, methodRef);
+    this.cronOptions.set(key, options);
   }
 
   addInterval(methodRef: (...args: unknown[]) => unknown, timeout: number, name?: string): void {
@@ -35,6 +53,7 @@ class FakeSchedulerOrchestrator {
   closeCronJobs(): void {
     this.stopCalls.crons += 1;
     this.crons.clear();
+    this.onCloseCronJobs();
   }
 
   clearIntervals(): void {
@@ -99,8 +118,13 @@ describe('createSchedulerShutdownDecorator', () => {
     expect(taskRegistry.activeTaskNames).toEqual(['cron:scan-resume']);
 
     // Direct app.close() -> beforeApplicationShutdown drains tracked cron BEFORE onApplicationShutdown closes resources
+    const stopRequested = deferred();
+    orchestrator.onCloseCronJobs = stopRequested.resolve;
     const closePromise = app.close();
-    setTimeout(() => releaseJob(), 30);
+    await stopRequested.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(events).toEqual(['cron:start']);
+    releaseJob();
 
     await closePromise;
     await inFlight;
@@ -126,10 +150,11 @@ describe('createSchedulerShutdownDecorator', () => {
     decorate(orchestrator);
     decorate(taskRegistry);
 
+    const intervalGate = deferred();
     let intervalDone = false;
     orchestrator.addInterval(
       async () => {
-        await Bun.sleep(25);
+        await intervalGate.promise;
         intervalDone = true;
       },
       1000,
@@ -138,25 +163,52 @@ describe('createSchedulerShutdownDecorator', () => {
 
     orchestrator.addTimeout(() => 'sync-value', 50, 'once');
 
+    const timeoutGate = deferred();
+    orchestrator.addTimeout(() => timeoutGate.promise, 50, 'slow');
+
     orchestrator.addCron(
       async () => {
         throw new Error('job-boom');
       },
-      { name: 'failing-cron', cronTime: '* * * * *' },
+      { name: 'failing-cron', cronTime: '* * * * *', waitForCompletion: false },
     );
+
+    // Cron options reach the scheduler untouched, so each job keeps its own overlap policy
+    orchestrator.addCron(() => undefined, { name: 'plain-cron', cronTime: '* * * * *' });
+    expect(orchestrator.cronOptions.get('failing-cron')).toStrictEqual({
+      name: 'failing-cron',
+      cronTime: '* * * * *',
+      waitForCompletion: false,
+    });
+    expect(orchestrator.cronOptions.get('plain-cron')).toStrictEqual({ name: 'plain-cron', cronTime: '* * * * *' });
 
     // Sync return preserved without leaking into activeTaskCount
     expect(orchestrator.timeouts.get('once')!()).toBe('sync-value');
     expect(taskRegistry.activeTaskCount).toBe(0);
 
+    // An async timeout stays in flight until it settles
+    const slowTimeout = orchestrator.timeouts.get('slow')!();
+    expect(taskRegistry.activeTaskNames).toEqual(['timeout:slow']);
+    timeoutGate.resolve();
+    await slowTimeout;
+    expect(taskRegistry.activeTaskCount).toBe(0);
+
     // Rejection propagated unmodified while cleaning up activeTaskCount
-    await expect(orchestrator.crons.get('failing-cron')!() as Promise<unknown>).rejects.toThrow('job-boom');
+    await expect(Promise.resolve(orchestrator.crons.get('failing-cron')!())).rejects.toThrow('job-boom');
     expect(taskRegistry.activeTaskCount).toBe(0);
 
     // Async interval tracked and drained cleanly
     const running = orchestrator.intervals.get('poller')!();
     expect(taskRegistry.activeTaskCount).toBe(1);
-    const drainResult = await taskRegistry.drain(2000, 'SIGTERM');
+    let drainSettled = false;
+    const draining = taskRegistry.drain(2000, 'SIGTERM').then((result) => {
+      drainSettled = true;
+      return result;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(drainSettled).toBe(false);
+    intervalGate.resolve();
+    const drainResult = await draining;
     await running;
 
     expect(intervalDone).toBe(true);

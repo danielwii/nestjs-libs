@@ -6,6 +6,8 @@ import { captureFatalException } from '@app/nest/sentry/sentry-runtime';
 import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage } from '@app/utils/error';
 
+import { isPromise } from 'radash';
+
 import type { BeforeApplicationShutdown } from '@nestjs/common';
 
 // ==================== Types ====================
@@ -45,14 +47,6 @@ interface RegisteredStopHandler {
 // ==================== Service ====================
 
 const DEFAULT_TIMEOUT_MS = 60_000;
-
-function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
-  return (
-    value !== null &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as { then?: unknown }).then === 'function'
-  );
-}
 
 /**
  * 任务注册表 — 追踪运行中的后台/定时任务，提供超时控制、停接新任务和 graceful drain
@@ -153,7 +147,7 @@ export class TaskRegistryService implements BeforeApplicationShutdown {
     }
 
     const result = fn();
-    if (!isPromiseLike<T>(result)) {
+    if (!isPromise(result)) {
       return result;
     }
 

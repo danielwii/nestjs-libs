@@ -12,11 +12,12 @@ import { getErrorMessage } from '@app/utils/error';
 
 import os from 'node:os';
 
+import type { BootstrapMode } from '@app/nest/boot/bootstrap';
 import type { INestApplication } from '@nestjs/common';
 
 export interface RunAppOptions {
   /** 进程启动模式：scheduler 模式无外部 LB 流量，跳过 Phase 2 DRAIN_DELAY_MS */
-  mode?: 'api' | 'grpc' | 'scheduler';
+  mode?: BootstrapMode;
 }
 
 /** 提取 unhandledRejection 的完整信息（含类型、stack、cause）用于日志 */
@@ -166,7 +167,7 @@ export const runApp = <App extends INestApplication>(app: App, options?: RunAppO
     if (taskRegistry) {
       try {
         await taskRegistry.stopAccepting(signal);
-        logger.info`(${os.hostname}) [${signal}] Phase 1: background task triggers stopped (inFlight=${taskRegistry.activeTaskCount}) at +${elapsed()}`;
+        logger.info`(${os.hostname}) [${signal}] Phase 1: background task stop handlers executed (inFlight=${taskRegistry.activeTaskCount}) at +${elapsed()}`;
       } catch (e) {
         logger.warning`(${os.hostname}) [${signal}] Phase 1: stopAccepting failed: ${getErrorMessage(e)}`;
       }
@@ -293,7 +294,7 @@ export const runApp = <App extends INestApplication>(app: App, options?: RunAppO
 
     await Promise.race([Promise.all([httpDrainPromise, grpcDrainPromise, tasksDrainPromise]), timeoutPromise]);
     clearTimeout(phase3Timer);
-    logger.info`(${os.hostname}) [${signal}] Phase 3: servers and tasks stopped at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained} tasksDrained=${tasksDrained}${remainingTasks.length > 0 ? ` remainingTasks=[${remainingTasks.join(', ')}]` : ''}`;
+    logger.info`(${os.hostname}) [${signal}] Phase 3: ${remainingTasks.length > 0 ? 'background tasks NOT drained' : 'background tasks drained'} at +${elapsed()} httpDrained=${httpDrained} grpcDrained=${grpcDrained} tasksDrained=${tasksDrained}${remainingTasks.length > 0 ? ` remainingTasks=[${remainingTasks.join(', ')}]` : ''}`;
 
     // --- Phase 4: 销毁依赖 ---
     logger.info`(${os.hostname}) [${signal}] Phase 4: app.close() at +${elapsed()}`;

@@ -165,12 +165,13 @@ describe('TaskRegistryService', () => {
     expect(registry.runTracked('cron:after-stop', async () => 'nope')).toBeUndefined();
 
     // drain 超时返回 remaining，且随后的 beforeApplicationShutdown 复用结果不二次等待
-    const firstDrain = await registry.drain(40, 'SIGTERM');
-    expect(firstDrain).toEqual({ drained: false, remaining: ['cron:batch'] });
+    const firstDrain = registry.drain(40, 'SIGTERM');
+    await expect(firstDrain).resolves.toEqual({ drained: false, remaining: ['cron:batch'] });
 
-    const beforeStart = Date.now();
+    // 复用同一次 drain：不启动新的等待，任务仍被挂住时 shutdown 钩子直接返回
+    expect(registry.drain(60_000, 'SIGTERM')).toBe(firstDrain);
     await registry.beforeApplicationShutdown('SIGTERM');
-    expect(Date.now() - beforeStart).toBeLessThan(30);
+    expect(registry.activeTaskCount).toBe(1);
 
     releaseTask();
     await expect(inFlight).resolves.toBe('done');

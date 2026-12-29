@@ -9,6 +9,12 @@ import { afterEach, describe, expect, it } from 'bun:test';
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const PRELOAD_PATH = path.join(REPO_ROOT, 'instrument.ts');
 
+/** The event list a child script prints on exit; the whole output when it printed none, so a failure shows why. */
+function orderOf(stdout: string): unknown {
+  const line = stdout.split('\n').find((l) => l.startsWith('__ORDER__'));
+  return line === undefined ? stdout : JSON.parse(line.slice('__ORDER__'.length));
+}
+
 describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-003 S2 · T10)', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -304,15 +310,17 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
 
   it('T11: runApp stops background triggers at Phase 1, skips DRAIN_DELAY_MS in scheduler mode, and drains TaskRegistryService in Phase 3 before app.close()', async () => {
     const receiver = startReceiver();
+    // Every step is released by the previous one, so the order does not depend on timing.
     const script = `
       import { SysEnv } from './env/src';
       import { runApp } from './nest/src/boot/lifecycle';
       import { TaskRegistryService } from './nest/src/task/task-registry.service';
 
-      SysEnv.DRAIN_DELAY_MS = 15_000;
-      SysEnv.IN_FLIGHT_TIMEOUT_MS = 2_000;
-
       const events = [];
+      // lifecycle reads DRAIN_DELAY_MS only when it is about to run Phase 2.
+      Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 0; } });
+      SysEnv.IN_FLIGHT_TIMEOUT_MS = 5_000;
+
       const taskRegistry = new TaskRegistryService();
       taskRegistry.registerStopHandler('cron-timers', () => {
         events.push('phase1:stop-timers');
@@ -326,17 +334,35 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
         events.push('job:end');
       });
 
+      let closeEntered = false;
+      const keepAlive = setInterval(() => {}, 1_000);
+
       runApp(
         {
           get: (token) => {
             if (token === TaskRegistryService) return taskRegistry;
             throw new Error('not-registered');
           },
-          getHttpServer: () => ({
-            close: (cb) => cb?.(),
-            on: (ev, fn) => { if (ev === 'close') setTimeout(fn, 5); },
-          }),
+          getHttpServer: () => {
+            events.push('phase3:start');
+            return {
+              close: (cb) => cb?.(),
+              on: (ev, drained) => {
+                if (ev !== 'close') return;
+                // Drain HTTP first, then look at app.close() while the job is still held.
+                setImmediate(() => {
+                  events.push('http:drained');
+                  drained();
+                  setImmediate(() => {
+                    events.push(closeEntered ? 'app.close:entered-early' : 'app.close:waiting');
+                    releaseJob();
+                  });
+                });
+              },
+            };
+          },
           close: async () => {
+            closeEntered = true;
             events.push('phase4:app.close(active=' + taskRegistry.activeTaskCount + ')');
             await taskRegistry.beforeApplicationShutdown('SIGTERM');
           },
@@ -344,22 +370,79 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
         { mode: 'scheduler' },
       );
 
-      const t0 = Date.now();
-      setTimeout(() => process.kill(process.pid, 'SIGTERM'), 15);
-      setTimeout(() => releaseJob(), 75);
       process.on('exit', () => {
+        clearInterval(keepAlive);
         void inFlight;
-        console.log('__ORDER__' + JSON.stringify({ events, elapsedMs: Date.now() - t0 }));
+        console.log('__ORDER__' + JSON.stringify(events));
       });
+      process.kill(process.pid, 'SIGTERM');
     `;
 
     const res = await runPreloadedScript(script, receiver.dsn);
     expect(res.exitCode).toBe(0);
-    const line = res.stdout.split('\n').find((l) => l.startsWith('__ORDER__'));
-    expect(line).toBeDefined();
-    const parsed = JSON.parse(line!.slice('__ORDER__'.length)) as { events: string[]; elapsedMs: number };
-    expect(parsed.events).toEqual(['job:start', 'phase1:stop-timers', 'job:end', 'phase4:app.close(active=0)']);
-    // Scheduler mode skipped the 15s DRAIN_DELAY_MS
-    expect(parsed.elapsedMs).toBeLessThan(3_000);
+    expect(orderOf(res.stdout)).toEqual([
+      'job:start',
+      'phase1:stop-timers',
+      'phase3:start',
+      'http:drained',
+      'app.close:waiting',
+      'job:end',
+      'phase4:app.close(active=0)',
+    ]);
   }, 20_000);
+
+  it('T12: bootstrap() tracks scheduled callbacks and tells runApp the scheduler mode', async () => {
+    const receiver = startReceiver();
+    const script = `
+      import 'reflect-metadata';
+      import { Injectable, Module } from '@nestjs/common';
+      import { SysEnv } from './env/src';
+      import { bootstrap } from './nest/src/boot/bootstrap';
+      import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+      const events = [];
+      SysEnv.PORT = 0;
+      Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 0; } });
+
+      let releaseJob;
+      const gate = new Promise((r) => { releaseJob = r; });
+
+      // Mirrors the public methods of @nestjs/schedule's SchedulerOrchestrator; nothing here installs the decorator.
+      class Orchestrator {
+        jobs = new Map();
+        addCron(methodRef, options) { this.jobs.set(options.name, methodRef); }
+        addInterval() {}
+        addTimeout() {}
+        closeCronJobs() {
+          events.push('phase1:stop-crons');
+          setImmediate(releaseJob);
+        }
+        clearIntervals() {}
+        clearTimeouts() {}
+      }
+      Injectable()(Orchestrator);
+      class Resource {
+        onApplicationShutdown() { events.push('resource:closed'); }
+      }
+      Injectable()(Resource);
+      class AppModule {}
+      Module({ providers: [Orchestrator, Resource] })(AppModule);
+
+      const app = await bootstrap(AppModule, undefined, { mode: 'scheduler', validation: 'standard-schema' });
+      const orchestrator = app.get(Orchestrator);
+      orchestrator.addCron(async () => {
+        await gate;
+        events.push('job:end');
+      }, { name: 'sync' });
+      void orchestrator.jobs.get('sync')();
+      events.push('tracked=' + app.get(TaskRegistryService).activeTaskNames.join(','));
+
+      process.on('exit', () => console.log('__ORDER__' + JSON.stringify(events)));
+      process.kill(process.pid, 'SIGTERM');
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    expect(orderOf(res.stdout)).toEqual(['tracked=cron:sync', 'phase1:stop-crons', 'job:end', 'resource:closed']);
+  }, 30_000);
 });
