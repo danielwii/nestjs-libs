@@ -8,7 +8,9 @@ import {
   findUnregisteredModel,
   getModel,
   getModelId,
+  getOpenRouterRoutingProfile,
   parseModelSpec,
+  registerOpenRouterRoutingProfile,
   resolveThinkingForModel,
 } from '../types/model.types';
 
@@ -17,27 +19,16 @@ import type {
   LLMModelSpec,
   OpenRouterModelOptions,
   OpenRouterProviderRouting,
+  OpenRouterRoutingProfile,
 } from '../types/model.types';
 
 // Same shape as the AI SDK's JSONObject, written here so that this file does not need the package even for types
 type JSONValue = null | string | number | boolean | JSONObject | JSONValue[];
 type JSONObject = { [key: string]: JSONValue | undefined };
 
-export type OpenRouterRoutingProfile = { kind: 'auto' } | { kind: 'provider'; provider: OpenRouterProviderRouting };
-
-const openRouterRoutingProfiles = new Map<string, OpenRouterRoutingProfile>([
-  ['auto', { kind: 'auto' }],
-  ['latency', { kind: 'provider', provider: { sort: 'latency' } }],
-  ['bedrock', { kind: 'provider', provider: { only: ['amazon-bedrock'], allowFallbacks: false } }],
-]);
-
-export function registerOpenRouterRoutingProfile(name: string, profile: OpenRouterRoutingProfile): void {
-  openRouterRoutingProfiles.set(name, profile);
-}
-
-export function getOpenRouterRoutingProfile(name: string): OpenRouterRoutingProfile | undefined {
-  return openRouterRoutingProfiles.get(name);
-}
+// The registry lives with the spec parser, which has to know which profile names exist
+export { getOpenRouterRoutingProfile, registerOpenRouterRoutingProfile };
+export type { OpenRouterRoutingProfile };
 
 export function mergeOpenRouterProviderRouting(
   ...routings: Array<OpenRouterProviderRouting | undefined>
@@ -119,7 +110,7 @@ export interface OpenRouterRequest {
   model: string;
   /** The primary model and its fallbacks, in order; absent without a fallback. */
   models?: string[];
-  reasoning: { effort: 'none' | 'low' | 'medium' | 'high' };
+  reasoning: { effort: 'none' | 'minimal' | 'low' | 'medium' | 'high' };
   provider: Record<string, unknown>;
 }
 
@@ -149,7 +140,11 @@ export function buildOpenRouterRequest(spec: string): OpenRouterRequest {
   const effort = resolveThinkingForModel(key, thinking ?? 'none').thinking;
   // One request carries one reasoning setting, so a fallback that rejects it would never answer
   const unusable = fallbackModels.find((k) => resolveThinkingForModel(k, effort).thinking !== effort);
-  if (unusable) throw new Error(`Fallback "${unusable}" in "${spec}" does not accept reason=${effort}`);
+  if (unusable) {
+    throw new Error(
+      `Fallback "${unusable}" in "${spec}" does not accept reason=${effort}; specify reason=low explicitly`,
+    );
+  }
   return applyOpenRouterDeny({
     model: getModelId(key),
     ...(fallbackModels.length > 0 ? { models: keys.map((candidate) => getModelId(candidate)) } : {}),

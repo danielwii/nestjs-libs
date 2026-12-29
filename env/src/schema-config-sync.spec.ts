@@ -11,75 +11,12 @@ import {
   DatabaseField,
   getDatabaseFieldSpec,
 } from './configure';
+import { row, store } from './sys-app-setting.fixture';
 
 import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { z } from 'zod';
 
 import type { ISysAppSettingClient, ISysAppSettingRecord } from './configure';
-
-function row(key: string, value: string | null, patch: Partial<ISysAppSettingRecord> = {}): ISysAppSettingRecord {
-  return { key, scope: 'sample-app', value, defaultValue: null, format: 'number', createdBy: 'sample-app', ...patch };
-}
-
-/** Stateful port fixture: assertions observe rows and published config, not the coordinator's private plan. */
-function store(initial: ISysAppSettingRecord[] = []) {
-  const rows = structuredClone(initial);
-  const writes: string[] = [];
-  const client: ISysAppSettingClient = {
-    sysAppSetting: {
-      findMany: mock(async (args) =>
-        structuredClone(rows.filter((r) => !args?.where?.scope || args.where.scope.in.includes(r.scope))),
-      ),
-      updateMany: mock(async ({ where, data }) => {
-        writes.push('updateMany');
-        const matched = rows.filter(
-          (r) =>
-            where.key.in.includes(r.key) &&
-            (where.scope === undefined || r.scope === where.scope) &&
-            (where.createdBy === undefined || r.createdBy === where.createdBy),
-        );
-        for (const record of matched) Object.assign(record, data);
-        return { count: matched.length };
-      }),
-      createMany: mock(async ({ data, skipDuplicates }) => {
-        writes.push('createMany');
-        let count = 0;
-        for (const item of data) {
-          if (rows.some((r) => r.scope === item.scope && r.key === item.key)) {
-            if (skipDuplicates) continue;
-            throw new Error('Duplicate setting');
-          }
-          rows.push({ ...item, value: null });
-          count++;
-        }
-        return { count };
-      }),
-      findUnique: mock(async ({ where }) =>
-        structuredClone(rows.find((r) => r.scope === where.scope_key.scope && r.key === where.scope_key.key) ?? null),
-      ),
-      create: mock(async ({ data }) => {
-        writes.push('create');
-        if (rows.some((r) => r.scope === data.scope && r.key === data.key)) throw new Error('Duplicate setting');
-        const record = { ...data };
-        rows.push(record);
-        return structuredClone(record);
-      }),
-      update: mock(async ({ where, data }) => {
-        writes.push('update');
-        const record = rows.find(
-          (r) =>
-            r.scope === where.scope_key.scope &&
-            r.key === where.scope_key.key &&
-            (where.createdBy === undefined || r.createdBy === where.createdBy),
-        );
-        if (!record) throw new Error('Setting not found');
-        Object.assign(record, data);
-        return structuredClone(record);
-      }),
-    },
-  };
-  return { rows, writes, client };
-}
 
 const schema = z.object({
   SAMPLE_LIMIT: asDatabaseField(coerceNumber(z.number().int().min(0).max(10).default(4)), {
@@ -215,7 +152,11 @@ describe('schema configuration sync', () => {
     const before = structuredClone(config.vars);
     const result = await config.sync(db.client);
     expect(result.isErr()).toBe(true);
-    expect(result._unsafeUnwrapErr()).toBeInstanceOf(Oops.Block);
+    const err = result._unsafeUnwrapErr();
+    expect(err).toBeInstanceOf(Oops.Panic);
+    expect(err.httpStatus).toBe(500);
+    expect(err.getCombinedCode()).toBe('0x0402GN11');
+    expect(err.userMessage).toBe('服务配置异常，请联系管理员');
     expect(db.writes).toEqual([]);
     expect(config.vars).toEqual(before);
     expect(db.rows.find((r) => r.key === 'OLD_FIELD')?.deprecatedAt).toBeUndefined();
@@ -225,7 +166,10 @@ describe('schema configuration sync', () => {
     test(`rejects invalid stored boolean ${bad} without publishing a valid sibling`, async () => {
       const config = configured();
       const db = store([row('SAMPLE_LIMIT', '0'), row('SAMPLE_ENABLED', bad, { format: 'boolean' })]);
-      expect((await config.sync(db.client)).isErr()).toBe(true);
+      const res = await config.sync(db.client);
+      expect(res.isErr()).toBe(true);
+      expect(res._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(res._unsafeUnwrapErr().getCombinedCode()).toBe('0x0402GN11');
       expect(config.vars.SAMPLE_LIMIT).toBe(4);
       expect(config.vars.SAMPLE_ENABLED).toBe(true);
       expect(db.writes).toEqual([]);
@@ -236,7 +180,10 @@ describe('schema configuration sync', () => {
     const config = configured();
     for (const format of ['json', 'unknown-format']) {
       const db = store([row('SAMPLE_LIMIT', null, { format })]);
-      expect((await config.sync(db.client)).isErr()).toBe(true);
+      const res = await config.sync(db.client);
+      expect(res.isErr()).toBe(true);
+      expect(res._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(res._unsafeUnwrapErr().getCombinedCode()).toBe('0x0402GN11');
       expect(db.writes).toEqual([]);
     }
   });

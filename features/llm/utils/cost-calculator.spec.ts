@@ -292,3 +292,40 @@ describe('getCostFromUsage DeepSeek V4.1 Flash 1017 (:nitro)', () => {
     ).toBe(0.42);
   });
 });
+
+describe('getCostFromUsage: Claude Sonnet 5.6 on Bedrock, with cache pricing', () => {
+  const key = 'bedrock:claude-sonnet-5.6';
+  // inputTokens is the total the Bedrock adapter reports: noCache + cacheRead + cacheWrite
+  const cached = {
+    inputTokens: 1_000_000,
+    outputTokens: 0,
+    inputTokenDetails: { noCacheTokens: 500_000, cacheReadTokens: 300_000, cacheWriteTokens: 200_000 },
+  };
+  const cachedInputCost = 0.5 * 2.2 + 0.3 * 0.11 + 0.2 * 2.75;
+
+  it('prices uncached input and output', () => {
+    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, key)).toBeCloseTo(2.2, 10);
+    expect(getCostFromUsage({ inputTokens: 0, outputTokens: 1_000_000 }, key)).toBeCloseTo(11, 10);
+  });
+
+  it.each([
+    [undefined, 1],
+    ['flex', 0.5],
+    ['priority', 1.75],
+  ] as const)('prices cache reads and writes separately (service tier %s)', (bedrockServiceTier, multiplier) => {
+    expect(getCostFromUsage(cached, key, { bedrockServiceTier })).toBeCloseTo(cachedInputCost * multiplier, 10);
+  });
+
+  it('never bills more cached tokens than the input total', () => {
+    const usage = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: 80_000, cacheWriteTokens: 80_000 } };
+    expect(getCostFromUsage(usage, key)).toBeCloseTo(0.08 * 0.11 + 0.02 * 2.75, 10);
+    const readOnly = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: 150_000 } };
+    expect(getCostFromUsage(readOnly, key)).toBeCloseTo(0.1 * 0.11, 10);
+    const negative = { inputTokens: 100_000, inputTokenDetails: { cacheReadTokens: -5, cacheWriteTokens: -5 } };
+    expect(getCostFromUsage(negative, key)).toBeCloseTo(0.22, 10);
+  });
+
+  it('leaves a model without cache prices at the input rate', () => {
+    expect(getCostFromUsage(cached, 'bedrock:claude-sonnet-4.5')).toBe(3);
+  });
+});

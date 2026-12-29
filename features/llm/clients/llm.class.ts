@@ -73,6 +73,7 @@ import { disableThinkingOptions, reasoningEffortOptions } from './options.helper
 import { createFallbackStreamModel, normalizeAbortReason } from './stream-fallback';
 import { createStreamLifecycle } from './stream-lifecycle';
 import { DEFAULT_LLM_TELEMETRY as DEFAULT_TELEMETRY } from './telemetry-policy';
+import { describeUnparseableOutputShape, formatUnparseableOutputShape } from './unparseable-output-shape';
 
 import * as Sentry from '@sentry/bun';
 import {
@@ -163,14 +164,18 @@ const MODELS_NEEDING_EXTRACT_JSON = new Set<LLMModelKey>(['openrouter:kimi-k2.5'
  * Thinking 强度
  *
  * - none: 关闭推理（默认，适合结构化输出）
+ * - minimal: 最低限度推理（不支持的模型提高到该模型默认强度）
  * - low: 轻度推理
  * - medium: 中度推理
  * - high: 深度推理
  */
-export type ThinkingEffort = 'none' | 'low' | 'medium' | 'high';
+export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 
 /** 消息格式：支持纯文本和多模态内容（音频、图片等） */
 export type Message = ModelMessage;
+
+/** `TokenUsage.cost` 的来源：`reported`＝供应商回报的实际扣费额；`estimated`＝本地价表估算。 */
+export type TokenCostSource = 'reported' | 'estimated';
 
 /** Token 使用量 */
 export interface TokenUsage {
@@ -185,10 +190,16 @@ export interface TokenUsage {
    */
   raw?: unknown;
   /**
-   * Provider 报告的权威成本（USD）。存在时优先于 MODEL_PRICING 估算。
+   * 费用（USD），来源由 `costSource` 区分；未填 `costSource` 时视为供应商实报。
+   * 存在时 getCostFromUsage 直接采用，不再按 MODEL_PRICING 重算。
    * @see sumProviderReportedCost
    */
   cost?: number;
+  /**
+   * `cost` 的来源。`reported`＝供应商回报的实际扣费额，`estimated`＝本地价表估算。
+   * 为向后兼容，未填且 `cost !== undefined` 时视为 `reported`。
+   */
+  costSource?: TokenCostSource;
   /**
    * 命中/写入提示缓存的输入 token。AI SDK v7 把它放在 usage.inputTokenDetails 下，
    * 不是顶层 cachedInputTokens（那是 provider 层 LanguageModelV2Usage 的字段）。
@@ -450,7 +461,7 @@ function resolveSpec(
   // Per-key policy may conservatively map none to a non-none effort.
   const { thinking, paramFallbackApplied } = resolveThinkingForModel(parsed.key, requestedThinking);
   if (paramFallbackApplied) {
-    specLogger.warning`[resolveSpec] ${parsed.key} maps thinking=none to thinking=${thinking} by registry policy`;
+    specLogger.warning`[resolveSpec] ${parsed.key} maps thinking=${requestedThinking} to thinking=${thinking} by registry policy`;
   }
   const maxRetries = callerMaxRetries ?? parsed.maxRetries ?? SysEnv.AI_LLM_MAX_RETRIES;
   const timeout = callerTimeout ?? parsed.timeout ?? SysEnv.AI_LLM_TIMEOUT_MS;
@@ -696,6 +707,9 @@ interface ResolveAIOptionsContext {
   modelIdSuffix?: string;
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
+  bedrock?: BedrockModelOptions;
+  /** Attempt-level providerOptions carried into prepareStep so AI SDK never deep-merges stale keys across steps. */
+  defaultProviderOptions?: ProviderOptionsSurface;
   extractJson?: boolean;
   initialInstructions: CompiledInstructions;
   /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. `named`: the step named it itself. */
@@ -722,7 +736,9 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
           `per-turn-now instructions at ${context.id}:prepareStep require a <now tag in messages`,
         );
       }
-      return undefined;
+      return context.defaultProviderOptions !== undefined
+        ? { providerOptions: context.defaultProviderOptions }
+        : undefined;
     }
 
     const unsafe = result as Record<string, unknown>;
@@ -751,7 +767,9 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     }
 
     if (!llm) {
-      return safe;
+      return context.defaultProviderOptions !== undefined
+        ? { ...safe, providerOptions: context.defaultProviderOptions }
+        : safe;
     }
 
     const llmOptions = llm as LLMPrepareStepOptions;
@@ -774,18 +792,13 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
       llmOptions.model ? stepSpec.openrouter : context.openrouter,
       llmOptions.openrouter,
     );
+    const stepBedrock = llmOptions.model ? stepSpec.bedrock : (context.bedrock ?? stepSpec.bedrock);
     return {
       ...safe,
       model: createLanguageModelForCall(stepSpec.key, targetModelIdSuffix, {
         extractJson: context.extractJson,
       }),
-      providerOptions: buildProviderOptions(
-        provider,
-        stepSpec.thinking,
-        stepSpec.key,
-        stepOpenRouter,
-        stepSpec.bedrock,
-      ),
+      providerOptions: buildProviderOptions(provider, stepSpec.thinking, stepSpec.key, stepOpenRouter, stepBedrock),
     };
   };
 }
@@ -971,7 +984,11 @@ function withProviderUsage(usage: TokenUsage, steps: readonly StepProviderMetada
   const cost = sumProviderReportedCost(steps);
   const raw = extractProviderUsageMetadata(steps);
   if (cost === undefined && raw === undefined) return usage;
-  return { ...usage, ...(cost !== undefined && { cost }), ...(raw !== undefined && { raw }) };
+  return {
+    ...usage,
+    ...(cost !== undefined && { cost, costSource: 'reported' as const }),
+    ...(raw !== undefined && { raw }),
+  };
 }
 
 function extractTrafficType(usage: TokenUsage): string | undefined {
@@ -1477,7 +1494,7 @@ export class LLM {
     const totalTokens = inputTokens + outputTokens;
     const cost = getCostFromUsage(usage, modelKey, { bedrockServiceTier });
     // 标注来源：reported=provider 实际扣费额，est=MODEL_PRICING 标价估算（可能过期/档位不符）
-    const costSource = usage.cost !== undefined ? 'reported' : 'est';
+    const costSource = usage.costSource === 'estimated' || usage.cost === undefined ? 'est' : 'reported';
     const costStr = cost !== null ? `, cost=$${cost.toFixed(6)}(${costSource})` : '';
     const fbPart = fb && fb.total > 1 ? `, attempt=${fb.attempt}/${fb.total}` : '';
     // 缓存命中此前只能从 cost 的数量级反推：同样输入量、成本差一个量级。直接报出来，
@@ -1531,8 +1548,9 @@ export class LLM {
     const noObjectError = findNoObjectGeneratedError(error);
     if (noObjectError) {
       const rawTextLength = noObjectError.text !== undefined ? String(noObjectError.text.length) : '-1';
+      const shapePart = formatUnparseableOutputShape(describeUnparseableOutputShape(noObjectError));
       LLM.logger
-        .warn`[LLM:no-object] id=${id}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}`;
+        .warn`[LLM:no-object] id=${id}, model=${modelKey}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}${shapePart}`;
     }
 
     const sentryProjection = projectLlmDiagnosticsForSentry({ id, method, model: modelKey }, diagnostics);
@@ -1626,6 +1644,15 @@ export class LLM {
       LLM.logInputSummary(id, schema, messages, resolvedInstructions);
       LLM.captureRequest(id, 'generateObject', modelKey, schema, messages, resolvedInstructions);
 
+      const languageModel = createLanguageModel(modelKey);
+      const provider = getProvider(modelKey);
+      const providerOptions = buildProviderOptions(
+        provider,
+        effectiveThinking,
+        modelKey,
+        openrouterOptions,
+        spec.bedrock,
+      );
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
         {
@@ -1638,17 +1665,10 @@ export class LLM {
           },
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
+          bedrock: spec.bedrock,
+          defaultProviderOptions: providerOptions,
           initialInstructions: instructions,
         },
-      );
-      const languageModel = createLanguageModel(modelKey);
-      const provider = getProvider(modelKey);
-      const providerOptions = buildProviderOptions(
-        provider,
-        effectiveThinking,
-        modelKey,
-        openrouterOptions,
-        spec.bedrock,
       );
       const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
       const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
@@ -1686,7 +1706,8 @@ export class LLM {
           instructions: cachedInstructions(modelKey, resolvedInstructions),
           prompt: undefined,
           messages,
-          providerOptions,
+          // Omit top-level providerOptions when prepareStep is present so AI SDK does not deep-merge stale keys across steps.
+          providerOptions: aiOptions?.prepareStep ? undefined : providerOptions,
           headers,
           ...(temperature !== undefined ? { temperature } : {}),
           ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
@@ -1914,6 +1935,15 @@ export class LLM {
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(id, 'generateText', modelKey, effectiveThinking, fb, spec.vertex?.tier, spec.vertex?.requestType);
 
+      const languageModel = createLanguageModelForCall(modelKey, modelIdSuffix);
+      const provider = getProvider(modelKey);
+      const providerOptions = buildProviderOptions(
+        provider,
+        effectiveThinking,
+        modelKey,
+        openrouterOptions,
+        spec.bedrock,
+      );
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
         {
@@ -1927,17 +1957,10 @@ export class LLM {
           modelIdSuffix,
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
+          bedrock: spec.bedrock,
+          defaultProviderOptions: providerOptions,
           initialInstructions: instructions,
         },
-      );
-      const languageModel = createLanguageModelForCall(modelKey, modelIdSuffix);
-      const provider = getProvider(modelKey);
-      const providerOptions = buildProviderOptions(
-        provider,
-        effectiveThinking,
-        modelKey,
-        openrouterOptions,
-        spec.bedrock,
       );
       const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
       const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
@@ -1974,7 +1997,7 @@ export class LLM {
           instructions: cachedInstructions(modelKey, resolvedInstructions),
           prompt: undefined,
           messages,
-          providerOptions,
+          providerOptions: aiOptions?.prepareStep ? undefined : providerOptions,
           headers,
           ...(temperature !== undefined ? { temperature } : {}),
           ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
@@ -2071,18 +2094,22 @@ export class LLM {
     const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
+    const { key: modelKey } = spec;
+    const provider = getProvider(modelKey);
+    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(ai, {
       id,
       method: 'streamObject',
-      modelSpec,
+      modelSpec: modelKey,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
+      bedrock: spec.bedrock,
+      defaultProviderOptions: providerOptions,
       extractJson: true,
       initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
-    const { key: modelKey } = spec;
     const streamSetup = createStreamingFallbackSetup({
       id,
       method: 'streamObject',
@@ -2105,8 +2132,6 @@ export class LLM {
 
     const model = streamSetup.model;
 
-    const provider = getProvider(modelKey);
-    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
 
@@ -2186,7 +2211,7 @@ export class LLM {
       instructions: cachedInstructions(modelKey, resolvedInstructions),
       prompt: undefined,
       messages,
-      providerOptions,
+      providerOptions: aiOptions?.prepareStep ? undefined : providerOptions,
       headers,
       ...(temperature !== undefined ? { temperature } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
@@ -2263,6 +2288,9 @@ export class LLM {
     const resolvedInstructions = resolveInstructionsText(instructions, messages, id);
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
+    const { key: modelKey } = spec;
+    const provider = getProvider(modelKey);
+    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const aiOptions = resolveLLMAIOptions<
       TOOLS,
       RUNTIME_CONTEXT,
@@ -2270,14 +2298,15 @@ export class LLM {
     >(ai, {
       id,
       method: 'streamText',
-      modelSpec,
+      modelSpec: modelKey,
       thinking: spec.thinking,
       openrouter: openrouterOptions,
+      bedrock: spec.bedrock,
+      defaultProviderOptions: providerOptions,
       initialInstructions: instructions,
     });
     const telemetry: TelemetryOptions<RUNTIME_CONTEXT, TOOLS> =
       callerTelemetry ?? aiOptions?.telemetry ?? DEFAULT_TELEMETRY;
-    const { key: modelKey } = spec;
     const streamSetup = createStreamingFallbackSetup({
       id,
       method: 'streamText',
@@ -2296,8 +2325,6 @@ export class LLM {
     );
 
     const languageModel = streamSetup.model;
-    const provider = getProvider(modelKey);
-    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(aiOptions?.headers, tierHeaders);
 
@@ -2379,7 +2406,7 @@ export class LLM {
       instructions: cachedInstructions(modelKey, resolvedInstructions),
       prompt: undefined,
       messages,
-      providerOptions,
+      providerOptions: aiOptions?.prepareStep ? undefined : providerOptions,
       headers,
       ...(output !== undefined ? { output } : {}),
       ...(temperature !== undefined ? { temperature } : {}),

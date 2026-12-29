@@ -9,6 +9,96 @@ import { afterEach, describe, expect, it } from 'bun:test';
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const PRELOAD_PATH = path.join(REPO_ROOT, 'instrument.ts');
 
+/** The event list a child script prints on exit; the whole output when it printed none, so a failure shows why. */
+function orderOf(stdout: string): unknown {
+  const line = stdout.split('\n').find((l) => l.startsWith('__ORDER__'));
+  return line === undefined ? stdout : JSON.parse(line.slice('__ORDER__'.length));
+}
+
+/**
+ * Phase 3 waits for tasks, HTTP and gRPC together. T11 finishes the task last; this finishes `last` last, in a mode
+ * that keeps the Phase 2 drain delay.
+ */
+function serverDrainsLastScript(mode: 'api' | 'grpc', last: 'http' | 'grpc'): string {
+  return `
+    import { SysEnv } from './env/src';
+    import { runApp } from './nest/src/boot/lifecycle';
+    import { setGrpcMicroserviceRef } from './nest/src/boot/shutdown-state';
+    import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+    const events = [];
+    Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 12_345; } });
+    SysEnv.IN_FLIGHT_TIMEOUT_MS = 5_000;
+
+    // Hold the Phase 2 timer only, and check one turn later that Phase 3 has not started behind its back.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      if (ms !== 12_345) return realSetTimeout(callback, ms, ...args);
+      setImmediate(() => {
+        events.push(events.includes('phase3:start') ? 'phase3:entered-early' : 'phase2:waiting');
+        events.push('phase2:delay-complete');
+        callback();
+      });
+      return 0;
+    };
+
+    const taskRegistry = new TaskRegistryService();
+    taskRegistry.registerStopHandler('cron-timers', () => events.push('phase1:stop-timers'));
+    const job = Promise.withResolvers();
+    const inFlight = taskRegistry.runTracked('cron:classify', async () => {
+      events.push('job:start');
+      await job.promise;
+      events.push('job:end');
+    });
+
+    let grpcDrained;
+    if ('${last}' === 'grpc') {
+      const grpcClient = { tryShutdown: (done) => { grpcDrained = done; }, forceShutdown: () => {} };
+      setGrpcMicroserviceRef({ serverInstance: { grpcClient } }, 0);
+    }
+
+    let closeEntered = false;
+    const keepAlive = setInterval(() => {}, 1_000);
+
+    runApp(
+      {
+        get: (token) => {
+          if (token === TaskRegistryService) return taskRegistry;
+          throw new Error('not-registered');
+        },
+        getHttpServer: () => {
+          events.push('phase3:start');
+          return {
+            close: (cb) => cb?.(),
+            on: (ev, httpDrained) => {
+              if (ev !== 'close') return;
+              const drainLast = '${last}' === 'http' ? httpDrained : grpcDrained;
+              if ('${last}' === 'grpc') httpDrained();
+              setImmediate(job.resolve);
+              void inFlight.then(() => setImmediate(() => {
+                events.push(closeEntered ? 'app.close:entered-early' : 'app.close:waiting-for-${last}');
+                events.push('${last}:drained');
+                drainLast();
+              }));
+            },
+          };
+        },
+        close: async () => {
+          closeEntered = true;
+          events.push('phase4:app.close(active=' + taskRegistry.activeTaskCount + ')');
+        },
+      },
+      { mode: '${mode}' },
+    );
+
+    process.on('exit', () => {
+      clearInterval(keepAlive);
+      console.log('__ORDER__' + JSON.stringify(events));
+    });
+    process.kill(process.pid, 'SIGTERM');
+  `;
+}
+
 describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-003 S2 · T10)', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -301,4 +391,222 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
 
     client.flush = origFlush;
   }, 40_000);
+
+  it('T11: runApp stops background triggers at Phase 1, skips DRAIN_DELAY_MS in scheduler mode, and drains TaskRegistryService in Phase 3 before app.close()', async () => {
+    const receiver = startReceiver();
+    // Every step is released by the previous one, so the order does not depend on timing.
+    const script = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+      const events = [];
+      // lifecycle reads DRAIN_DELAY_MS only when it is about to run Phase 2.
+      Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 0; } });
+      SysEnv.IN_FLIGHT_TIMEOUT_MS = 5_000;
+
+      const taskRegistry = new TaskRegistryService();
+      taskRegistry.registerStopHandler('cron-timers', () => {
+        events.push('phase1:stop-timers');
+      });
+
+      const job = Promise.withResolvers();
+      const inFlight = taskRegistry.runTracked('cron:classify', async () => {
+        events.push('job:start');
+        await job.promise;
+        events.push('job:end');
+      });
+
+      let closeEntered = false;
+      const keepAlive = setInterval(() => {}, 1_000);
+
+      runApp(
+        {
+          get: (token) => {
+            if (token === TaskRegistryService) return taskRegistry;
+            throw new Error('not-registered');
+          },
+          getHttpServer: () => {
+            events.push('phase3:start');
+            return {
+              close: (cb) => cb?.(),
+              on: (ev, drained) => {
+                if (ev !== 'close') return;
+                // Drain HTTP first, then look at app.close() while the job is still held.
+                setImmediate(() => {
+                  events.push('http:drained');
+                  drained();
+                  setImmediate(() => {
+                    events.push(closeEntered ? 'app.close:entered-early' : 'app.close:waiting');
+                    job.resolve();
+                  });
+                });
+              },
+            };
+          },
+          close: async () => {
+            closeEntered = true;
+            events.push('phase4:app.close(active=' + taskRegistry.activeTaskCount + ')');
+            await taskRegistry.beforeApplicationShutdown('SIGTERM');
+          },
+        },
+        { mode: 'scheduler' },
+      );
+
+      process.on('exit', () => {
+        clearInterval(keepAlive);
+        void inFlight;
+        console.log('__ORDER__' + JSON.stringify(events));
+      });
+      process.kill(process.pid, 'SIGTERM');
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    expect(orderOf(res.stdout)).toEqual([
+      'job:start',
+      'phase1:stop-timers',
+      'phase3:start',
+      'http:drained',
+      'app.close:waiting',
+      'job:end',
+      'phase4:app.close(active=0)',
+    ]);
+  }, 20_000);
+
+  it('T12: bootstrap() tracks scheduled callbacks and tells runApp the scheduler mode', async () => {
+    const receiver = startReceiver();
+    const script = `
+      import 'reflect-metadata';
+      import { Injectable, Module } from '@nestjs/common';
+      import { SysEnv } from './env/src';
+      import { bootstrap } from './nest/src/boot/bootstrap';
+      import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+      const events = [];
+      SysEnv.PORT = 0;
+      Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 0; } });
+
+      const job = Promise.withResolvers();
+      // Short drain deadline: a missing stop handler then ends in a failed assertion instead of a test timeout.
+      SysEnv.IN_FLIGHT_TIMEOUT_MS = 80;
+
+      // Mirrors the public methods of @nestjs/schedule's SchedulerOrchestrator; nothing here installs the decorator.
+      class Orchestrator {
+        jobs = new Map();
+        addCron(methodRef, options) { this.jobs.set(options.name, methodRef); }
+        addInterval() {}
+        addTimeout() {}
+        closeCronJobs() {
+          events.push('phase1:stop-crons');
+          setImmediate(job.resolve);
+        }
+        clearIntervals() {}
+        clearTimeouts() {}
+      }
+      Injectable()(Orchestrator);
+      class Resource {
+        onApplicationShutdown() { events.push('resource:closed'); }
+      }
+      Injectable()(Resource);
+      class AppModule {}
+      Module({ providers: [Orchestrator, Resource] })(AppModule);
+
+      const app = await bootstrap(AppModule, undefined, { mode: 'scheduler', validation: 'standard-schema' });
+      const orchestrator = app.get(Orchestrator);
+      orchestrator.addCron(async () => {
+        await job.promise;
+        events.push('job:end');
+      }, { name: 'sync', cronTime: '0 * * * *' });
+      void orchestrator.jobs.get('sync')();
+      events.push('tracked=' + app.get(TaskRegistryService).activeTaskNames.join(','));
+
+      process.on('exit', () => console.log('__ORDER__' + JSON.stringify(events)));
+      process.kill(process.pid, 'SIGTERM');
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    expect(orderOf(res.stdout)).toEqual(['tracked=cron:sync', 'phase1:stop-crons', 'job:end', 'resource:closed']);
+  }, 30_000);
+
+  const lastDrainCases: Array<[string, 'api' | 'grpc', 'http' | 'grpc']> = [
+    ['T13', 'api', 'http'],
+    ['T15', 'grpc', 'grpc'],
+  ];
+
+  it.each(lastDrainCases)(
+    '%s: %s mode keeps the drain delay and app.close() waits for the %s drain after the tasks are done',
+    async (_id, mode, last) => {
+      const receiver = startReceiver();
+      const res = await runPreloadedScript(serverDrainsLastScript(mode, last), receiver.dsn);
+      expect(res.exitCode).toBe(0);
+      expect(orderOf(res.stdout)).toEqual([
+        'job:start',
+        'phase1:stop-timers',
+        'phase2:drain-delay',
+        'phase2:waiting',
+        'phase2:delay-complete',
+        'phase3:start',
+        'job:end',
+        `app.close:waiting-for-${last}`,
+        `${last}:drained`,
+        'phase4:app.close(active=0)',
+      ]);
+    },
+    20_000,
+  );
+
+  it('T14: runApp passes IN_FLIGHT_TIMEOUT_MS to the drain, and Phase 4 does not wait for a stuck task again', async () => {
+    const receiver = startReceiver();
+    const script = `
+      import { SysEnv } from './env/src';
+      import { runApp } from './nest/src/boot/lifecycle';
+      import { TaskRegistryService } from './nest/src/task/task-registry.service';
+
+      const events = [];
+      SysEnv.IN_FLIGHT_TIMEOUT_MS = 30;
+
+      const taskRegistry = new TaskRegistryService();
+      const stuck = Promise.withResolvers();
+      void taskRegistry.runTracked('cron:stuck', () => stuck.promise);
+      const keepAlive = setInterval(() => {}, 1_000);
+
+      runApp(
+        {
+          get: (token) => {
+            if (token === TaskRegistryService) return taskRegistry;
+            throw new Error('not-registered');
+          },
+          getHttpServer: () => ({
+            close: (cb) => cb?.(),
+            on: (ev, drained) => { if (ev === 'close') drained(); },
+          }),
+          close: async () => {
+            // The drain's own 30ms deadline always expires before this much later upper bound.
+            const bound = Promise.withResolvers();
+            const boundTimer = setTimeout(() => bound.resolve('hung'), 500);
+            const outcome = await Promise.race([
+              taskRegistry.beforeApplicationShutdown('SIGTERM').then(() => 'cached'),
+              bound.promise,
+            ]);
+            clearTimeout(boundTimer);
+            events.push('phase4:beforeShutdown-' + outcome + '(active=' + taskRegistry.activeTaskCount + ')');
+            stuck.resolve();
+          },
+        },
+        { mode: 'scheduler' },
+      );
+
+      process.on('exit', () => {
+        clearInterval(keepAlive);
+        console.log('__ORDER__' + JSON.stringify(events));
+      });
+      process.kill(process.pid, 'SIGTERM');
+    `;
+
+    const res = await runPreloadedScript(script, receiver.dsn);
+    expect(res.exitCode).toBe(0);
+    expect(orderOf(res.stdout)).toEqual(['phase4:beforeShutdown-cached(active=1)']);
+  }, 20_000);
 });

@@ -47,7 +47,16 @@ describe('prompt clock display without geographic attribution', () => {
 
   for (const zone of [undefined, null, '', ' ', 'unknown-zone', '+14:30', '+25:00']) {
     test(`rejects invalid display timezone ${String(zone)}`, () => {
-      expect(() => formatLocalDateTime(instant, TimeSensitivity.Minute, zone)).toThrow(Oops.Block);
+      let caught: unknown;
+      try {
+        formatLocalDateTime(instant, TimeSensitivity.Minute, zone);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Oops.Panic);
+      if (!(caught instanceof Oops.Panic)) throw new Error(`Expected Oops.Panic, got ${String(caught)}`);
+      expect(caught.httpStatus).toBe(500);
+      expect(caught.getCombinedCode()).toBe('0x0403GN08');
     });
   }
 

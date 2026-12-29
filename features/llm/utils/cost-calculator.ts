@@ -39,6 +39,14 @@ export interface CostContext {
 interface TokenPricing {
   input: number; // 每百万 input tokens 的成本（美元）
   output: number; // 每百万 output tokens 的成本（美元）
+  cacheRead?: number; // 每百万缓存读取 input tokens 的成本（美元），缺省按 input
+  cacheWrite?: number; // 每百万缓存写入 input tokens 的成本（美元），缺省按 input
+}
+
+/** usage 里缓存命中与写入的 input tokens；两者都包含在总 input tokens 内。 */
+interface CacheTokens {
+  read: number;
+  write: number;
 }
 
 interface ModelPricing extends TokenPricing {
@@ -276,6 +284,8 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'us.anthropic.claude-haiku-4-5-20251001-v1:0': { input: 1.0, output: 5.0 },
   'us.anthropic.claude-sonnet-4-5-20250929-v1:0': { input: 3.0, output: 15.0 },
   'us.anthropic.claude-sonnet-4-6': { input: 3.0, output: 15.0 },
+  // US inference profile，AWS Bedrock pricing https://aws.amazon.com/bedrock/pricing/（经 models.dev 镜像核对，2026-12-28）
+  'us.anthropic.claude-sonnet-5-6': { input: 2.2, output: 11.0, cacheRead: 0.11, cacheWrite: 2.75 },
   // 停用于 2026-09-05（input ≥ $5/M）
   // 'us.anthropic.claude-opus-4-5-20251101-v1:0': { input: 5.0, output: 25.0 },
   // 'us.anthropic.claude-opus-4-6-v1': { input: 5.0, output: 25.0 },
@@ -320,17 +330,23 @@ interface DecisionModelPricing {
 /**
  * 闭集决策模型定价表（美元 / 百万输入 Token）
  *
- * - TypeSafe Jev (`jev-1.14.0` / `jev-latest`): $0.05 / 1M input
+ * - TypeSafe Jev (`jev-1.16.0` / `jev-1.14.0` / `jev-latest`): $0.042 / 1M input，标准价，输出免费
+ *   来源 https://docs.typesafe.ai/models.md（2026-12-28 读取）。此表只记标准价，不按日期分支：
+ *   - `jev-1.16.0` 有 50% 推广价 $0.021，到 2026-12-31（UTC）止
+ *   - `jev-1.16.0` 是 LTSafe 版本（自 2026-12-16 发布起保证 24 个月）
+ *   - 美区端点 `api.us.typesafe.ai` 按 1.1× 计费，本表未计
  * - Google Gemini Decision 1 (`gemini-decision-1`): $0.06 / 1M input ($0.006 / 1M cached)
  * - OpenAI Decisions API (`gpt-6-luna`): $0.10 / 1M input ($0.01 / 1M cached)
  */
 const DECISION_MODEL_PRICING: Readonly<Record<string, DecisionModelPricing>> = {
-  'typesafe:jev-1.14.0': { input: 0.05 },
-  'typesafe:jev-latest': { input: 0.05 },
-  'typesafe:jev-preview': { input: 0.05 },
-  'jev-1.14.0': { input: 0.05 },
-  'jev-latest': { input: 0.05 },
-  'jev-preview': { input: 0.05 },
+  'typesafe:jev-1.16.0': { input: 0.042 },
+  'typesafe:jev-1.14.0': { input: 0.042 },
+  'typesafe:jev-latest': { input: 0.042 },
+  'typesafe:jev-preview': { input: 0.042 },
+  'jev-1.16.0': { input: 0.042 },
+  'jev-1.14.0': { input: 0.042 },
+  'jev-latest': { input: 0.042 },
+  'jev-preview': { input: 0.042 },
   'google:gemini-decision-1': { input: 0.06, cachedInput: 0.006 },
   'gemini-decision-1': { input: 0.06, cachedInput: 0.006 },
   'openai:gpt-6-luna': { input: 0.1, cachedInput: 0.01 },
@@ -367,6 +383,11 @@ function extractCachedInputTokens(usageObj: Record<string, unknown>): number {
   return 0;
 }
 
+function extractCacheWriteTokens(usageObj: Record<string, unknown>): number {
+  const details = usageObj.inputTokenDetails as Record<string, unknown> | undefined;
+  return typeof details?.cacheWriteTokens === 'number' ? details.cacheWriteTokens : 0;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 成本计算
 // ═══════════════════════════════════════════════════════════════════════════
@@ -374,14 +395,27 @@ function extractCachedInputTokens(usageObj: Record<string, unknown>): number {
 /**
  * 计算 LLM 调用成本（内部使用）
  */
-function calculateCost(modelId: string, promptTokens: number, completionTokens: number, multiplier = 1): number | null {
+function calculateCost(
+  modelId: string,
+  promptTokens: number,
+  completionTokens: number,
+  cache: CacheTokens,
+  multiplier = 1,
+): number | null {
   const decisionCost = calculateDecisionModelCost(modelId, promptTokens);
   if (decisionCost !== null) return decisionCost * multiplier;
 
   const pricing = getPricing(modelId, promptTokens);
   if (!pricing) return null;
 
-  const inputCost = (promptTokens / 1_000_000) * pricing.input;
+  const totalInput = Math.max(0, promptTokens);
+  const cacheRead = Math.min(Math.max(0, cache.read), totalInput);
+  const cacheWrite = Math.min(Math.max(0, cache.write), totalInput - cacheRead);
+  // 整段按 input 价算，再加缓存段与 input 价的差：没有缓存价的模型结果与不区分缓存时逐位相同
+  const cacheAdjustment =
+    cacheRead * ((pricing.cacheRead ?? pricing.input) - pricing.input) +
+    cacheWrite * ((pricing.cacheWrite ?? pricing.input) - pricing.input);
+  const inputCost = (promptTokens / 1_000_000) * pricing.input + cacheAdjustment / 1_000_000;
   const outputCost = (completionTokens / 1_000_000) * pricing.output;
 
   return (inputCost + outputCost) * multiplier;
@@ -395,9 +429,9 @@ function calculateCostFromKey(
   promptTokens: number,
   completionTokens: number,
   context?: CostContext,
-  cachedPromptTokens = 0,
+  cache: CacheTokens = { read: 0, write: 0 },
 ): number | null {
-  const decisionCost = calculateDecisionModelCost(modelKey, promptTokens, cachedPromptTokens);
+  const decisionCost = calculateDecisionModelCost(modelKey, promptTokens, cache.read);
   if (decisionCost !== null) return decisionCost;
 
   // registry 是 key → modelId 的唯一来源。不按 provider 分支自己解析：
@@ -413,12 +447,12 @@ function calculateCostFromKey(
       multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
     }
 
-    return calculateCost(config.modelId, promptTokens, completionTokens, multiplier);
+    return calculateCost(config.modelId, promptTokens, completionTokens, cache, multiplier);
   }
 
   // 裸 modelId 直接查表（包括带 `:nitro` 等 OpenRouter 路由后缀的裸 modelId）
   if (!modelKey.includes(':') || Object.hasOwn(MODEL_PRICING, modelKey)) {
-    return calculateCost(modelKey, promptTokens, completionTokens);
+    return calculateCost(modelKey, promptTokens, completionTokens, cache);
   }
 
   return null;
@@ -466,8 +500,8 @@ export function getCostFromUsage(
           : typeof usageObj.output_tokens === 'number'
             ? usageObj.output_tokens
             : 0;
-    const cachedInputTokens = extractCachedInputTokens(usageObj);
-    return calculateCostFromKey(modelKey, inputTokens, outputTokens, context, cachedInputTokens);
+    const cache = { read: extractCachedInputTokens(usageObj), write: extractCacheWriteTokens(usageObj) };
+    return calculateCostFromKey(modelKey, inputTokens, outputTokens, context, cache);
   }
 
   return null;

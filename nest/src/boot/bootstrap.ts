@@ -8,7 +8,7 @@ import { BootModule } from '@app/nest/boot/boot.module';
 import { addDescriptorSetReflection } from '@app/nest/boot/grpc-bootstrap';
 import { addGrpcHealthService } from '@app/nest/boot/grpc-health';
 import { runApp } from '@app/nest/boot/lifecycle';
-import { setGrpcMicroserviceRef, shutdownState } from '@app/nest/boot/shutdown-state';
+import { clearGrpcMicroserviceRef, setGrpcMicroserviceRef, shutdownState } from '@app/nest/boot/shutdown-state';
 import { doMigration } from '@app/nest/common/migration';
 import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { GrpcExceptionFilter } from '@app/nest/exceptions/grpc-exception.filter';
@@ -25,6 +25,7 @@ import { maskSecret } from '@app/utils/security';
 
 import { resolveInboundSchema } from '../contract';
 import { createAccessLogMiddleware } from './access-log';
+import { createSchedulerShutdownDecorator } from './scheduler-drain';
 import { applySecurityHeaders } from './security-headers';
 
 import os from 'node:os';
@@ -87,7 +88,7 @@ export interface AppStandardSchemaValidationPipeOptions extends StandardSchemaVa
    * 当入站参数（`@Body` / `@Query` / `@Param` / GraphQL `@Args`）的 `metatype` 是自定义 DTO 类，
    * 但既未在参数上绑定 `{ schema }`、类自身也无 `static schema` 时的处置策略：
    * - `'allow'`（迁移期默认）：原样放行，配合静态覆盖率门禁 `collectInboundContractCoverage` 分批推进存量迁移（Expand -> Contract）。
-   * - `'reject'`（终态 Default-Deny）：立即抛出 `Oops.Validation` 拒绝请求，封死运行时静默裸奔漏洞。
+   * - `'reject'`（终态 Default-Deny）：立即抛出 `Oops.Panic.Config` 拒绝请求，封死运行时静默裸奔漏洞。
    */
   missingSchema?: MissingSchemaPolicy;
 }
@@ -330,8 +331,9 @@ export class AppStandardSchemaValidationPipe extends StandardSchemaValidationPip
         (metadata.type === 'body' || metadata.type === 'query' || metadata.type === 'param') &&
         isCustomClassMetatype(metadata.metatype)
       ) {
-        const reason = `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`;
-        throw Oops.Validation(reason, reason);
+        throw Oops.Panic.Config(
+          `Inbound DTO '${metadata.metatype.name || 'AnonymousDto'}' is missing a bound Standard Schema in standard-schema validation mode`,
+        );
       }
       return value;
     }
@@ -494,6 +496,9 @@ export async function bootstrap(
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- @nestjs/common declares NestApplicationContextOptions as a class rather than an interface
   const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), {
     logger: new LogtapeNestLogger(),
+    instrument: {
+      instanceDecorator: createSchedulerShutdownDecorator(),
+    },
   });
   if (isApi) {
     app.set('query parser', 'extended');
@@ -698,16 +703,29 @@ export async function bootstrap(
       options.validation,
       options.standardSchemaValidationPipe,
     );
-    setGrpcMicroserviceRef(grpcMs, grpcPort);
-
-    await app.startAllMicroservices();
+    try {
+      // Run Nest lifecycle hooks (onModuleInit / onApplicationBootstrap) before binding the gRPC port.
+      // Safe against duplicate hooks across both pure grpc and hybrid api+grpc modes:
+      // - connectMicroservice() sets isConnectedToApplication=true, so NestMicroservice.registerModules() skips hooks.
+      // - NestMicroservice.registerModules() also guards both init and bootstrap hooks behind wasInitHookCalled.
+      // - NestApplication.listen() skips init() once isInitialized is true.
+      await app.init();
+      setGrpcMicroserviceRef(grpcMs, grpcPort);
+      await app.startAllMicroservices();
+    } catch (error) {
+      clearGrpcMicroserviceRef();
+      await app.close().catch((closeErr: unknown) => {
+        bootstrapLogger.warning`[gRPC] Failed to close app after startup error: ${closeErr}`;
+      });
+      throw error;
+    }
     bootstrapLogger.info`[gRPC] Microservice started on port ${grpcPort}${enableReflection ? ' (reflection enabled)' : ''} ${describeGrpcMessageLimits(transportOptions)}`;
   }
 
   // --- listen ---
   const port = isGrpc ? (options.httpPort ?? SysEnv.PORT) : SysEnv.PORT;
 
-  await runApp(app)
+  await runApp(app, { mode })
     .listen(port)
     .then(() => {
       printBanner(mode, { app, port, grpcPort, options, startedAt: now });

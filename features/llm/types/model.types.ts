@@ -18,25 +18,39 @@
  *     'moonshot:kimi-k2': ModelConfig<'moonshot'>;
  *   }
  * }
- * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2' });
+ * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2', imageInput: false });
  * ```
  */
 
 import { getLLMModelFields, SysEnv } from '@app/env';
+import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 
 import { isBedrockConfigured } from './bedrock-auth';
 
+import { isDeepStrictEqual } from 'node:util';
+
 /**
- * Vertex 特有概念，通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递。
- * `vertex-global:*` 是与 Google 官方 Priority/Flex PayGo URL 完全一致的路径；
- * `vertex:*` 是 Express Mode 兼容路径。
- * 具体哪些模型支持以 Google 官方文档为准（运行时由 `supportedTiers` 标注 + 降级）。
+ * Google AI Studio（`google:*`）与 Vertex AI（`vertex:*` / `vertex-global:*`）路由、延迟与配额选型说明（2026-12 实证整理）：
  *
- * - `standard`: 共享配额池（默认）
- * - `flex`: 低优先级 / 低价，请求可能排队
- * - `priority`: 独立配额桶，价格溢价
+ * - **路由与排队（体感差距主因）**：
+ *   - `google:*`（Gemini Developer API，`generativelanguage.googleapis.com`）采用单一全球入口、不锁区域；
+ *   - Vertex 区域端点及 US/EU 多区域驻留端点受单区容量与排队抖动限制（公开案例中 EU 驻留端点在高峰窗口出现 30–120s TTFT 长尾，而同负载走 Developer API p90 约 4s，见 Google Issue #590940686）；
+ *   - **`vertex-global:*`（Vertex Global 端点）**跨区调度以降低 429 与排队抖动（不保证数据驻留）。改用 Global 端点或购买 Provisioned Throughput 后，“AI Studio 更快更稳”并非普遍定律；2026 下半年多组实测与基准（如 Gemini 4 Argon / 3.8 Flash）显示 Vertex Global 延迟与尾延迟可持平或优于 AI Studio。
+ * - **Express Mode（`vertex:*`）**：以 API key 访问 Vertex 子集，公开 RPM 较低（部分 Gemini 仅 10 RPM），且 URL 并非官方 Priority/Flex PayGo 路径；无证据表明其速度等同 `google:*` 或 `vertex-global:*`。
+ * - **企业网关边界**：Vertex 提供 IAM/服务账号、VPC-SC、审计与区域驻留等产品边界；目前无官方文档或可复核基准证明 IAM/审计本身造成可观固定延迟。
+ * - **配额与容量池**：两边限额口径独立（Developer API 按项目计 RPM/TPM/RPD 与 10 分钟滚动花费上限；Vertex Standard PayGo 按组织近 30 天消费从共享池分配 TPM 基线、无单模型 RPM）。**底层算力池是否共用 Google 未公开说明**。
+ * - **Vertex PayGo 层级（`VertexTier`）**：通过 `X-Vertex-AI-LLM-Shared-Request-Type` header 传递；`vertex-global:*` 与官方 Priority/Flex PayGo URL 一致，`vertex:*` 为 Express Mode 兼容路径。具体支持列表以 `supportedTiers` + 运行时降级为准：
+ *   - `standard`：组织级共享配额池（默认）；
+ *   - `flex`：低优先级 / 低价，主动接受更长响应与更多限流（不适合延迟敏感交互）；
+ *   - `priority`：买排队优先级与价格溢价，并非稳定的提速手段（OpenRouter 日读数与实测显示常与 standard 接近）；
+ *   - 需稳定隔离容量应选用 **Provisioned Throughput**（预留容量，与共享 PayGo 池隔离）。
  *
+ * @see https://aistudio.google.com/api-reference
+ * @see https://aistudio.google.com/docs/rate-limits
+ * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations
+ * @see https://cloud.google.com/blog/products/ai-machine-learning/reduce-429-errors-on-vertex-ai
+ * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/dynamic-shared-quota
  * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/flex-paygo
  * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/priority-paygo
  */
@@ -88,6 +102,22 @@ export interface OpenRouterProviderRouting {
   extra?: Record<string, unknown>;
 }
 
+export type OpenRouterRoutingProfile = { kind: 'auto' } | { kind: 'provider'; provider: OpenRouterProviderRouting };
+
+const openRouterRoutingProfiles = new Map<string, OpenRouterRoutingProfile>([
+  ['auto', { kind: 'auto' }],
+  ['latency', { kind: 'provider', provider: { sort: 'latency' } }],
+  ['bedrock', { kind: 'provider', provider: { only: ['amazon-bedrock'], allowFallbacks: false } }],
+]);
+
+export function registerOpenRouterRoutingProfile(name: string, profile: OpenRouterRoutingProfile): void {
+  openRouterRoutingProfiles.set(name, profile);
+}
+
+export function getOpenRouterRoutingProfile(name: string): OpenRouterRoutingProfile | undefined {
+  return openRouterRoutingProfiles.get(name);
+}
+
 /** OpenRouter-specific options parsed from model specs or accepted by call sites. */
 export interface OpenRouterModelOptions {
   /** Named routing profile, resolved by the OpenRouter adapter. */
@@ -125,6 +155,16 @@ export interface ModelConfig<P extends string = string> {
   provider: P;
   /** 实际 API Model ID（发送给 Provider 的值） */
   modelId: string;
+  /**
+   * 该模型能否接收图片输入（事实标记，必填）。
+   *
+   * Why：调用方要在发送前决定能否带图；没有这项事实，各消费方只能手写看图名单，每登记一个新模型就可能漏补且没有提醒。
+   * 必填是为了让漏填在编译期失败。
+   * Source：OpenRouter 取目录 `architecture.input_modalities`（openrouter-catalog.spec.live.ts 核对）；
+   * 其他 provider 与已退出目录的模型取供应商官方文档。
+   * Consumer：`supportsImageInput` / `filterImageInputModelSpec`。
+   */
+  imageInput: boolean;
   /** UI 显示名称（可选） */
   displayName?: string;
   /**
@@ -158,7 +198,16 @@ export interface ModelConfig<P extends string = string> {
    * 仅 `reasoningRequired` 表达“无法关闭 reasoning”的能力事实；本字段只表达
    * runtime fallback policy。不得为 none。
    */
-  reasoningDefaultEffort?: 'low' | 'medium' | 'high';
+  reasoningDefaultEffort?: 'minimal' | 'low' | 'medium' | 'high';
+  /**
+   * 能接受显式 `reason=minimal`。
+   *
+   * Why：用于「`none` 可以关闭思考、同时也支持 `minimal`」的模型；不标记的话显式 `minimal` 会被提高到 `low`。
+   * `reasoningDefaultEffort: 'minimal'` 与 `googleNoneThinking: 'level-minimal'` 已表明支持，不必再标。
+   * Source：Google 官方 thinking 文档与 OpenRouter 目录的 `reasoning.supported_efforts`。
+   * Consumer：`resolveThinkingForModel`。
+   */
+  supportsMinimalReasoning?: boolean;
   /**
    * Google/Vertex thinking 参数模式（缺省 = budget，保持既有模型兼容性）。
    *
@@ -400,9 +449,11 @@ export interface LLMModelRegistry {
    *
    * 建议：openrouter.provider.sort: 'price' 优先 SiliconFlow
    *
+   * @deprecated OpenRouter catalog `expiration_date: 2027-01-26`; explicit calls remain resolvable until removal.
    * @see https://openrouter.ai/moonshotai/kimi-k2.5
    */
   'openrouter:kimi-k2.5': ModelConfig<'openrouter'>;
+  /** @deprecated OpenRouter catalog `expiration_date: 2027-01-26`; explicit calls remain resolvable until removal. */
   'openrouter:moonshotai/kimi-k2.5': ModelConfig<'openrouter'>;
   /**
    * OpenRouter Auto — 路由器，不是固定模型：底层模型/供应商由 OpenRouter 按请求选择，
@@ -562,7 +613,7 @@ export interface LLMModelRegistry {
   'openrouter:google/gemini-3.8-flash': ModelConfig<'openrouter'>;
   /**
    * Gemini Helium / Gemini 4 Hydrogen / Neon / Carbon。官方 latest-model 頁。
-   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 改送 low。
+   * OpenRouter 目錄 `reasoning.mandatory = true`：thinking=none 時 Helium 改送 minimal，Gemini 4 改送 low。
    *
    * @see https://aistudio.google.com/docs/latest-model
    */
@@ -595,7 +646,7 @@ export interface LLMModelRegistry {
   'openrouter:anthropic/claude-haiku-4.5': ModelConfig<'openrouter'>;
   /**
    * Claude Haiku 5.5 — OpenRouter anthropic/claude-haiku-5.5。from $0.10/$0.50 per 1M。
-   * thinking 預設開，沒有 live 探測，不標 reasoningRequired。
+   * thinking 預設開，可關閉（2026-12-23 實測），不標 reasoningRequired。
    *
    * @see https://openrouter.ai/anthropic/claude-haiku-5.5
    */
@@ -1027,7 +1078,7 @@ export interface LLMModelRegistry {
   /** @deprecated New defaults should use an active Flash model; explicit calls remain resolvable. */
   'google:gemini-3.7-flash': ModelConfig<'google'>;
   'google:gemini-3.8-flash': ModelConfig<'google'>;
-  // Gemini Helium / Gemini 4：官方 latest-model 頁。disable 未 live-probed，none→low。
+  // Gemini Helium / Gemini 4：官方 latest-model 頁。disable 未 live-probed；Helium none→minimal，Gemini 4 none→low。
   'google:gemini-helium': ModelConfig<'google'>;
   'google:gemini-4-hydrogen': ModelConfig<'google'>;
   'google:gemini-4-neon': ModelConfig<'google'>;
@@ -1089,6 +1140,12 @@ export interface LLMModelRegistry {
   'bedrock:claude-sonnet-4.5': ModelConfig<'bedrock'>;
   /** Claude Sonnet 4.6 */
   'bedrock:claude-sonnet-4.6': ModelConfig<'bedrock'>;
+  /**
+   * Claude Sonnet 5.6（US inference profile）。adaptive thinking，reasoning 不能关闭。
+   *
+   * @see https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
+   */
+  'bedrock:claude-sonnet-5.6': ModelConfig<'bedrock'>;
   /** Claude Opus 4.5 — 停用于 2026-09-05（input ≥ $5/M） */
   // 'bedrock:claude-opus-4.5': ModelConfig<'bedrock'>;
   /** Claude Opus 4.6 — 停用于 2026-09-05（input ≥ $5/M） */
@@ -1119,7 +1176,7 @@ export type LLMModelKey = keyof LLMModelRegistry;
  *
  * 在 model.types.ts 中重新定义以避免循环依赖（model.types → llm.class → model.types）
  */
-type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
+type ThinkingEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 
 /**
  * Model Spec — 携带运行时参数的 Model Key
@@ -1133,7 +1190,8 @@ type ThinkingEffortLevel = 'none' | 'low' | 'medium' | 'high';
  * - 调用方仍可通过显式参数覆盖
  *
  * 支持的参数：
- * - reason: thinking effort（none/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高）
+ * - reason: thinking effort（none/minimal/low/medium/high；省略 = none，不能关闭 reasoning 的模型会按注册表策略提高；
+ *   不支持 minimal 的模型把 minimal 提高到该模型的默认强度）
  *
  * @example
  * 'openrouter:grok-4.3?reason=low'  // Grok + low reasoning
@@ -1167,7 +1225,7 @@ export interface ParsedModelSpec {
   bedrock: BedrockModelOptions | undefined;
 }
 
-const VALID_THINKING_EFFORTS = new Set<string>(['none', 'low', 'medium', 'high']);
+const VALID_THINKING_EFFORTS = new Set<string>(['none', 'minimal', 'low', 'medium', 'high']);
 const VALID_VERTEX_TIERS = new Set<string>(['standard', 'flex', 'priority']);
 const VALID_VERTEX_REQUEST_TYPES = new Set<string>(['shared']);
 const VALID_BEDROCK_SERVICE_TIERS = new Set<string>(['default', 'reserved', 'priority', 'flex']);
@@ -1183,8 +1241,21 @@ function findRemovedModelSpecParam(params: URLSearchParams): readonly [string, s
   return undefined;
 }
 
+function findRemovedParamInSpec(spec: string): readonly [string, string] | undefined {
+  const qIdx = spec.indexOf('?');
+  return qIdx === -1 ? undefined : findRemovedModelSpecParam(new URLSearchParams(spec.slice(qIdx + 1)));
+}
+
 function parseProviderFromKey(key: LLMModelKey): LLMProviderType {
   return key.slice(0, key.indexOf(':')) as LLMProviderType;
+}
+
+/** 备援候选的唯一读法：只读第一个 `fallback=`，逗号切分、去空白、丢掉空项。 */
+function readFallbackCandidates(params: URLSearchParams): string[] {
+  return (params.get('fallback') ?? '')
+    .split(',')
+    .map((key) => key.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -1223,6 +1294,29 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     throw new Error(`Model spec parameter "${removed}" has been removed; use "${canonical}" in "${spec}"`);
   }
 
+  const { ignored, ...options } = readModelSpecParams(spec, provider, params);
+  for (const warn of ignored) warn();
+
+  // fallback → fallback model chain（未注册的 warning + 跳过）
+  const fallbackModels: LLMModelKey[] = [];
+  for (const candidate of readFallbackCandidates(params)) {
+    if (!isModelRegistered(candidate)) {
+      logger.warning`[parseModelSpec] Fallback model "${candidate}" in "${spec}" not registered, skipping.`;
+      continue;
+    }
+    fallbackModels.push(candidate);
+  }
+
+  return { key, provider, fallbackModels, ...options };
+}
+
+/**
+ * `fallback` 以外的参数的唯一合法值规则。不认得的值不进结果，对应的警告放进 `ignored`：
+ * `parseModelSpec` 发出警告后继续调用；图片能力判定则只要有一条就拒绝。
+ */
+function readModelSpecParams(spec: string, provider: LLMProviderType, params: URLSearchParams) {
+  const ignored: Array<() => void> = [];
+
   // reason → thinking effort（无效值 warning + 忽略，不阻断；invalidReason 留给 validate）
   const reason = params.get('reason');
   let thinking: ThinkingEffortLevel | undefined;
@@ -1232,7 +1326,9 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
       thinking = reason as ThinkingEffortLevel;
     } else {
       invalidReason = reason;
-      logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid reason "${reason}" in "${spec}", ignoring. Valid: ${[...VALID_THINKING_EFFORTS].join(', ')}`;
+      });
     }
   }
 
@@ -1244,7 +1340,9 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (/^\d+$/.test(retryRaw) && n >= 0) {
       maxRetries = n;
     } else {
-      logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid retry "${retryRaw}" in "${spec}", ignoring. Must be non-negative integer.`;
+      });
     }
   }
 
@@ -1256,22 +1354,9 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (/^\d+$/.test(timeoutRaw) && n >= 1000) {
       timeout = n;
     } else {
-      logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`;
-    }
-  }
-
-  // fallback → fallback model chain（未注册的 warning + 跳过）
-  const fallbackRaw = params.get('fallback');
-  const fallbackModels: LLMModelKey[] = [];
-  if (fallbackRaw) {
-    for (const fb of fallbackRaw.split(',')) {
-      const trimmed = fb.trim();
-      if (!trimmed) continue;
-      if (!modelRegistry.has(trimmed)) {
-        logger.warning`[parseModelSpec] Fallback model "${trimmed}" in "${spec}" not registered, skipping.`;
-        continue;
-      }
-      fallbackModels.push(trimmed as LLMModelKey);
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid timeout "${timeoutRaw}" in "${spec}", ignoring. Must be ≥ 1000ms.`;
+      });
     }
   }
 
@@ -1280,11 +1365,15 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let tier: VertexTier | undefined;
   if (tierRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] vertex.tier requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_VERTEX_TIERS.has(tierRaw)) {
       tier = tierRaw as VertexTier;
     } else {
-      logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid vertex.tier "${tierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_TIERS].join(', ')}`;
+      });
     }
   }
 
@@ -1293,11 +1382,15 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let vertexRequestType: VertexRequestType | undefined;
   if (vertexRequestTypeRaw !== null) {
     if (provider !== 'vertex' && provider !== 'vertex-global') {
-      logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] vertex.requestType requested for non-vertex provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_VERTEX_REQUEST_TYPES.has(vertexRequestTypeRaw)) {
       vertexRequestType = vertexRequestTypeRaw as VertexRequestType;
     } else {
-      logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid vertex.requestType "${vertexRequestTypeRaw}" in "${spec}", ignoring. Valid: ${[...VALID_VERTEX_REQUEST_TYPES].join(', ')}`;
+      });
     }
   }
 
@@ -1308,7 +1401,9 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
     if (provider === 'openrouter') {
       openrouter = { routing: openrouterRoutingRaw };
     } else {
-      logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] openrouter.routing requested for provider=${provider} in "${spec}", ignoring`;
+      });
     }
   }
 
@@ -1317,11 +1412,15 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
   let serviceTier: BedrockServiceTier | undefined;
   if (serviceTierRaw !== null) {
     if (provider !== 'bedrock') {
-      logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] bedrock.serviceTier requested for non-bedrock provider=${provider} in "${spec}", ignoring`;
+      });
     } else if (VALID_BEDROCK_SERVICE_TIERS.has(serviceTierRaw)) {
       serviceTier = serviceTierRaw as BedrockServiceTier;
     } else {
-      logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`;
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid bedrock.serviceTier "${serviceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_BEDROCK_SERVICE_TIERS].join(', ')}`;
+      });
     }
   }
 
@@ -1335,18 +1434,34 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
         }
       : undefined;
 
-  return {
-    key,
-    provider,
-    thinking,
-    invalidReason,
-    maxRetries,
-    timeout,
-    fallbackModels,
-    vertex,
-    openrouter,
-    bedrock,
-  };
+  return { thinking, invalidReason, maxRetries, timeout, vertex, openrouter, bedrock, ignored };
+}
+
+/** spec 认得的查询参数。严格读法下每个最多出现一次。 */
+const MODEL_SPEC_PARAMS = [
+  'fallback',
+  'reason',
+  'retry',
+  'timeout',
+  'vertex.tier',
+  'vertex.requestType',
+  'openrouter.routing',
+  'bedrock.serviceTier',
+] as const;
+
+/** 严格读法：重复的已知参数、未登记的路由名，或任何 `parseModelSpec` 会警告后忽略的值，都算不通过。 */
+function hasStrictModelSpecParams(spec: string): boolean {
+  const qIdx = spec.indexOf('?');
+  if (qIdx === -1) return true;
+  const key = spec.slice(0, qIdx);
+  if (!isModelRegistered(key)) return false;
+  const params = new URLSearchParams(spec.slice(qIdx + 1));
+  const routing = params.get('openrouter.routing');
+  return (
+    MODEL_SPEC_PARAMS.every((name) => params.getAll(name).length <= 1) &&
+    (routing === null || getOpenRouterRoutingProfile(routing) !== undefined) &&
+    readModelSpecParams(spec, parseProviderFromKey(key), params).ignored.length === 0
+  );
 }
 
 /**
@@ -1358,22 +1473,50 @@ export type LLMProviderType = LLMModelRegistry[LLMModelKey]['provider'];
 // ==================== 运行时 Registry ====================
 
 const modelRegistry = new Map<string, ModelConfig>([
+  // OpenRouter imageInput：目录 https://openrouter.ai/api/v1/models 的 architecture.input_modalities 含 image
+  // （别名经 /models/:id/endpoints 解析）。已退出目录的 gemini-2.5-flash、claude-sonnet-4、step-3.5-flash、
+  // kimi-k2-thinking 取供应商官方文档。
   // OpenRouter 模型（简称 + 全称成对，按模型分组）
   // Gemini 2.5 Flash — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-2.5-flash', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', deprecated: true }],
+  [
+    'openrouter:gemini-2.5-flash',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', imageInput: true, deprecated: true },
+  ],
   [
     'openrouter:google/gemini-2.5-flash',
-    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', deprecated: true },
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash', imageInput: true, deprecated: true },
   ],
   // Gemini 2.5 Pro — 不考虑使用（output ≥ $10/M）
   // ['openrouter:gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // ['openrouter:google/gemini-2.5-pro', { provider: 'openrouter', modelId: 'google/gemini-2.5-pro' }],
   // Gemini 2.5 Flash Lite — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
-  ['openrouter:google/gemini-2.5-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite' }],
+  [
+    'openrouter:gemini-2.5-flash-lite',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', imageInput: true },
+  ],
+  [
+    'openrouter:google/gemini-2.5-flash-lite',
+    { provider: 'openrouter', modelId: 'google/gemini-2.5-flash-lite', imageInput: true },
+  ],
   // Gemini 3 Flash Preview — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
-  ['openrouter:google/gemini-3-flash-preview', { provider: 'openrouter', modelId: 'google/gemini-3-flash-preview' }],
+  [
+    'openrouter:gemini-3-flash-preview',
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3-flash-preview',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
+  ],
+  [
+    'openrouter:google/gemini-3-flash-preview',
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3-flash-preview',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
+  ],
   // Claude 3.5 Sonnet — 不考虑使用（output ≥ $10/M）
   // ['openrouter:claude-3.5-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-sonnet' }],
   // ['openrouter:anthropic/claude-3.5-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-sonnet' }],
@@ -1381,14 +1524,23 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:claude-3.5-haiku', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-haiku' }],
   // ['openrouter:anthropic/claude-3.5-haiku', { provider: 'openrouter', modelId: 'anthropic/claude-3.5-haiku' }],
   // Claude 4 Sonnet
-  ['openrouter:claude-4-sonnet', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', deprecated: true }],
+  [
+    'openrouter:claude-4-sonnet',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', imageInput: true, deprecated: true },
+  ],
   [
     'openrouter:anthropic/claude-sonnet-4',
-    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', deprecated: true },
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4', imageInput: true, deprecated: true },
   ],
   // Claude Sonnet 4.5
-  ['openrouter:claude-sonnet-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5' }],
-  ['openrouter:anthropic/claude-sonnet-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5' }],
+  [
+    'openrouter:claude-sonnet-4.5',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5', imageInput: true },
+  ],
+  [
+    'openrouter:anthropic/claude-sonnet-4.5',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.5', imageInput: true },
+  ],
   // Claude Opus 4.1 — 不考虑使用（output ≥ $10/M）
   // ['openrouter:claude-4.1-opus', { provider: 'openrouter', modelId: 'anthropic/claude-opus-4.1' }],
   // ['openrouter:anthropic/claude-opus-4.1', { provider: 'openrouter', modelId: 'anthropic/claude-opus-4.1' }],
@@ -1397,8 +1549,8 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:claude-opus-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-opus-4.5' }],
   // ['openrouter:anthropic/claude-opus-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-opus-4.5' }],
   // GPT-4o Mini
-  ['openrouter:gpt-4o-mini', { provider: 'openrouter', modelId: 'openai/gpt-4o-mini' }],
-  ['openrouter:openai/gpt-4o-mini', { provider: 'openrouter', modelId: 'openai/gpt-4o-mini' }],
+  ['openrouter:gpt-4o-mini', { provider: 'openrouter', modelId: 'openai/gpt-4o-mini', imageInput: true }],
+  ['openrouter:openai/gpt-4o-mini', { provider: 'openrouter', modelId: 'openai/gpt-4o-mini', imageInput: true }],
   // Grok 3 Mini — 绝对 legacy
   // ['openrouter:grok-3-mini', { provider: 'openrouter', modelId: 'x-ai/grok-3-mini' }],
   // ['openrouter:x-ai/grok-3-mini', { provider: 'openrouter', modelId: 'x-ai/grok-3-mini' }],
@@ -1408,51 +1560,98 @@ const modelRegistry = new Map<string, ModelConfig>([
   // Step 3.5 Flash — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:step-3.5-flash',
-    { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true, deprecated: true },
+    {
+      provider: 'openrouter',
+      modelId: 'stepfun/step-3.5-flash',
+      imageInput: false,
+      reasoningRequired: true,
+      deprecated: true,
+    },
   ],
   [
     'openrouter:stepfun/step-3.5-flash',
-    { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash', reasoningRequired: true, deprecated: true },
+    {
+      provider: 'openrouter',
+      modelId: 'stepfun/step-3.5-flash',
+      imageInput: false,
+      reasoningRequired: true,
+      deprecated: true,
+    },
   ],
   // ['openrouter:stepfun/step-3.5-flash:free', { provider: 'openrouter', modelId: 'stepfun/step-3.5-flash:free', reasoningRequired: true }], // LIVE 404
   // DeepSeek V3.2
-  ['openrouter:deepseek-v3.2', { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2' }],
-  ['openrouter:deepseek/deepseek-v3.2', { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2' }],
-  // Kimi K2.5
-  ['openrouter:kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5' }],
-  ['openrouter:moonshotai/kimi-k2.5', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5' }],
+  ['openrouter:deepseek-v3.2', { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2', imageInput: false }],
+  [
+    'openrouter:deepseek/deepseek-v3.2',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v3.2', imageInput: false },
+  ],
+  // Kimi K2.5 — OpenRouter catalog expiration_date: 2027-01-26
+  [
+    'openrouter:kimi-k2.5',
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5', imageInput: true, deprecated: true },
+  ],
+  [
+    'openrouter:moonshotai/kimi-k2.5',
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.5', imageInput: true, deprecated: true },
+  ],
   // GLM 5 - 不考虑使用
   // ['openrouter:glm-5', { provider: 'openrouter', modelId: 'z-ai/glm-5' }],
   // ['openrouter:z-ai/glm-5', { provider: 'openrouter', modelId: 'z-ai/glm-5' }],
   // OpenRouter Auto — 路由器；底层模型按请求决定，成本以 API 返回为准
-  ['openrouter:openrouter/auto', { provider: 'openrouter', modelId: 'openrouter/auto' }],
+  ['openrouter:openrouter/auto', { provider: 'openrouter', modelId: 'openrouter/auto', imageInput: true }],
   // GLM 5.3 Flash — OpenRouter metadata 2026-09-16: reasoning mandatory
-  ['openrouter:glm-5.3-flash', { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', reasoningRequired: true }],
-  ['openrouter:z-ai/glm-5.3-flash', { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', reasoningRequired: true }],
-  ['openrouter:gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it' }],
-  ['openrouter:google/gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it' }],
+  [
+    'openrouter:glm-5.3-flash',
+    { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', imageInput: true, reasoningRequired: true },
+  ],
+  [
+    'openrouter:z-ai/glm-5.3-flash',
+    { provider: 'openrouter', modelId: 'z-ai/glm-5.3-flash', imageInput: true, reasoningRequired: true },
+  ],
+  ['openrouter:gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it', imageInput: true }],
+  ['openrouter:google/gemma-4-31b-it', { provider: 'openrouter', modelId: 'google/gemma-4-31b-it', imageInput: true }],
   // MiniMax M2.5 — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
-  ['openrouter:minimax-m2.5', { provider: 'openrouter', modelId: 'minimax/minimax-m2.5', reasoningRequired: true }],
+  [
+    'openrouter:minimax-m2.5',
+    { provider: 'openrouter', modelId: 'minimax/minimax-m2.5', imageInput: false, reasoningRequired: true },
+  ],
   [
     'openrouter:minimax/minimax-m2.5',
-    { provider: 'openrouter', modelId: 'minimax/minimax-m2.5', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'minimax/minimax-m2.5', imageInput: false, reasoningRequired: true },
   ],
   // MiniMax M3 — OpenRouter metadata: reasoning optional
-  ['openrouter:minimax-m3', { provider: 'openrouter', modelId: 'minimax/minimax-m3' }],
-  ['openrouter:minimax/minimax-m3', { provider: 'openrouter', modelId: 'minimax/minimax-m3' }],
+  ['openrouter:minimax-m3', { provider: 'openrouter', modelId: 'minimax/minimax-m3', imageInput: true }],
+  ['openrouter:minimax/minimax-m3', { provider: 'openrouter', modelId: 'minimax/minimax-m3', imageInput: true }],
 
   // Gemini 3.1 Flash Lite — LIVE 2026-08-15 OpenRouter disable → 200 / reasoning_tokens=0
-  ['openrouter:gemini-3.1-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-3.1-flash-lite' }],
-  ['openrouter:google/gemini-3.1-flash-lite', { provider: 'openrouter', modelId: 'google/gemini-3.1-flash-lite' }],
+  [
+    'openrouter:gemini-3.1-flash-lite',
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3.1-flash-lite',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
+  ],
+  [
+    'openrouter:google/gemini-3.1-flash-lite',
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-3.1-flash-lite',
+      imageInput: true,
+      supportsMinimalReasoning: true,
+    },
+  ],
 
-  // Gemini 3.5 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.5 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.5-flash',
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.5-flash',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
   [
@@ -1460,19 +1659,21 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.5-flash',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
 
-  // Gemini 3.5 Flash-Lite via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.5 Flash-Lite via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.5-flash-lite',
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.5-flash-lite',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
   [
@@ -1480,19 +1681,21 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.5-flash-lite',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
     },
   ],
 
-  // Gemini 3.6 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to low
+  // Gemini 3.6 Flash via OpenRouter — LIVE 2026-08-15 disable → 400 mandatory；param-fallback to minimal
   [
     'openrouter:gemini-3.6-flash',
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.6-flash',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
       deprecated: true,
     },
   ],
@@ -1501,8 +1704,9 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.6-flash',
+      imageInput: true,
       reasoningRequired: true,
-      reasoningDefaultEffort: 'low',
+      reasoningDefaultEffort: 'minimal',
       deprecated: true,
     },
   ],
@@ -1513,6 +1717,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.7-flash',
+      imageInput: true,
       deprecated: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
@@ -1523,6 +1728,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.7-flash',
+      imageInput: true,
       deprecated: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
@@ -1535,6 +1741,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.8-flash',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1544,36 +1751,55 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'google/gemini-3.8-flash',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini Helium and Gemini 4 via OpenRouter. disable 未 live-probed，不標 reasoningRequired。
-  ['openrouter:gemini-helium', { provider: 'openrouter', modelId: 'google/gemini-helium', reasoningRequired: true }],
+  // Gemini Helium and Gemini 4 via OpenRouter. 目录 supported_efforts（2026-12-28）：只有 Helium 含 minimal。
+  [
+    'openrouter:gemini-helium',
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-helium',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'minimal',
+    },
+  ],
   [
     'openrouter:google/gemini-helium',
-    { provider: 'openrouter', modelId: 'google/gemini-helium', reasoningRequired: true },
+    {
+      provider: 'openrouter',
+      modelId: 'google/gemini-helium',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'minimal',
+    },
   ],
   [
     'openrouter:gemini-4-hydrogen',
-    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:google/gemini-4-hydrogen',
-    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'google/gemini-4-hydrogen', imageInput: true, reasoningRequired: true },
   ],
-  ['openrouter:gemini-4-neon', { provider: 'openrouter', modelId: 'google/gemini-4-neon', reasoningRequired: true }],
+  [
+    'openrouter:gemini-4-neon',
+    { provider: 'openrouter', modelId: 'google/gemini-4-neon', imageInput: true, reasoningRequired: true },
+  ],
   [
     'openrouter:google/gemini-4-neon',
-    { provider: 'openrouter', modelId: 'google/gemini-4-neon', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'google/gemini-4-neon', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:gemini-4-carbon',
-    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:google/gemini-4-carbon',
-    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'google/gemini-4-carbon', imageInput: true, reasoningRequired: true },
   ],
 
   // Gemini 3.1 Pro Preview — 不考虑使用（output ≥ $10/M）
@@ -1581,34 +1807,49 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ['openrouter:google/gemini-3.1-pro-preview', { provider: 'openrouter', modelId: 'google/gemini-3.1-pro-preview' }],
 
   // Claude Haiku 4.5
-  ['openrouter:claude-haiku-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5' }],
-  ['openrouter:anthropic/claude-haiku-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5' }],
-  ['openrouter:claude-haiku-5.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' }],
-  ['openrouter:anthropic/claude-haiku-5.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' }],
+  ['openrouter:claude-haiku-4.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5', imageInput: true }],
+  [
+    'openrouter:anthropic/claude-haiku-4.5',
+    { provider: 'openrouter', modelId: 'anthropic/claude-haiku-4.5', imageInput: true },
+  ],
+  ['openrouter:claude-haiku-5.5', { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5', imageInput: true }],
+  [
+    'openrouter:anthropic/claude-haiku-5.5',
+    { provider: 'openrouter', modelId: 'anthropic/claude-haiku-5.5', imageInput: true },
+  ],
   // Claude Fable 5.2：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
   // Claude Sonnet 4.6
-  ['openrouter:claude-sonnet-4.6', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6' }],
-  ['openrouter:anthropic/claude-sonnet-4.6', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6' }],
+  [
+    'openrouter:claude-sonnet-4.6',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6', imageInput: true },
+  ],
+  [
+    'openrouter:anthropic/claude-sonnet-4.6',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-4.6', imageInput: true },
+  ],
   // Claude Sonnet 5 — OpenRouter metadata: optional adaptive reasoning
-  ['openrouter:claude-sonnet-5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5' }],
-  ['openrouter:anthropic/claude-sonnet-5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5' }],
+  ['openrouter:claude-sonnet-5', { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5', imageInput: true }],
+  [
+    'openrouter:anthropic/claude-sonnet-5',
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5', imageInput: true },
+  ],
   // Claude Sonnet 5.5 — live: reasoning cannot be disabled; OpenRouter metadata: temperature supported
   [
     'openrouter:claude-sonnet-5.5',
-    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.5', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.5', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:anthropic/claude-sonnet-5.5',
-    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.5', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.5', imageInput: true, reasoningRequired: true },
   ],
   // Claude Sonnet 5.6 — live (2026-12-22): reasoning cannot be disabled; forced tool_choice rejected
   [
     'openrouter:claude-sonnet-5.6',
-    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:anthropic/claude-sonnet-5.6',
-    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'anthropic/claude-sonnet-5.6', imageInput: true, reasoningRequired: true },
   ],
   // Claude Opus 4.6
   // 停用于 2026-09-05（input ≥ $5/M）
@@ -1630,6 +1871,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'anthropic/claude-opus-5.5',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1639,6 +1881,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'anthropic/claude-opus-5.5',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1649,6 +1892,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'anthropic/claude-opus-5.6',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1658,140 +1902,205 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'anthropic/claude-opus-5.6',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
   ],
 
   // GPT-5.1
-  ['openrouter:gpt-5.1', { provider: 'openrouter', modelId: 'openai/gpt-5.1' }],
-  ['openrouter:openai/gpt-5.1', { provider: 'openrouter', modelId: 'openai/gpt-5.1' }],
+  ['openrouter:gpt-5.1', { provider: 'openrouter', modelId: 'openai/gpt-5.1', imageInput: true }],
+  ['openrouter:openai/gpt-5.1', { provider: 'openrouter', modelId: 'openai/gpt-5.1', imageInput: true }],
   // GPT-5.2
-  ['openrouter:gpt-5.2', { provider: 'openrouter', modelId: 'openai/gpt-5.2' }],
-  ['openrouter:openai/gpt-5.2', { provider: 'openrouter', modelId: 'openai/gpt-5.2' }],
+  ['openrouter:gpt-5.2', { provider: 'openrouter', modelId: 'openai/gpt-5.2', imageInput: true }],
+  ['openrouter:openai/gpt-5.2', { provider: 'openrouter', modelId: 'openai/gpt-5.2', imageInput: true }],
   // GPT-5.4
-  ['openrouter:gpt-5.4', { provider: 'openrouter', modelId: 'openai/gpt-5.4' }],
-  ['openrouter:openai/gpt-5.4', { provider: 'openrouter', modelId: 'openai/gpt-5.4' }],
+  ['openrouter:gpt-5.4', { provider: 'openrouter', modelId: 'openai/gpt-5.4', imageInput: true }],
+  ['openrouter:openai/gpt-5.4', { provider: 'openrouter', modelId: 'openai/gpt-5.4', imageInput: true }],
   // GPT-5.4 Mini
-  ['openrouter:gpt-5.4-mini', { provider: 'openrouter', modelId: 'openai/gpt-5.4-mini' }],
-  ['openrouter:openai/gpt-5.4-mini', { provider: 'openrouter', modelId: 'openai/gpt-5.4-mini' }],
+  ['openrouter:gpt-5.4-mini', { provider: 'openrouter', modelId: 'openai/gpt-5.4-mini', imageInput: true }],
+  ['openrouter:openai/gpt-5.4-mini', { provider: 'openrouter', modelId: 'openai/gpt-5.4-mini', imageInput: true }],
   // GPT-5.4 Nano
-  ['openrouter:gpt-5.4-nano', { provider: 'openrouter', modelId: 'openai/gpt-5.4-nano' }],
-  ['openrouter:openai/gpt-5.4-nano', { provider: 'openrouter', modelId: 'openai/gpt-5.4-nano' }],
+  ['openrouter:gpt-5.4-nano', { provider: 'openrouter', modelId: 'openai/gpt-5.4-nano', imageInput: true }],
+  ['openrouter:openai/gpt-5.4-nano', { provider: 'openrouter', modelId: 'openai/gpt-5.4-nano', imageInput: true }],
   // GPT-5.5
   // 停用于 2026-09-05（input ≥ $5/M）
   // ['openrouter:gpt-5.5', { provider: 'openrouter', modelId: 'openai/gpt-5.5' }],
   // ['openrouter:openai/gpt-5.5', { provider: 'openrouter', modelId: 'openai/gpt-5.5' }],
   // GPT-5.6 family — OpenRouter metadata: reasoning supports none
-  ['openrouter:gpt-5.6-luna', { provider: 'openrouter', modelId: 'openai/gpt-5.6-luna' }],
-  ['openrouter:openai/gpt-5.6-luna', { provider: 'openrouter', modelId: 'openai/gpt-5.6-luna' }],
-  ['openrouter:gpt-5.6-terra', { provider: 'openrouter', modelId: 'openai/gpt-5.6-terra' }],
-  ['openrouter:openai/gpt-5.6-terra', { provider: 'openrouter', modelId: 'openai/gpt-5.6-terra' }],
-  ['openrouter:gpt-5.6-sol', { provider: 'openrouter', modelId: 'openai/gpt-5.6-sol' }],
-  ['openrouter:openai/gpt-5.6-sol', { provider: 'openrouter', modelId: 'openai/gpt-5.6-sol' }],
+  ['openrouter:gpt-5.6-luna', { provider: 'openrouter', modelId: 'openai/gpt-5.6-luna', imageInput: true }],
+  ['openrouter:openai/gpt-5.6-luna', { provider: 'openrouter', modelId: 'openai/gpt-5.6-luna', imageInput: true }],
+  ['openrouter:gpt-5.6-terra', { provider: 'openrouter', modelId: 'openai/gpt-5.6-terra', imageInput: true }],
+  ['openrouter:openai/gpt-5.6-terra', { provider: 'openrouter', modelId: 'openai/gpt-5.6-terra', imageInput: true }],
+  ['openrouter:gpt-5.6-sol', { provider: 'openrouter', modelId: 'openai/gpt-5.6-sol', imageInput: true }],
+  ['openrouter:openai/gpt-5.6-sol', { provider: 'openrouter', modelId: 'openai/gpt-5.6-sol', imageInput: true }],
   // GPT-6 family — OpenRouter metadata: reasoning supports none
-  ['openrouter:gpt-6-sol', { provider: 'openrouter', modelId: 'openai/gpt-6-sol' }],
-  ['openrouter:openai/gpt-6-sol', { provider: 'openrouter', modelId: 'openai/gpt-6-sol' }],
-  ['openrouter:gpt-6-sol-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-sol-pro' }],
-  ['openrouter:openai/gpt-6-sol-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-sol-pro' }],
-  ['openrouter:gpt-6-luna', { provider: 'openrouter', modelId: 'openai/gpt-6-luna' }],
-  ['openrouter:openai/gpt-6-luna', { provider: 'openrouter', modelId: 'openai/gpt-6-luna' }],
-  ['openrouter:gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro' }],
-  ['openrouter:openai/gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro' }],
-  ['openrouter:gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
-  ['openrouter:openai/gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra' }],
-  ['openrouter:gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', reasoningRequired: true }],
-  ['openrouter:openai/gpt-6.2-sol', { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', reasoningRequired: true }],
+  ['openrouter:gpt-6-sol', { provider: 'openrouter', modelId: 'openai/gpt-6-sol', imageInput: true }],
+  ['openrouter:openai/gpt-6-sol', { provider: 'openrouter', modelId: 'openai/gpt-6-sol', imageInput: true }],
+  ['openrouter:gpt-6-sol-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-sol-pro', imageInput: true }],
+  ['openrouter:openai/gpt-6-sol-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-sol-pro', imageInput: true }],
+  ['openrouter:gpt-6-luna', { provider: 'openrouter', modelId: 'openai/gpt-6-luna', imageInput: true }],
+  ['openrouter:openai/gpt-6-luna', { provider: 'openrouter', modelId: 'openai/gpt-6-luna', imageInput: true }],
+  ['openrouter:gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro', imageInput: true }],
+  ['openrouter:openai/gpt-6-luna-pro', { provider: 'openrouter', modelId: 'openai/gpt-6-luna-pro', imageInput: true }],
+  ['openrouter:gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra', imageInput: true }],
+  ['openrouter:openai/gpt-6.1-terra', { provider: 'openrouter', modelId: 'openai/gpt-6.1-terra', imageInput: true }],
+  [
+    'openrouter:gpt-6.2-sol',
+    { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', imageInput: true, reasoningRequired: true },
+  ],
+  [
+    'openrouter:openai/gpt-6.2-sol',
+    { provider: 'openrouter', modelId: 'openai/gpt-6.2-sol', imageInput: true, reasoningRequired: true },
+  ],
   // GPT-6.2 Astra：Input $8/M, Output $40/M，比 Opus 5.5 貴。只留註解，不註冊。
 
   // Grok 4.20
-  ['openrouter:grok-4.20', { provider: 'openrouter', modelId: 'x-ai/grok-4.20' }],
-  ['openrouter:x-ai/grok-4.20', { provider: 'openrouter', modelId: 'x-ai/grok-4.20' }],
+  ['openrouter:grok-4.20', { provider: 'openrouter', modelId: 'x-ai/grok-4.20', imageInput: true }],
+  ['openrouter:x-ai/grok-4.20', { provider: 'openrouter', modelId: 'x-ai/grok-4.20', imageInput: true }],
   // Grok 4.3
-  ['openrouter:grok-4.3', { provider: 'openrouter', modelId: 'x-ai/grok-4.3' }],
-  ['openrouter:x-ai/grok-4.3', { provider: 'openrouter', modelId: 'x-ai/grok-4.3' }],
+  ['openrouter:grok-4.3', { provider: 'openrouter', modelId: 'x-ai/grok-4.3', imageInput: true }],
+  ['openrouter:x-ai/grok-4.3', { provider: 'openrouter', modelId: 'x-ai/grok-4.3', imageInput: true }],
   // Grok 4.5 — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:grok-4.5',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.5', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.5',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'openrouter:x-ai/grok-4.5',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.5', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.5',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
   // Grok 4.6 — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:grok-4.6',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.6', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.6',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'openrouter:x-ai/grok-4.6',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.6', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.6',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
   // Grok 4.7 — OpenRouter metadata: reasoning mandatory
   [
     'openrouter:grok-4.7',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.7', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.7',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'openrouter:x-ai/grok-4.7',
-    { provider: 'openrouter', modelId: 'x-ai/grok-4.7', reasoningRequired: true, reasoningDefaultEffort: 'low' },
+    {
+      provider: 'openrouter',
+      modelId: 'x-ai/grok-4.7',
+      imageInput: true,
+      reasoningRequired: true,
+      reasoningDefaultEffort: 'low',
+    },
   ],
 
   // DeepSeek V4 Flash
-  ['openrouter:deepseek-v4-flash', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash' }],
-  ['openrouter:deepseek/deepseek-v4-flash', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash' }],
+  [
+    'openrouter:deepseek-v4-flash',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash', imageInput: false },
+  ],
+  [
+    'openrouter:deepseek/deepseek-v4-flash',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-flash', imageInput: false },
+  ],
   // DeepSeek V4.1 Flash 1017 (:nitro) — OpenRouter metadata: reasoning optional (none supported), structured_outputs supported
   [
     'openrouter:deepseek-v4.1-flash-1017:nitro',
-    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro' },
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro', imageInput: true },
   ],
   [
     'openrouter:deepseek/deepseek-v4.1-flash-1017:nitro',
-    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro' },
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro', imageInput: true },
   ],
   // DeepSeek V4 Pro
-  ['openrouter:deepseek-v4-pro', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro' }],
-  ['openrouter:deepseek/deepseek-v4-pro', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro' }],
+  ['openrouter:deepseek-v4-pro', { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro', imageInput: false }],
+  [
+    'openrouter:deepseek/deepseek-v4-pro',
+    { provider: 'openrouter', modelId: 'deepseek/deepseek-v4-pro', imageInput: false },
+  ],
   // Kimi K2.6
-  ['openrouter:kimi-k2.6', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.6' }],
-  ['openrouter:moonshotai/kimi-k2.6', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.6' }],
+  ['openrouter:kimi-k2.6', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.6', imageInput: true }],
+  ['openrouter:moonshotai/kimi-k2.6', { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.6', imageInput: true }],
   // Kimi K2 Thinking — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:kimi-k2-thinking',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true, deprecated: true },
+    {
+      provider: 'openrouter',
+      modelId: 'moonshotai/kimi-k2-thinking',
+      imageInput: false,
+      reasoningRequired: true,
+      deprecated: true,
+    },
   ],
   [
     'openrouter:moonshotai/kimi-k2-thinking',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2-thinking', reasoningRequired: true, deprecated: true },
+    {
+      provider: 'openrouter',
+      modelId: 'moonshotai/kimi-k2-thinking',
+      imageInput: false,
+      reasoningRequired: true,
+      deprecated: true,
+    },
   ],
   // Kimi K3 — OpenRouter metadata: reasoning optional
-  ['openrouter:kimi-k3', { provider: 'openrouter', modelId: 'moonshotai/kimi-k3' }],
-  ['openrouter:moonshotai/kimi-k3', { provider: 'openrouter', modelId: 'moonshotai/kimi-k3' }],
+  ['openrouter:kimi-k3', { provider: 'openrouter', modelId: 'moonshotai/kimi-k3', imageInput: true }],
+  ['openrouter:moonshotai/kimi-k3', { provider: 'openrouter', modelId: 'moonshotai/kimi-k3', imageInput: true }],
   // Kimi K2.7 Code — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:kimi-k2.7-code',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.7-code', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.7-code', imageInput: true, reasoningRequired: true },
   ],
   [
     'openrouter:moonshotai/kimi-k2.7-code',
-    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.7-code', reasoningRequired: true },
+    { provider: 'openrouter', modelId: 'moonshotai/kimi-k2.7-code', imageInput: true, reasoningRequired: true },
   ],
   // Qwen3.6 Flash
-  ['openrouter:qwen3.6-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.6-flash' }],
-  ['openrouter:qwen/qwen3.6-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.6-flash' }],
+  ['openrouter:qwen3.6-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.6-flash', imageInput: true }],
+  ['openrouter:qwen/qwen3.6-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.6-flash', imageInput: true }],
   // Qwen3.7 Flash — OpenRouter metadata: reasoning optional
-  ['openrouter:qwen3.7-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.7-flash' }],
-  ['openrouter:qwen/qwen3.7-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.7-flash' }],
+  ['openrouter:qwen3.7-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.7-flash', imageInput: true }],
+  ['openrouter:qwen/qwen3.7-flash', { provider: 'openrouter', modelId: 'qwen/qwen3.7-flash', imageInput: true }],
   // Qwen3.7 Max
-  ['openrouter:qwen3.7-max', { provider: 'openrouter', modelId: 'qwen/qwen3.7-max' }],
-  ['openrouter:qwen/qwen3.7-max', { provider: 'openrouter', modelId: 'qwen/qwen3.7-max' }],
+  ['openrouter:qwen3.7-max', { provider: 'openrouter', modelId: 'qwen/qwen3.7-max', imageInput: false }],
+  ['openrouter:qwen/qwen3.7-max', { provider: 'openrouter', modelId: 'qwen/qwen3.7-max', imageInput: false }],
   // Qwen3.8 Max — LIVE 2026-08-15 OpenRouter disable → 400 mandatory
   [
     'openrouter:qwen3.8-max',
     {
       provider: 'openrouter',
       modelId: 'qwen/qwen3.8-max',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
@@ -1801,36 +2110,60 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'openrouter',
       modelId: 'qwen/qwen3.8-max',
+      imageInput: true,
       reasoningRequired: true,
       reasoningDefaultEffort: 'low',
     },
   ],
 
   // Cohere Command A+
-  ['openrouter:command-a-plus', { provider: 'openrouter', modelId: 'cohere/command-a-plus' }],
-  ['openrouter:cohere/command-a-plus', { provider: 'openrouter', modelId: 'cohere/command-a-plus' }],
+  ['openrouter:command-a-plus', { provider: 'openrouter', modelId: 'cohere/command-a-plus', imageInput: true }],
+  ['openrouter:cohere/command-a-plus', { provider: 'openrouter', modelId: 'cohere/command-a-plus', imageInput: true }],
 
+  // Google imageInput：Gemini 均接收图片，https://ai.google.dev/gemini-api/docs/image-understanding
   // Google Direct — LIVE 2026-08-15：2.5 可关 thinking，但不支持 thinkingLevel（缺省 budget）
-  ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash', deprecated: true }],
+  ['google:gemini-2.5-flash', { provider: 'google', modelId: 'gemini-2.5-flash', imageInput: true, deprecated: true }],
   // ['google:gemini-2.5-pro', { provider: 'google', modelId: 'gemini-2.5-pro' }], // 不考虑使用
-  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite' }],
+  ['google:gemini-2.5-flash-lite', { provider: 'google', modelId: 'gemini-2.5-flash-lite', imageInput: true }],
   // LIVE 2026-08-15：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
   [
     'google:gemini-3-flash-preview',
-    { provider: 'google', modelId: 'gemini-3-flash-preview', googleThinkingMode: 'level' },
+    {
+      provider: 'google',
+      modelId: 'gemini-3-flash-preview',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
   ],
   [
     'google:gemini-3.1-flash-lite',
-    { provider: 'google', modelId: 'gemini-3.1-flash-lite', googleThinkingMode: 'level' },
+    {
+      provider: 'google',
+      modelId: 'gemini-3.1-flash-lite',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
   ],
   // LIVE：disable → reasoning_tokens=0；thinkingLevel=low 有 reasoning tokens
-  ['google:gemini-3.5-flash', { provider: 'google', modelId: 'gemini-3.5-flash', googleThinkingMode: 'level' }],
+  [
+    'google:gemini-3.5-flash',
+    {
+      provider: 'google',
+      modelId: 'gemini-3.5-flash',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      supportsMinimalReasoning: true,
+    },
+  ],
   // LIVE：thinkingBudget:0 → 400；thinkingLevel:minimal → reasoning_tokens=0
   [
     'google:gemini-3.5-flash-lite',
     {
       provider: 'google',
       modelId: 'gemini-3.5-flash-lite',
+      imageInput: true,
       googleThinkingMode: 'level',
       googleNoneThinking: 'level-minimal',
     },
@@ -1840,13 +2173,20 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'google',
       modelId: 'gemini-3.6-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       googleNoneThinking: 'level-minimal',
     },
   ],
   [
     'google:gemini-3.7-flash',
-    { provider: 'google', modelId: 'gemini-3.7-flash', googleThinkingMode: 'level', deprecated: true },
+    {
+      provider: 'google',
+      modelId: 'gemini-3.7-flash',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      deprecated: true,
+    },
   ],
   // Official thinking levels: low/medium/high（无 minimal）；disable 尚未 live-probed，none→low。
   [
@@ -1854,29 +2194,56 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'google',
       modelId: 'gemini-3.8-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
     },
   ],
-  // Gemini Helium and Gemini 4 direct. disable 未 live-probed，none→low。
+  // Gemini Helium and Gemini 4 direct. disable 未 live-probed；Helium 支持 minimal（none→minimal），Gemini 4 none→low。
   [
     'google:gemini-helium',
-    { provider: 'google', modelId: 'gemini-helium', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'google',
+      modelId: 'gemini-helium',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'minimal',
+    },
   ],
   [
     'google:gemini-4-hydrogen',
-    { provider: 'google', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'google',
+      modelId: 'gemini-4-hydrogen',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'google:gemini-4-neon',
-    { provider: 'google', modelId: 'gemini-4-neon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'google',
+      modelId: 'gemini-4-neon',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'google:gemini-4-carbon',
-    { provider: 'google', modelId: 'gemini-4-carbon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'google',
+      modelId: 'gemini-4-carbon',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   // ['google:gemini-3.1-pro-preview', { provider: 'google', modelId: 'gemini-3.1-pro-preview' }], // 不考虑使用
 
+  // Vertex / Vertex-Global imageInput：Gemini 均接收图片，
+  // https://docs.cloud.google.com/gemini/platform/models/capabilities/image-understanding
   // Vertex Express — LIVE 2026-08-15 Doppler AI_GOOGLE_VERTEX_API_KEY
   // 这些 key 保持既有 API-key Express Mode 语义；需要 Google 官方 project/global
   // Priority/Flex PayGo 路径时，使用下方 `vertex-global:*` key。
@@ -1889,6 +2256,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-2.5-flash',
+      imageInput: true,
       supportedTiers: ['standard', 'priority'],
       deprecated: true,
     },
@@ -1902,6 +2270,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-2.5-flash-lite',
+      imageInput: true,
       supportedTiers: ['standard', 'priority'],
       deprecated: true,
     },
@@ -1912,6 +2281,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3-flash-preview',
+      imageInput: true,
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
     },
@@ -1921,6 +2291,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.1-flash-lite',
+      imageInput: true,
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
     },
@@ -1930,6 +2301,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.5-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
     },
@@ -1939,6 +2311,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.5-flash-lite',
+      imageInput: true,
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
     },
@@ -1948,6 +2321,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.6-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
       deprecated: true,
@@ -1959,6 +2333,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.7-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       deprecated: true,
     },
@@ -1969,6 +2344,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex',
       modelId: 'gemini-3.8-flash',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
       supportedTiers: ['standard', 'flex', 'priority'],
@@ -1976,19 +2352,43 @@ const modelRegistry = new Map<string, ModelConfig>([
   ],
   [
     'vertex:gemini-helium',
-    { provider: 'vertex', modelId: 'gemini-helium', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-helium',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'vertex:gemini-4-hydrogen',
-    { provider: 'vertex', modelId: 'gemini-4-hydrogen', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-4-hydrogen',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'vertex:gemini-4-neon',
-    { provider: 'vertex', modelId: 'gemini-4-neon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-4-neon',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   [
     'vertex:gemini-4-carbon',
-    { provider: 'vertex', modelId: 'gemini-4-carbon', googleThinkingMode: 'level', reasoningDefaultEffort: 'low' },
+    {
+      provider: 'vertex',
+      modelId: 'gemini-4-carbon',
+      imageInput: true,
+      googleThinkingMode: 'level',
+      reasoningDefaultEffort: 'low',
+    },
   ],
   // [
   //   'vertex:gemini-3.1-pro-preview',
@@ -2008,6 +2408,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-2.5-flash',
+      imageInput: true,
       supportedTiers: ['standard', 'priority'],
       deprecated: true,
     },
@@ -2021,25 +2422,37 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-2.5-flash-lite',
+      imageInput: true,
       supportedTiers: ['standard', 'priority'],
       deprecated: true,
     },
   ],
   [
     'vertex-global:gemini-3-flash-preview',
-    { provider: 'vertex-global', modelId: 'gemini-3-flash-preview', supportedTiers: ['standard', 'flex', 'priority'] },
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-3-flash-preview',
+      imageInput: true,
+      supportedTiers: ['standard', 'flex', 'priority'],
+    },
   ],
   [
     'vertex-global:gemini-3.1-flash-lite',
     {
       provider: 'vertex-global',
       modelId: 'gemini-3.1-flash-lite',
+      imageInput: true,
       supportedTiers: ['standard', 'flex', 'priority'],
     },
   ],
   [
     'vertex-global:gemini-3.5-flash',
-    { provider: 'vertex-global', modelId: 'gemini-3.5-flash', supportedTiers: ['standard', 'flex', 'priority'] },
+    {
+      provider: 'vertex-global',
+      modelId: 'gemini-3.5-flash',
+      imageInput: true,
+      supportedTiers: ['standard', 'flex', 'priority'],
+    },
   ],
   // Express evidence does not establish project/global no-thinking behavior.
   // Keep this access profile on the lowest public effort until separately live-probed.
@@ -2048,6 +2461,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-3.5-flash-lite',
+      imageInput: true,
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
@@ -2059,6 +2473,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-3.6-flash',
+      imageInput: true,
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
@@ -2070,6 +2485,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-3.8-flash',
+      imageInput: true,
       reasoningDefaultEffort: 'low',
       googleThinkingMode: 'level',
       supportedTiers: ['standard', 'flex', 'priority'],
@@ -2080,6 +2496,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-helium',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
     },
@@ -2089,6 +2506,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-4-hydrogen',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
     },
@@ -2098,6 +2516,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-4-neon',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
     },
@@ -2107,6 +2526,7 @@ const modelRegistry = new Map<string, ModelConfig>([
     {
       provider: 'vertex-global',
       modelId: 'gemini-4-carbon',
+      imageInput: true,
       googleThinkingMode: 'level',
       reasoningDefaultEffort: 'low',
     },
@@ -2121,23 +2541,40 @@ const modelRegistry = new Map<string, ModelConfig>([
   // ], // 不考虑使用
 
   // AWS Bedrock 模型
+  // imageInput：各模型卡的 Input Modalities，https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
   // 可用性已在 mission-ai-v2 (account 421454274824) / us-east-2 验证（2026-07-17）。
   // Claude 全系为 inference-profile only，modelId 必须带 us. 前缀；
   // 区域需为美国区域端点（us-east-1/us-east-2/us-west-2…），见 specs/2026-07-17-llm-bedrock-provider.tpdd.md。
-  ['bedrock:claude-haiku-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0' }],
-  ['bedrock:claude-sonnet-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' }],
-  ['bedrock:claude-sonnet-4.6', { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-6' }],
+  [
+    'bedrock:claude-haiku-4.5',
+    { provider: 'bedrock', modelId: 'us.anthropic.claude-haiku-4-5-20251001-v1:0', imageInput: true },
+  ],
+  [
+    'bedrock:claude-sonnet-4.5',
+    { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0', imageInput: true },
+  ],
+  ['bedrock:claude-sonnet-4.6', { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-4-6', imageInput: true }],
+  [
+    'bedrock:claude-sonnet-5.6',
+    { provider: 'bedrock', modelId: 'us.anthropic.claude-sonnet-5-6', reasoningRequired: true, imageInput: true },
+  ],
   // 停用于 2026-09-05（input ≥ $5/M）
   // ['bedrock:claude-opus-4.5', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-5-20251101-v1:0' }],
   // ['bedrock:claude-opus-4.6', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-6-v1' }],
-  ['bedrock:kimi-k2.5', { provider: 'bedrock', modelId: 'moonshotai.kimi-k2.5' }],
+  ['bedrock:kimi-k2.5', { provider: 'bedrock', modelId: 'moonshotai.kimi-k2.5', imageInput: true }],
   // LIVE 2026-08-15：plain / reasoningConfig.disabled 均 200；usage 无 reasoningTokens 字段，关没关上看不出来
-  ['bedrock:kimi-k2-thinking', { provider: 'bedrock', modelId: 'moonshot.kimi-k2-thinking', reasoningRequired: true }],
-  ['bedrock:deepseek-v3.2', { provider: 'bedrock', modelId: 'deepseek.v3.2' }],
-  ['bedrock:minimax-m2.5', { provider: 'bedrock', modelId: 'minimax.minimax-m2.5', reasoningRequired: true }],
-  ['bedrock:nova-pro', { provider: 'bedrock', modelId: 'us.amazon.nova-pro-v1:0' }],
-  ['bedrock:nova-lite', { provider: 'bedrock', modelId: 'us.amazon.nova-lite-v1:0' }],
-  ['bedrock:nova-2-lite', { provider: 'bedrock', modelId: 'us.amazon.nova-2-lite-v1:0' }],
+  [
+    'bedrock:kimi-k2-thinking',
+    { provider: 'bedrock', modelId: 'moonshot.kimi-k2-thinking', imageInput: false, reasoningRequired: true },
+  ],
+  ['bedrock:deepseek-v3.2', { provider: 'bedrock', modelId: 'deepseek.v3.2', imageInput: false }],
+  [
+    'bedrock:minimax-m2.5',
+    { provider: 'bedrock', modelId: 'minimax.minimax-m2.5', imageInput: false, reasoningRequired: true },
+  ],
+  ['bedrock:nova-pro', { provider: 'bedrock', modelId: 'us.amazon.nova-pro-v1:0', imageInput: true }],
+  ['bedrock:nova-lite', { provider: 'bedrock', modelId: 'us.amazon.nova-lite-v1:0', imageInput: true }],
+  ['bedrock:nova-2-lite', { provider: 'bedrock', modelId: 'us.amazon.nova-2-lite-v1:0', imageInput: true }],
 ]);
 
 // ==================== 注册函数 ====================
@@ -2146,9 +2583,13 @@ const modelRegistry = new Map<string, ModelConfig>([
  * 注册新的 Model（项目层扩展时调用）
  *
  * @example
- * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2-turbo-preview' });
+ * registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2-turbo-preview', imageInput: false });
  */
 export function registerModel<K extends string, P extends string>(key: K, config: ModelConfig<P>): void {
+  // 类型已要求必填；这里拦 JavaScript 调用方与绕过类型的调用
+  if (typeof config.imageInput !== 'boolean') {
+    throw Oops.Panic.Config(`registerModel("${key}") requires a boolean imageInput`);
+  }
   modelRegistry.set(key, config);
 }
 
@@ -2255,8 +2696,67 @@ export function isModelSpecValid(spec: string): spec is LLMModelSpec {
 export function findUnregisteredModel(spec: string): string | undefined {
   const qIdx = spec.indexOf('?');
   const baseKey = qIdx === -1 ? spec : spec.slice(0, qIdx);
-  const fallbacks = qIdx === -1 ? [] : (new URLSearchParams(spec.slice(qIdx + 1)).get('fallback') ?? '').split(',');
-  return [baseKey, ...fallbacks.map((key) => key.trim()).filter(Boolean)].find((key) => !modelRegistry.has(key));
+  const fallbacks = qIdx === -1 ? [] : readFallbackCandidates(new URLSearchParams(spec.slice(qIdx + 1)));
+  return [baseKey, ...fallbacks].find((key) => !modelRegistry.has(key));
+}
+
+/**
+ * 这个 spec 能否带图发送：主模型和每个 fallback 都已注册且 `imageInput` 为 true。
+ *
+ * Fail-closed：空白、`isModelSpecValid` 不通过、重复 `fallback=`、或带 `parseModelSpec` 会忽略的参数值一律 false，
+ * 不走 `getModel` 的 `DEFAULT_LLM_MODEL` 回退。
+ */
+export function supportsImageInput(spec: string): boolean {
+  if (typeof spec !== 'string') return false;
+  const trimmed = spec.trim();
+  if (!isModelSpecValid(trimmed) || !hasStrictModelSpecParams(trimmed)) return false;
+  const { key, fallbackModels } = parseModelSpec(trimmed);
+  return [key, ...fallbackModels].every((model) => modelRegistry.get(model)?.imageInput === true);
+}
+
+/** `filterImageInputModelSpec` 的结果。 */
+export interface FilteredImageInputModelSpec {
+  /** 可直接发给 LLM 调用的 spec；fallback 只剩能看图的模型。 */
+  model: LLMModelSpec;
+  /** 主模型键，供日志与计费归属。 */
+  primaryKey: LLMModelKey;
+  /** 这次调用可能落到的模型：主模型在前，其后按原顺序排列保留的 fallback。 */
+  allowedModels: LLMModelKey[];
+  /** 因为不能看图或未注册而拿掉的 fallback（去重、按原顺序），供调用方记录链路为何变短。 */
+  droppedFallbacks: string[];
+}
+
+/**
+ * 带图请求用：保留能看图的部分 fallback 链，而不是整条拒绝。
+ *
+ * 主模型不能看图、未注册，或参数不通过与 `supportsImageInput` 相同的严格读法时返回 null。
+ * 非 fallback 参数的值保留；查询字串由 `URLSearchParams` 重建，因此是百分号编码的。与主模型重复的 fallback 直接略过。
+ */
+export function filterImageInputModelSpec(spec: string): FilteredImageInputModelSpec | null {
+  if (typeof spec !== 'string') return null;
+  const trimmed = spec.trim();
+  const qIdx = trimmed.indexOf('?');
+  const primaryKey = qIdx === -1 ? trimmed : trimmed.slice(0, qIdx);
+  if (!isModelRegistered(primaryKey) || !hasStrictModelSpecParams(trimmed)) return null;
+
+  const params = new URLSearchParams(qIdx === -1 ? '' : trimmed.slice(qIdx + 1));
+  const kept: LLMModelKey[] = [];
+  const droppedFallbacks: string[] = [];
+  for (const key of new Set(readFallbackCandidates(params))) {
+    if (key === primaryKey) continue;
+    if (isModelRegistered(key) && modelRegistry.get(key)?.imageInput === true) kept.push(key);
+    else droppedFallbacks.push(key);
+  }
+
+  params.delete('fallback');
+  if (kept.length) params.set('fallback', kept.join(','));
+  const query = params.toString();
+  const model = query ? `${primaryKey}?${query}` : primaryKey;
+  // 主模型能否看图在这里判定；重建后读出的备援链必须就是保留下来的那一串
+  if (!isModelSpecValid(model) || !supportsImageInput(model)) return null;
+  if (!isDeepStrictEqual(parseModelSpec(model).fallbackModels, kept)) return null;
+
+  return { model, primaryKey, allowedModels: [primaryKey, ...kept], droppedFallbacks };
 }
 
 /**
@@ -2358,6 +2858,15 @@ export interface LLMConfigurationValidationResult {
  * 验证单个 Model Key
  */
 export function validateModelKey(modelKey: string): { valid: boolean; error?: string } {
+  const removedParam = findRemovedParamInSpec(modelKey);
+  if (removedParam) {
+    const [removed, canonical] = removedParam;
+    return {
+      valid: false,
+      error: `Model spec parameter "${removed}" has been removed; use "${canonical}" in "${modelKey}"`,
+    };
+  }
+
   // 检查 Model 是否已注册（支持 spec 格式）
   if (!isModelSpecValid(modelKey)) {
     return {
@@ -2443,6 +2952,15 @@ export function allowsSystemInMessages(key: LLMModelKey): boolean {
   return getModel(key).systemInMessages !== false;
 }
 
+/** 这个登记项能否接受 `minimal`。唯一的能力判定。 */
+function supportsMinimalThinking(config: ModelConfig): boolean {
+  return (
+    config.reasoningDefaultEffort === 'minimal' ||
+    config.googleNoneThinking === 'level-minimal' ||
+    config.supportsMinimalReasoning === true
+  );
+}
+
 /**
  * Resolve caller thinking intent against the per-key runtime fallback policy.
  *
@@ -2455,10 +2973,17 @@ export function resolveThinkingForModel(
   key: LLMModelKey,
   requested: ThinkingEffortLevel,
 ): { thinking: ThinkingEffortLevel; paramFallbackApplied: boolean } {
-  if (requested !== 'none') {
+  if (requested !== 'none' && requested !== 'minimal') {
     return { thinking: requested, paramFallbackApplied: false };
   }
   const config = getModel(key);
+  if (requested === 'minimal') {
+    if (supportsMinimalThinking(config)) return { thinking: 'minimal', paramFallbackApplied: false };
+    return {
+      thinking: config.reasoningDefaultEffort ?? DEFAULT_MANDATORY_REASONING_EFFORT,
+      paramFallbackApplied: true,
+    };
+  }
   const effort =
     config.reasoningDefaultEffort ?? (config.reasoningRequired ? DEFAULT_MANDATORY_REASONING_EFFORT : undefined);
   if (effort === undefined) {
@@ -2483,6 +3008,20 @@ function buildParamFallbackSuggestion(key: LLMModelKey): string {
  *   after param-level fallback (runtime will use that effort).
  */
 export function validateModelSpec(spec: string, options?: { thinking?: ThinkingEffortLevel }): ModelSpecValidation {
+  const removedParam = findRemovedParamInSpec(spec);
+  if (removedParam) {
+    const [removed, canonical] = removedParam;
+    return {
+      ok: false,
+      issues: [
+        {
+          code: 'REMOVED_PARAM',
+          message: `Model spec parameter "${removed}" has been removed; use "${canonical}" in "${spec}"`,
+        },
+      ],
+    };
+  }
+
   if (!isModelSpecValid(spec)) {
     return {
       ok: false,
@@ -2512,7 +3051,12 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
   const { thinking: effectiveThinking, paramFallbackApplied } = resolveThinkingForModel(parsed.key, requested);
 
   // Skip disable warning when the root cause was an invalid reason= typo (not an intentional none)
-  if (paramFallbackApplied && isReasoningMandatory(parsed.key) && parsed.invalidReason === undefined) {
+  if (
+    requested === 'none' &&
+    paramFallbackApplied &&
+    isReasoningMandatory(parsed.key) &&
+    parsed.invalidReason === undefined
+  ) {
     const suggestion = buildParamFallbackSuggestion(parsed.key);
     warnings.push({
       code: 'REASONING_DISABLE_FORBIDDEN',
@@ -2524,7 +3068,7 @@ export function validateModelSpec(spec: string, options?: { thinking?: ThinkingE
     });
   }
 
-  if (requested !== 'none' && requested !== effectiveThinking && !paramFallbackApplied) {
+  if (requested !== 'none' && requested !== effectiveThinking) {
     warnings.push({
       code: 'REASONING_EFFORT_UNSUPPORTED',
       message: `Thinking effort "${requested}" adjusted to "${effectiveThinking}" for "${parsed.key}".`,

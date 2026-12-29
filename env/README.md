@@ -46,7 +46,7 @@ The settings client is structural (`ISysAppSettingClient`). Its write formats ar
 
 ## Verification
 
-Run normal checks with `bun run typecheck`, `bun run typecheck:tsc`, `bun run lint`, and `bun test`.
+Run normal checks with `bun run typecheck`, `bun run typecheck:tsc`, `bun run lint`, and `bun run test` (which sets the 30s per-test timeout).
 
 For the PostgreSQL port exercise, set `SETTINGS_TEST_DATABASE_URL` to a disposable database and run:
 

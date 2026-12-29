@@ -988,7 +988,11 @@ describe('bedrock request payload', () => {
   it('adaptive-only model emits thinking.type=adaptive + output_config.effort', async () => {
     // 注册的 12 个 key 均非 adaptive-only（opus-4.7 因账户未开通已移除），
     // 用 registerModel 扩展点注册测试专用 key 覆盖 adaptive 家族 wire shape。
-    registerModel('bedrock:test-adaptive-only', { provider: 'bedrock', modelId: 'us.anthropic.claude-opus-4-8' });
+    registerModel('bedrock:test-adaptive-only', {
+      provider: 'bedrock',
+      modelId: 'us.anthropic.claude-opus-4-8',
+      imageInput: true,
+    });
 
     await callIgnoringError(() =>
       LLM.generateText({
@@ -1006,6 +1010,34 @@ describe('bedrock request payload', () => {
     expect(additional.thinking).toEqual({ type: 'adaptive' });
     expect(additional.output_config).toEqual({ effort: 'low' });
     expect(JSON.stringify(additional)).not.toContain('budget_tokens');
+  });
+
+  it.each([
+    ['none', 'low'],
+    ['medium', 'medium'],
+  ])('claude-sonnet-5.6 reason=%s sends adaptive thinking at effort %s and no temperature', async (reason, effort) => {
+    await callIgnoringError(() =>
+      LLM.generateText({
+        id: 'bedrock-sonnet-5-6',
+        model: `bedrock:claude-sonnet-5.6?reason=${reason}` as LLMModelSpec,
+        instructions: TEST_INSTRUCTIONS,
+        messages: SIMPLE_MESSAGE,
+        temperature: 0.7,
+        maxRetries: 0,
+      }),
+    );
+
+    expect(capturedRequests[0]?.url).toContain('us.anthropic.claude-sonnet-5-6');
+    const body = firstJsonBody();
+    // The whole field, so a change in what the SDK adds is seen. block_binding and its beta come from
+    // @ai-sdk/amazon-bedrock's capability entry for this model, not from this library.
+    expect(body.additionalModelRequestFields).toEqual({
+      anthropic_beta: ['thinking-binding-controls-2026-08-01'],
+      thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+      output_config: { effort },
+    });
+    expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    expect(JSON.stringify(body)).not.toContain('temperature');
   });
 
   it('M12: reasoningRequired model with reason=none never receives disable options', async () => {

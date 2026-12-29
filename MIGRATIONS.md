@@ -1,5 +1,99 @@
 # Migrations
 
+## `AppConfigure.sync()` now resets cleared or deleted database overrides to the startup baseline
+
+Previously, `AppConfigure.syncFromDB` skipped fields whose stored value was `null`, blank (for non-`string` formats), or deleted, leaving
+the previous database override in `vars` and `SysEnv` until restart. It also turned invalid JSON into `null` and counted it as missing.
+
+- **`AppConfigure.sync()`** now passes `baseline: this.originalVars`, taking the same startup baseline source as
+  `createEnvConfig().sync()` (startup environment values taking precedence over declared defaults). When scope resolution
+  (`scoped → shared`) finds no effective database override, `vars` and `SysEnv` return to the baseline value and
+  `stats.runtimeOverridesReset` is incremented (idempotent when unchanged). A stored value counts as no override when it is `null`,
+  or blank / JSON `null` for non-`string` formats, or its row is gone. Deleting only the project row while a shared row still holds a
+  value falls back to the shared value first (the existing `scoped → shared` priority). An explicit empty string `''` on a
+  `format: 'string'` field remains a valid override.
+- **Invalid JSON and invalid values remain Safe-Reject:** malformed JSON now increments `stats.runtimeInvalidDBValue` and keeps the
+  previous effective value instead of counting as missing or resetting to baseline.
+- **Static `AppConfigure.syncFromDB()` callers** keep the existing skip behavior unless they pass `options.baseline`.
+  `declaredDefaults` remains purely code-declared defaults for metadata writes and conflict detection.
+
+## `reason=minimal`, and several Gemini routes now default to `minimal`
+
+`ThinkingEffort` and `?reason=` accept `minimal`. A model that does not support it is raised to its default effort (`low`) instead of
+failing. With no reason (or `reason=none`), these routes now send `minimal` where they sent `low`: `google:gemini-helium`,
+`openrouter:gemini-helium`, and OpenRouter `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`. `vertex:` and
+`vertex-global:` routes are unchanged.
+
+**Check `buildOpenRouterRequest` specs.** One request carries one effort, so a spec whose primary is one of the models above now throws
+when any fallback does not support `minimal`. That is most models, not only newer Gemini ones: `gemini-4-neon`, `gemini-3.8-flash`,
+`claude-sonnet-5`, `gpt-6-luna`, `grok-4.5`, `glm-5.3-flash` and `gemma-4-31b-it` were all accepted before and are refused now. Add
+`?reason=low` to keep the chain.
+
+## `ModelConfig.imageInput` is required
+
+Every registered model now states whether it accepts image input. A `registerModel` call without it no longer type-checks, and at
+runtime throws `Oops.Panic.Config` (`oopsCode: 'GN11'`).
+
+```ts
+registerModel('moonshot:kimi-k2', { provider: 'moonshot', modelId: 'kimi-k2', imageInput: false });
+```
+
+Two functions read the fact, so callers can drop hand-written lists of models that see images:
+
+- `supportsImageInput(spec)` is `true` only when the primary model and every `fallback` are registered and accept images. Unknown keys
+  and removed parameters return `false`; `DEFAULT_LLM_MODEL` is never substituted.
+- `filterImageInputModelSpec(spec)` returns a spec that keeps only the image-capable fallbacks, plus the dropped ones, or `null` when the
+  primary model cannot take images.
+- Both refuse any known parameter given more than once, an `openrouter.routing` name that is not registered (register it with
+  `registerOpenRouterRoutingProfile` first), and any value that `parseModelSpec` would warn about and ignore. The query string returned by
+  `filterImageInputModelSpec` is percent-encoded.
+
+## Internal, config, and upstream Decision 400/422 errors are now `Oops.Panic` (500) instead of `Oops.Validation` (400)
+
+21 call sites inside this library previously threw `Oops.Validation` (HTTP `400`, `0x0101GN01`, echoing internal/provider English text into
+`userMessage`) for configuration errors, programmer invariant violations, or upstream Decision API HTTP `400`/`422` rejections:
+
+- **Configuration failures (`Oops.Panic.Config`, HTTP `500`, `0x0402GN11`, `服务配置异常，请联系管理员`)**:
+  `env/src/schema-config-sync.ts` (3 sites: format mismatch, invalid JSON, schema snapshot rejected) and `nest/src/boot/bootstrap.ts`
+  (`missingSchema: 'reject'` on DTOs without a bound Standard Schema).
+- **Internal caller/invariant violations (`Oops.Panic.Invariant`, HTTP `500`, `0x0403GN08`, `系统内部状态异常，请稍后重试`)**:
+  `utils/src/prompt.ts` (`formatLocalDateTime` missing/invalid timezone), `features/llm/batch/llm-batch.class.ts` (all 6 sites: empty model,
+  invalid batch params, duplicate `custom_id`, empty `batchId` in `get`/`cancel`, non-completed batch in `getResults`), `features/llm/decide/d.ts`
+  (`D.band` / `D.choiceBand` invalid thresholds), `features/llm/decide/decide.client.ts` (6 sites: unsupported binary `DataContent`, `fileUri` on
+  TypeSafe/OpenAI, unsupported question type on Google/OpenAI, empty `questions`), and `features/llm/decide/decide.errors.ts`
+  (`resolveDecisionProvider` unsupported model key).
+- **Upstream Decision API non-safety HTTP `400`/`422` rejections (`Oops.Panic.AIModelError`, HTTP `500`, `0x0305AI01`, `服务暂时不可用，请稍后重试`)**:
+  `classifyDecideError` now preserves the original `DecideHttpError` in `cause`, removes raw `extractErrorDetail` across all `DecideHttpError`
+  statuses (`401`/`403`, `400`/`422` safety & non-safety, `408`/`504`, `5xx`), and writes only allowlisted diagnostics into `internalDetails`.
+  `extractSanitizedApiErrorDiagnostics()` now unwraps `DecideHttpError` (extracting `statusCode`, `providerName`, and valid allowlisted
+  `errorCode`/`errorType` when present in the upstream payload; absent fields are omitted, never synthesized).
+- **Retained HTTP `400` (`Oops.Validation`)**: `googleDecisionContentType` keeps HTTP `400` with neutral Chinese `userMessage`
+  (`不支持该文件格式，请更换后重试`) and English media-type detail in `internalDetails`; `ZodValidationPipe` and GraphQL cursor decoding are unchanged.
+
+### Consumer impact & upgrade notes
+
+- **HTTP / GraphQL / gRPC status shift**: callers previously matching `Oops.Block` / HTTP `400` / `0x0101GN01` on these 21 paths now observe
+  `Oops.Panic` / HTTP `500` (`0x0402GN11`, `0x0403GN08`, or `0x0305AI01`). Over gRPC (`GrpcExceptionFilter`), status maps from
+  `INVALID_ARGUMENT` to `INTERNAL`.
+- **Exception filter Sentry reporting**: NestJS exception filters (`AnyExceptionFilter` / `GrpcExceptionFilter`) now report these 5xx `Oops.Panic`
+  errors to Sentry (previously skipped at 4xx). Inside `LLM.decide`, `LLM.logError` already reported caught failures to Sentry unconditionally;
+  Sentry tags `llm.status_code`, `llm.upstream_provider`, and (when present) `llm.error_code` / `llm.error_type` are now populated from `DecideHttpError`.
+- **Consumers inspecting Decision error status/type**: `err.cause` is a `DecideHttpError` whose `status` remains the upstream `400`/`422`.
+  Switch local diagnostics adapters that previously read outer `err.httpStatus` or parsed `err.internalDetails` JSON to call
+  `extractSanitizedApiErrorDiagnostics(err)`. For retry policies that check `cause.status` after message keywords, verified error types such as
+  `max_tokens_exceeded` remain non-retryable (`cause.status = 400/422`), while policies that match keywords such as `network`/`timeout` before
+  checking status still follow their keyword rules.
+
+## New `languagePolicy: 'fixed-dialogue'` option in `PromptBuilder`
+
+`PromptLanguagePolicy` now accepts `'fixed-dialogue'` alongside `'dialogue'` (default) and `'system-output'`. It locks user-facing replies
+to the configured language regardless of structured inputs, field names, or stored records in the context.
+
+- **`language` is required and non-blank:** both `PromptBuilder.from(...)` and `new PromptBuilder(...).language(lang, 'fixed-dialogue').build()`
+  trim `language` and throw `Oops.Panic.Config` (`oopsCode: 'GN11'`) when it is omitted, empty, or whitespace-only.
+- **`languageStanding` is ignored** under `'fixed-dialogue'` so the fixed policy stays the single source of truth.
+- **Backward compatible:** existing `'dialogue'` (including omitted `languagePolicy`) and `'system-output'` outputs are byte-for-byte unchanged.
+
 ## `@LocalOnly()` no longer trusts `X-Forwarded-For`
 
 The guard read `req.ip`, which `bootstrap()` lets a proxy set, so a caller that reached the process directly could claim to be local. It now
@@ -66,7 +160,9 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
   config table. A call at run time still skips it.
 - **New `buildOpenRouterRequest(spec)`** (`@app/features/llm/clients/openrouter-request`) for a service that calls OpenRouter without the AI
   SDK: it returns `model`, `models`, `reasoning` and `provider`, with `data_collection: 'deny'`. As in `LLM.*`, an omitted `reason` means
-  `none`. Delete hand-written equivalents.
+  `none`. Unlike `LLM.*` (which resolves reasoning per fallback), a single OpenRouter request carries one `reasoning` value, so a spec whose
+  primary uses `none` and whose fallback requires reasoning is refused until a non-`none` reasoning level is specified explicitly (for
+  example `reason=low` as the lowest supported value; `medium` and `high` are also accepted). Delete hand-written equivalents.
 - **The routing-profile functions moved** from `clients/openrouter.client` to `clients/openrouter-request`. Imports from `@app/features/llm`
   are unaffected.
 
@@ -75,8 +171,10 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
 - **`language` is rendered as an English name.** `zh-Hans` becomes `Simplified Chinese`, `zh-TW` becomes `Traditional Chinese (zh-Hant-TW)`,
   `en` becomes `English`. Text that is not a valid tag (`中文`), and bare `zh`, are rendered as before. Tests or snapshots that contain
   the raw tag have to be updated.
-- **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The sentences about
-  the configured language, explicit requests and the standing request now say "language and script". A product rule
+- **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The
+  configured-language sentence still triggers on `"no clear language signal"` and adds a script rule (`"If the message is in that language
+  but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
+  `"language and script"`. A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
 - **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
 
@@ -104,7 +202,8 @@ unchanged and each sentence becomes the one shown in `message`. The replaced tex
   `code` are kept: `standardSchemaValidationPipe: { exceptionFactory: (issues) => new BadRequestException(issues) }`. The original
   sentences are in the log line of the request.
 - **`errors` carries a string, a list of strings, or issues with a `message`.** An object without a `message`, such as class-validator's
-  `ValidationError` or `z.flattenError()`, is sent as `{ message }` only.
+  `ValidationError` or `z.flattenError()`, is sent as `{ message }` only; the log records only field names (`property=…` or `fieldErrors=[…]`,
+  or top-level key names for other shapes) and never the rejected input values.
 - **Upgrade the modx i18n addon to 0.4.0 or later in the same change.** An older addon does not know `fallbackKey` and returns the Chinese
   preset to every user, and so does a product's own `I18nService`. Such a product stays on `eef03a85` until 0.4.0 is on modx `main`.
 - **To keep a framework exception's own sentence,** expose `publicMessagePolicy` on the service registered as `'I18nService'`:
@@ -155,7 +254,9 @@ and `ApiFetcher.fetch` always passes `verbose: false`, so neither a caller nor `
 behaves like one written `FOO?: string = undefined;`.
 
 - **What can change:** a database value that was ignored takes effect after upgrading. Before upgrading, look for `@DatabaseField` fields
-  without an initializer and check their rows in `sys_app_settings`.
+  without an initializer and check their rows in `sys_app_settings`. Separately, base `@DatabaseField` settings with initializers (such as
+  `AI_LLM_TIMEOUT_MS` and `AI_LLM_MAX_RETRIES`) are now propagated from consumer `AppEnvs` / `createEnvConfig().vars` into `SysEnv` during
+  sync, so check their `sys_app_settings` rows too if a database override exists.
 - `createEnvConfig` schemas were never affected.
 
 ## Settings sync stores the declared default in `default_value`, never an environment value

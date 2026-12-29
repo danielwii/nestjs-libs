@@ -10,20 +10,12 @@ import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { Oops } from '@app/nest/exceptions/oops';
 import { OopsError } from '@app/nest/exceptions/oops-error';
 
+import { extractSanitizedApiErrorDiagnostics, formatApiErrorDiagnostics } from '../clients/error-diagnostics';
+import { DecideHttpError } from './decide-http-error';
+
 import type { DecisionModelKey, DecisionProvider } from './decide.types';
 
-export class DecideHttpError extends Error {
-  constructor(
-    public readonly provider: DecisionProvider,
-    public readonly modelKey: DecisionModelKey,
-    public readonly status: number,
-    public readonly body: unknown,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'DecideHttpError';
-  }
-}
+export { DecideHttpError } from './decide-http-error';
 
 const STRUCTURED_SAFETY_REASONS = new Set([
   'SAFETY',
@@ -34,25 +26,9 @@ const STRUCTURED_SAFETY_REASONS = new Set([
   'CONTENT_FILTER',
 ]);
 
-function extractErrorDetail(body: unknown, fallback: string): string {
-  if (!body) return fallback;
-  if (typeof body === 'string') return body;
-  if (typeof body === 'object') {
-    const record = body as Record<string, unknown>;
-    if (typeof record.message === 'string') return record.message;
-    if (typeof record.detail === 'string') return record.detail;
-    if (record.error && typeof record.error === 'object') {
-      const nested = record.error as Record<string, unknown>;
-      if (typeof nested.message === 'string') return nested.message;
-      if (typeof nested.status === 'string') return nested.status;
-    }
-    try {
-      return JSON.stringify(body);
-    } catch {
-      return fallback;
-    }
-  }
-  return fallback;
+function formatSanitizedHttpSummary(error: DecideHttpError): string {
+  const formatted = formatApiErrorDiagnostics(extractSanitizedApiErrorDiagnostics(error)).trim();
+  return formatted.length > 0 ? formatted : `statusCode=${error.status}`;
 }
 
 /**
@@ -118,8 +94,7 @@ export function resolveDecisionProvider(modelKey: DecisionModelKey): DecisionPro
   if (modelKey.startsWith('typesafe:')) return 'typesafe';
   if (modelKey.startsWith('google:')) return 'google';
   if (modelKey.startsWith('openai:')) return 'openai';
-  const reason = `Unsupported decision model key: "${modelKey}"`;
-  throw Oops.Validation(reason, reason);
+  throw Oops.Panic.Invariant(`Unsupported decision model key: "${modelKey}"`);
 }
 
 /**
@@ -133,11 +108,11 @@ export function classifyDecideError(error: unknown, modelKey: DecisionModelKey):
   const provider = resolveDecisionProvider(modelKey);
 
   if (error instanceof DecideHttpError) {
-    const detail = extractErrorDetail(error.body, error.message);
+    const summary = formatSanitizedHttpSummary(error);
 
     // 401 / 403 -> Static/Auth configuration failure
     if (error.status === 401 || error.status === 403) {
-      return Oops.Panic.Config(`${provider} Decision API authentication failed (HTTP ${error.status}): ${detail}`, {
+      return Oops.Panic.Config(`${provider} Decision API authentication failed (${summary})`, {
         cause: error,
       });
     }
@@ -147,22 +122,24 @@ export function classifyDecideError(error: unknown, modelKey: DecisionModelKey):
       return Oops.Block.AIModelRateLimited(modelKey, { cause: error });
     }
 
-    // 400 / 422 -> Distinguish structured safety/policy block from schema/validation error
+    // 400 / 422 -> Distinguish structured safety/policy block from upstream request rejection
     if (error.status === 400 || error.status === 422) {
       if (isSafetyBlockedPayload(error.body)) {
-        return createDecisionSafetyBlockError(modelKey, detail, error);
+        return createDecisionSafetyBlockError(modelKey, summary, error);
       }
-      return Oops.Validation(`${provider} Decision API rejected request (HTTP ${error.status}): ${detail}`, detail);
-    }
-
-    // 408 / 504 -> Timeout error
-    if (error.status === 408 || error.status === 504) {
-      return Oops.Panic.AIModelError(modelKey, `Timeout (HTTP ${error.status}): ${detail}`, {
+      return Oops.Panic.AIModelError(modelKey, `${provider} Decision API rejected request (${summary})`, {
         cause: error,
       });
     }
 
-    return Oops.Panic.AIModelError(modelKey, `HTTP ${error.status}: ${detail}`, {
+    // 408 / 504 -> Timeout error
+    if (error.status === 408 || error.status === 504) {
+      return Oops.Panic.AIModelError(modelKey, `Timeout (${summary})`, {
+        cause: error,
+      });
+    }
+
+    return Oops.Panic.AIModelError(modelKey, summary, {
       cause: error,
     });
   }

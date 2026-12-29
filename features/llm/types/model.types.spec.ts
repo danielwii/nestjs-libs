@@ -4,6 +4,7 @@ import { LLMModelField, SysEnv } from '@app/env';
 import { APP_NAME } from '@app/utils/app-logger';
 
 import {
+  filterImageInputModelSpec,
   getModel,
   getModelId,
   getModelsEligibleForNewDefault,
@@ -15,8 +16,10 @@ import {
   isReasoningMandatory,
   parseModelSpec,
   registerModel,
+  registerOpenRouterRoutingProfile,
   resolveThinkingForModel,
   supportsForcedToolChoice,
+  supportsImageInput,
   validateLLMConfiguration,
   validateModelKey,
   validateModelSpec,
@@ -57,10 +60,14 @@ describe('parseModelSpec', () => {
   });
 
   it('should parse all valid reason values', () => {
-    for (const level of ['none', 'low', 'medium', 'high'] as const) {
+    for (const level of ['none', 'minimal', 'low', 'medium', 'high'] as const) {
       const result = parseModelSpec(`${KNOWN_KEY}?reason=${level}` as LLMModelSpec);
       expect(result.thinking).toBe(level);
     }
+  });
+
+  it('keeps reason=minimal as written', () => {
+    expect(parseModelSpec('openrouter:gemini-3-flash-preview?reason=minimal').thinking).toBe('minimal');
   });
 
   it('should ignore invalid reason with warning (not throw)', () => {
@@ -306,7 +313,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
   it('M1: marks openrouter gemini-3.5-flash as reasoningRequired', () => {
     expect(getModel('openrouter:gemini-3.5-flash').reasoningRequired).toBe(true);
     expect(getModel('openrouter:google/gemini-3.5-flash').reasoningRequired).toBe(true);
-    expect(getModel('openrouter:gemini-3.5-flash').reasoningDefaultEffort).toBe('low');
+    expect(getModel('openrouter:gemini-3.5-flash').reasoningDefaultEffort).toBe('minimal');
   });
 
   it('registers both OpenRouter gemini-3.6-flash aliases with mandatory reasoning', () => {
@@ -314,7 +321,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
       const config = getModel(key);
       expect(config.modelId).toBe('google/gemini-3.6-flash');
       expect(config.reasoningRequired).toBe(true);
-      expect(config.reasoningDefaultEffort).toBe('low');
+      expect(config.reasoningDefaultEffort).toBe('minimal');
     }
   });
 
@@ -531,9 +538,9 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(isReasoningMandatory('vertex-global:gemini-3.6-flash')).toBe(false);
   });
 
-  it('param-fallbacks OpenRouter 3.6 none → low but keeps live-probed Vertex Express none', () => {
+  it('param-fallbacks OpenRouter 3.6 none → minimal but keeps live-probed Vertex Express none', () => {
     expect(resolveThinkingForModel('openrouter:gemini-3.6-flash', 'none')).toEqual({
-      thinking: 'low',
+      thinking: 'minimal',
       paramFallbackApplied: true,
     });
     expect(resolveThinkingForModel('vertex:gemini-3.6-flash', 'none')).toEqual({
@@ -576,19 +583,19 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     if (result.ok) expect(result.effectiveThinking).toBe('low');
   });
 
-  it('warns and suggests reason=low for OpenRouter 3.6 no-thinking intent', () => {
+  it('warns and suggests reason=minimal for OpenRouter 3.6 no-thinking intent', () => {
     const result = validateModelSpec('openrouter:gemini-3.6-flash', { thinking: 'none' });
     const issues = result.ok ? result.warnings : result.issues;
     expect(issues.find((issue) => issue.code === 'REASONING_DISABLE_FORBIDDEN')?.suggestions).toEqual([
-      'openrouter:gemini-3.6-flash?reason=low',
+      'openrouter:gemini-3.6-flash?reason=minimal',
     ]);
-    if (result.ok) expect(result.effectiveThinking).toBe('low');
+    if (result.ok) expect(result.effectiveThinking).toBe('minimal');
   });
 
-  it('resolveThinkingForModel param-fallbacks none → low on OR 3.5-flash', () => {
+  it('resolveThinkingForModel param-fallbacks none → minimal on OR 3.5-flash', () => {
     const { thinking, paramFallbackApplied } = resolveThinkingForModel('openrouter:gemini-3.5-flash', 'none');
     expect(paramFallbackApplied).toBe(true);
-    expect(thinking).toBe('low');
+    expect(thinking).toBe('minimal');
   });
 
   it('resolveThinkingForModel keeps none on vertex 3.5-flash', () => {
@@ -602,9 +609,9 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     const issues = result.ok ? result.warnings : result.issues;
     const w = issues.find((i) => i.code === 'REASONING_DISABLE_FORBIDDEN');
     expect(w).toBeDefined();
-    expect(w?.suggestions).toEqual(['openrouter:gemini-3.5-flash?reason=low']);
+    expect(w?.suggestions).toEqual(['openrouter:gemini-3.5-flash?reason=minimal']);
     if (result.ok) {
-      expect(result.effectiveThinking).toBe('low');
+      expect(result.effectiveThinking).toBe('minimal');
     }
   });
 
@@ -658,7 +665,7 @@ describe('reasoning policy: OpenRouter vs direct Vertex Gemini Flash', () => {
     expect(issues.some((i) => i.code === 'REASONING_DISABLE_FORBIDDEN')).toBe(false);
     if (result.ok) {
       // param-fallback still applies for effective effort (request path)
-      expect(result.effectiveThinking).toBe('low');
+      expect(result.effectiveThinking).toBe('minimal');
     }
   });
 });
@@ -788,11 +795,12 @@ describe('OpenRouter 2026-07 model catalog additions', () => {
     }
   });
 
-  it('falls none back to low only for mandatory-reasoning additions', () => {
+  it('falls none back to the lowest effort only for mandatory-reasoning additions', () => {
     for (const entry of openRouterCatalogAdditions) {
+      const lowest = entry.modelId === 'google/gemini-3.5-flash-lite' ? 'minimal' : 'low';
       for (const key of entry.keys) {
         expect(resolveThinkingForModel(key, 'none')).toEqual({
-          thinking: entry.reasoningRequired ? 'low' : 'none',
+          thinking: entry.reasoningRequired ? lowest : 'none',
           paramFallbackApplied: entry.reasoningRequired,
         });
       }
@@ -800,13 +808,16 @@ describe('OpenRouter 2026-07 model catalog additions', () => {
   });
 
   it('suggests the lowest public effort for mandatory Gemini and Grok keys', () => {
-    for (const key of ['openrouter:gemini-3.5-flash-lite', 'openrouter:grok-4.5'] as const) {
+    for (const [key, lowest] of [
+      ['openrouter:gemini-3.5-flash-lite', 'minimal'],
+      ['openrouter:grok-4.5', 'low'],
+    ] as const) {
       const result = validateModelSpec(key, { thinking: 'none' });
       const issues = result.ok ? result.warnings : result.issues;
       expect(issues.find((issue) => issue.code === 'REASONING_DISABLE_FORBIDDEN')?.suggestions).toEqual([
-        `${key}?reason=low`,
+        `${key}?reason=${lowest}`,
       ]);
-      if (result.ok) expect(result.effectiveThinking).toBe('low');
+      if (result.ok) expect(result.effectiveThinking).toBe(lowest);
     }
   });
 });
@@ -1144,6 +1155,7 @@ describe('DeepSeek V4.1 Flash 1017 (:nitro)', () => {
       expect(getModel(key)).toEqual({
         provider: 'openrouter',
         modelId: 'deepseek/deepseek-v4.1-flash-1017:nitro',
+        imageInput: true,
       });
       expect(isReasoningMandatory(key)).toBe(false);
       expect(supportsForcedToolChoice(key)).toBe(true);
@@ -1198,7 +1210,7 @@ describe('getModel: a deprecated model still in use', () => {
 
   it('is reported once, with its key, and resolves as before', () => {
     const key = 'test:deprecated-once' as LLMModelKey;
-    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', deprecated: true });
+    registerModel(key, { provider: 'test', modelId: 'test/deprecated-once', imageInput: false, deprecated: true });
 
     expect(getModel(`${key}?reason=low`).modelId).toBe('test/deprecated-once');
     getModel(key);
@@ -1207,8 +1219,307 @@ describe('getModel: a deprecated model still in use', () => {
 
   it('says nothing about an active model', () => {
     const key = 'test:active-first-use' as LLMModelKey;
-    registerModel(key, { provider: 'test', modelId: 'test/active' });
+    registerModel(key, { provider: 'test', modelId: 'test/active', imageInput: false });
     getModel(key);
     expect(lines).toEqual([]);
+  });
+});
+
+describe('bedrock:claude-sonnet-5.6', () => {
+  it('is registered next to 4.6, with mandatory reasoning and no forced tool choice', () => {
+    expect([isModelRegistered('bedrock:claude-sonnet-5.6'), isModelRegistered('bedrock:claude-sonnet-4.6')]).toEqual([
+      true,
+      true,
+    ]);
+    expect(isReasoningMandatory('bedrock:claude-sonnet-5.6')).toBe(true);
+    expect(supportsForcedToolChoice('bedrock:claude-sonnet-5.6')).toBe(false);
+  });
+});
+
+describe('imageInput: the registry states which models accept images', () => {
+  it('is a boolean on every registered model', () => {
+    const registered = getRegisteredModels().filter(isModelRegistered);
+    expect(registered.length).toBeGreaterThan(0);
+    const missing = registered.filter((key) => typeof getModel(key).imageInput !== 'boolean');
+    expect(missing).toEqual([]);
+  });
+
+  it('refuses a registration that omits it or passes a non-boolean', () => {
+    const attempts = [
+      // @ts-expect-error imageInput is required: `bun run verify` fails here if it ever becomes optional
+      () => registerModel('test:no-image-fact', { provider: 'test', modelId: 'test/x' }),
+      // @ts-expect-error imageInput must be a boolean
+      () => registerModel('test:string-image-fact', { provider: 'test', modelId: 'test/x', imageInput: 'yes' }),
+    ];
+    for (const attempt of attempts) {
+      expect(attempt).toThrow(
+        expect.objectContaining({ oopsCode: 'GN11', internalDetails: expect.stringContaining('imageInput') }),
+      );
+    }
+    expect([isModelRegistered('test:no-image-fact'), isModelRegistered('test:string-image-fact')]).toEqual([
+      false,
+      false,
+    ]);
+  });
+});
+
+describe('supportsImageInput', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+  const textOnly = 'openrouter:deepseek-v3.2';
+
+  it.each([
+    sees,
+    `  ${sees}  `,
+    'bedrock:claude-sonnet-4.6',
+    'bedrock:claude-sonnet-5.6',
+    'google:gemini-3.8-flash',
+    'openrouter:openrouter/auto',
+    `${sees}?reason=low&fallback=google:gemini-3.8-flash,bedrock:claude-sonnet-4.6`,
+    `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=latency`,
+    'vertex:gemini-3.8-flash?vertex.tier=flex&vertex.requestType=shared',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=flex',
+  ])('accepts %p', (spec) => {
+    expect(supportsImageInput(spec)).toBe(true);
+  });
+
+  it.each([
+    textOnly,
+    'openrouter:qwen3.7-max',
+    'bedrock:deepseek-v3.2',
+    'openrouter:not-registered',
+    `${sees}?fallback=google:gemini-3.8-flash,${textOnly}`,
+    `${sees}?fallback=openrouter:not-registered`,
+    `${sees}?tier=flex`,
+    '',
+    '   ',
+  ])('rejects %p', (spec) => {
+    expect(supportsImageInput(spec)).toBe(false);
+  });
+
+  it('does not borrow DEFAULT_LLM_MODEL for an unknown key in production', () => {
+    const saved = { env: SysEnv.ENV, fallback: process.env.DEFAULT_LLM_MODEL };
+    SysEnv.ENV = 'prd';
+    process.env.DEFAULT_LLM_MODEL = sees;
+    try {
+      // The premise: getModel answers an unknown key with the image-capable default here
+      // @ts-expect-error an unregistered key, as an untyped caller would pass it
+      expect(getModel('openrouter:not-registered').imageInput).toBe(true);
+      expect(supportsImageInput('openrouter:not-registered')).toBe(false);
+      expect(filterImageInputModelSpec('openrouter:not-registered')).toBeNull();
+    } finally {
+      SysEnv.ENV = saved.env;
+      if (saved.fallback === undefined) delete process.env.DEFAULT_LLM_MODEL;
+      else process.env.DEFAULT_LLM_MODEL = saved.fallback;
+    }
+  });
+});
+
+describe('filterImageInputModelSpec', () => {
+  it('fails closed on a value that is not a string, as does supportsImageInput', () => {
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(supportsImageInput(undefined)).toBe(false);
+    // @ts-expect-error a JavaScript caller can pass an unset setting
+    expect(filterImageInputModelSpec(undefined)).toBeNull();
+  });
+
+  const primary = 'openrouter:claude-sonnet-5.6';
+  const gemini = 'google:gemini-3.8-flash';
+  const claude = 'bedrock:claude-sonnet-4.6';
+  const textOnly = 'openrouter:deepseek-v3.2';
+  const otherTextOnly = 'openrouter:qwen3.7-max';
+
+  it.each(['openrouter:deepseek-v3.2', 'openrouter:not-registered', `${textOnly}?fallback=${gemini}`, '', '   '])(
+    'returns null when the primary cannot take images: %p',
+    (spec) => {
+      expect(filterImageInputModelSpec(spec)).toBeNull();
+    },
+  );
+
+  it('returns null for a removed parameter', () => {
+    expect(filterImageInputModelSpec(`${primary}?tier=flex&fallback=${gemini}`)).toBeNull();
+  });
+
+  it('keeps a plain key as it is', () => {
+    expect(filterImageInputModelSpec(` ${primary} `)).toEqual({
+      model: primary,
+      primaryKey: primary,
+      allowedModels: [primary],
+      droppedFallbacks: [],
+    });
+  });
+
+  it('drops text-only and unregistered fallbacks once each, in order, and keeps the other parameters', () => {
+    const result = filterImageInputModelSpec(
+      `${primary}?reason=low&fallback=${otherTextOnly},${gemini},openrouter:not-registered,${otherTextOnly},${textOnly}` +
+        '&openrouter.routing=latency',
+    );
+    expect(result).toEqual({
+      model: `${primary}?reason=low&openrouter.routing=latency&fallback=google%3Agemini-3.8-flash`,
+      primaryKey: primary,
+      allowedModels: [primary, gemini],
+      droppedFallbacks: [otherTextOnly, 'openrouter:not-registered', textOnly],
+    });
+  });
+
+  it('leaves only the primary and its parameters when every fallback is dropped', () => {
+    expect(filterImageInputModelSpec(`${primary}?fallback=${textOnly}&reason=low`)).toEqual({
+      model: `${primary}?reason=low`,
+      primaryKey: primary,
+      allowedModels: [primary],
+      droppedFallbacks: [textOnly],
+    });
+  });
+
+  it('skips the primary and duplicates among the fallbacks', () => {
+    const result = filterImageInputModelSpec(
+      `${primary}?fallback=${primary}, ${gemini},${claude},${gemini},${textOnly}&retry=2`,
+    );
+    expect([result?.allowedModels, result?.droppedFallbacks]).toEqual([[primary, gemini, claude], [textOnly]]);
+    expect(parseModelSpec(result!.model)).toEqual(parseModelSpec(`${primary}?retry=2&fallback=${gemini},${claude}`));
+  });
+
+  it('writes back a fallback key containing "+" so that it still names that model', () => {
+    registerModel('test:sees+plus', { provider: 'test', modelId: 'test/plus', imageInput: true });
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent('test:sees+plus')}`);
+    expect(parseModelSpec(result!.model).fallbackModels.map(String)).toEqual(['test:sees+plus']);
+  });
+
+  it('does not let "&" inside a fallback key turn into a parameter', () => {
+    const key = 'openrouter:gpt-4o-mini&retry=5';
+    registerModel(key, { provider: 'openrouter', modelId: 'openai/gpt-4o-mini', imageInput: true });
+    const result = filterImageInputModelSpec(`${primary}?fallback=${encodeURIComponent(key)}&retry=2`);
+    const parsed = parseModelSpec(result!.model);
+    expect([parsed.fallbackModels.map(String), parsed.maxRetries]).toEqual([[key], 2]);
+  });
+});
+
+describe('image input: what parseModelSpec tolerates is refused', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it.each([
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:deepseek-v3.2`,
+    `${sees}?fallback=google:gemini-3.8-flash&fallback=openrouter:not-registered`,
+    `${sees}?reason=ultra`,
+    `${sees}?retry=-1`,
+    `${sees}?timeout=1`,
+    'vertex:gemini-3.8-flash?vertex.tier=bogus',
+    'vertex:gemini-3.8-flash?vertex.requestType=bogus',
+    'bedrock:claude-sonnet-4.6?bedrock.serviceTier=bogus',
+    `${sees}?vertex.tier=flex`,
+    `${sees}?vertex.requestType=shared`,
+    `${sees}?bedrock.serviceTier=flex`,
+    'google:gemini-3.8-flash?openrouter.routing=latency',
+  ])('refuses %p in both functions', (spec) => {
+    // The premise: the spec passes the lenient check, so the refusal comes from the strict one
+    expect(isModelSpecValid(spec)).toBe(true);
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+});
+
+describe('image input: parameters are read strictly', () => {
+  const sees = 'openrouter:claude-sonnet-5.6';
+
+  it('accepts a routing profile only once it is registered', () => {
+    const spec = `${sees}?openrouter.routing=image-input-test-profile`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+    registerOpenRouterRoutingProfile('image-input-test-profile', { kind: 'auto' });
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)?.model]).toEqual([true, spec]);
+  });
+
+  it('refuses a routing profile nobody registered', () => {
+    const spec = `${sees}?openrouter.routing=fast`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+
+  it.each([
+    ['openrouter:gpt-4o-mini', 'reason=low', 'reason=ultra'],
+    ['openrouter:gpt-4o-mini', 'retry=2', 'retry=-1'],
+    ['openrouter:gpt-4o-mini', 'timeout=1000', 'timeout=1'],
+    ['vertex:gemini-3.8-flash', 'vertex.tier=flex', 'vertex.tier=bogus'],
+    ['vertex:gemini-3.8-flash', 'vertex.requestType=shared', 'vertex.requestType=bogus'],
+    ['bedrock:claude-sonnet-4.6', 'bedrock.serviceTier=flex', 'bedrock.serviceTier=bogus'],
+    ['openrouter:gpt-4o-mini', 'openrouter.routing=latency', 'openrouter.routing=bogus'],
+  ])('refuses a repeated parameter on %s: %s then %s', (key, first, second) => {
+    expect(supportsImageInput(`${key}?${first}`)).toBe(true);
+    const spec = `${key}?${first}&${second}`;
+    expect([supportsImageInput(spec), filterImageInputModelSpec(spec)]).toEqual([false, null]);
+  });
+});
+
+describe('reason=minimal capability, route by route', () => {
+  // [key, what none resolves to, what an explicit minimal resolves to]
+  it.each([
+    ['google:gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-helium', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.5-flash', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.5-flash', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.5-flash-lite', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.5-flash-lite', 'minimal', 'minimal'],
+    ['openrouter:gemini-3.6-flash', 'minimal', 'minimal'],
+    ['openrouter:google/gemini-3.6-flash', 'minimal', 'minimal'],
+    ['openrouter:gemini-3-flash-preview', 'none', 'minimal'],
+    ['openrouter:google/gemini-3-flash-preview', 'none', 'minimal'],
+    ['google:gemini-3-flash-preview', 'none', 'minimal'],
+    ['openrouter:gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['openrouter:google/gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.1-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.5-flash', 'none', 'minimal'],
+    ['google:gemini-3.5-flash-lite', 'none', 'minimal'],
+    ['google:gemini-3.6-flash', 'none', 'minimal'],
+    ['google:gemini-4-neon', 'low', 'low'],
+    ['google:gemini-4-hydrogen', 'low', 'low'],
+    ['google:gemini-4-carbon', 'low', 'low'],
+    ['openrouter:gemini-4-neon', 'low', 'low'],
+    ['openrouter:gemini-4-hydrogen', 'low', 'low'],
+    ['openrouter:gemini-4-carbon', 'low', 'low'],
+    ['google:gemini-3.8-flash', 'low', 'low'],
+    ['openrouter:gemini-3.8-flash', 'low', 'low'],
+    ['openrouter:gemini-3.7-flash', 'low', 'low'],
+    ['google:gemini-2.5-flash', 'none', 'low'],
+    ['google:gemini-3.7-flash', 'none', 'low'],
+    ['bedrock:claude-sonnet-4.6', 'none', 'low'],
+    ['bedrock:claude-sonnet-5.6', 'low', 'low'],
+    // vertex routes are deliberately unchanged
+    ['vertex:gemini-helium', 'low', 'low'],
+    ['vertex-global:gemini-helium', 'low', 'low'],
+    ['vertex:gemini-3.5-flash', 'none', 'low'],
+  ] as const)('%s: none → %s, minimal → %s', (key, forNone, forMinimal) => {
+    expect([resolveThinkingForModel(key, 'none'), resolveThinkingForModel(key, 'minimal')]).toEqual([
+      { thinking: forNone, paramFallbackApplied: forNone !== 'none' },
+      { thinking: forMinimal, paramFallbackApplied: forMinimal !== 'minimal' },
+    ]);
+  });
+
+  it.each([
+    ['openrouter:gemini-4-neon?reason=minimal', ['REASONING_EFFORT_UNSUPPORTED']],
+    ['openrouter:gemini-4-neon', ['REASONING_DISABLE_FORBIDDEN']],
+    ['openrouter:gemini-helium?reason=minimal', []],
+  ] as const)('validateModelSpec(%s) reports %p', (spec, codes) => {
+    const result = validateModelSpec(spec);
+    const issues = result.ok ? result.warnings : result.issues;
+    const reported: string[] = issues.map((issue) => issue.code);
+    expect(reported.filter((code) => code !== 'PROVIDER_NOT_CONFIGURED')).toEqual([...codes]);
+  });
+});
+
+describe('reason=minimal on a model without it', () => {
+  it('validates as a supported value that is raised, not as an unknown one', () => {
+    const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
+    const savedKey = sysEnvMut.AI_OPENROUTER_API_KEY;
+    sysEnvMut.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
+    try {
+      const result = validateModelSpec('openrouter:gemini-4-neon?reason=minimal');
+      expect(result).toMatchObject({
+        ok: true,
+        effectiveThinking: 'low',
+        warnings: [
+          { code: 'REASONING_EFFORT_UNSUPPORTED', message: expect.stringContaining('"minimal" adjusted to "low"') },
+        ],
+      });
+      expect(result.ok && result.parsed.invalidReason).toBeUndefined();
+    } finally {
+      sysEnvMut.AI_OPENROUTER_API_KEY = savedKey;
+    }
   });
 });

@@ -19,7 +19,7 @@ function normalizeModel(model: string): string {
     resolved = trimmed.startsWith('openrouter:') ? trimmed.slice('openrouter:'.length).trim() : trimmed;
   }
   if (!resolved) {
-    throw Oops.Validation('Model name cannot be empty or resolve to an empty ID', 'model');
+    throw Oops.Panic.Invariant('Model name cannot be empty or resolve to an empty ID');
   }
   return resolved;
 }
@@ -43,16 +43,16 @@ export class LLMBatch {
    * 1. 靜態啟動防禦 (Fail-Fast): 檢查 AI_OPENROUTER_API_KEY 是否配置。
    * 2. 動態入境防禦 (Safe-Reject):
    *    - 校驗入參結構（model 非空、requests 非空陣列）
-   *    - 本機檢查 custom_id 唯一性，重複即刻拋出 Oops.Validation 攔截。
+   *    - 本機檢查 custom_id 唯一性，重複即刻拋出 Oops.Panic.Invariant 攔截。
    * 3. 模型名稱自動正規化：基於 Model Registry 解析或剝除 'openrouter:' 前綴為原生模型名。
    */
   static async create(params: CreateBatchParams): Promise<BatchResponse> {
     const apiKey = LLMBatch.requireApiKey();
 
-    // 1. 入境 Safe-Reject
+    // 1. 入境參數不變量校驗
     const parsed = CreateBatchParamsSchema.safeParse(params);
     if (!parsed.success) {
-      throw Oops.Validation('Invalid batch request parameters', JSON.stringify(parsed.error.issues));
+      throw Oops.Panic.Invariant(`Invalid batch request parameters: ${JSON.stringify(parsed.error.issues)}`);
     }
 
     // 2. 本地第一層檢查 custom_id 唯一性
@@ -63,9 +63,8 @@ export class LLMBatch {
       seen.add(req.custom_id);
     }
     if (duplicates.size > 0) {
-      throw Oops.Validation(
+      throw Oops.Panic.Invariant(
         `Duplicate custom_id detected in batch requests: ${Array.from(duplicates).join(', ')}`,
-        JSON.stringify({ duplicates: Array.from(duplicates) }),
       );
     }
 
@@ -109,8 +108,7 @@ export class LLMBatch {
     const apiKey = LLMBatch.requireApiKey();
     const id = batchId.trim();
     if (!id) {
-      const reason = 'batchId cannot be empty';
-      throw Oops.Validation(reason, reason);
+      throw Oops.Panic.Invariant('batchId cannot be empty');
     }
 
     const url = `${LLMBatch.BASE_URL}/${encodeURIComponent(id)}`;
@@ -131,8 +129,7 @@ export class LLMBatch {
     const apiKey = LLMBatch.requireApiKey();
     const id = batchId.trim();
     if (!id) {
-      const reason = 'batchId cannot be empty';
-      throw Oops.Validation(reason, reason);
+      throw Oops.Panic.Invariant('batchId cannot be empty');
     }
 
     const url = `${LLMBatch.BASE_URL}/${encodeURIComponent(id)}/cancel`;
@@ -152,10 +149,7 @@ export class LLMBatch {
    */
   static getResults(batch: BatchResponse): Map<string, BatchResultItem> {
     if (batch.status !== 'completed') {
-      throw Oops.Validation(
-        `Batch ${batch.id} is not completed (current status: ${batch.status})`,
-        JSON.stringify({ status: batch.status, batchId: batch.id }),
-      );
+      throw Oops.Panic.Invariant(`Batch ${batch.id} is not completed (current status: ${batch.status})`);
     }
 
     const map = new Map<string, BatchResultItem>();

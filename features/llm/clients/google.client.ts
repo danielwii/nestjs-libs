@@ -1,7 +1,9 @@
 /**
- * Google AI Client Factory
+ * Google AI Client Factory (AI Studio / Gemini Developer API)
  *
- * 使用 AI SDK + Google Provider 直接访问 Gemini
+ * 使用 AI SDK + Google Provider 直接访问 `generativelanguage.googleapis.com`（全球单一入口、不锁区，
+ * 限额按项目 RPM/TPM/RPD 与 10 分钟滚动花费上限计）。
+ * `google:*` 与 `vertex:*` / `vertex-global:*` 的路由、延迟、配额与容量池对比见 `features/llm/types/model.types.ts`（`VertexTier` 注释）。
  */
 
 import { createGoogleGenerativeAI } from '@ai-sdk/google';

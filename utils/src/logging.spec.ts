@@ -10,8 +10,10 @@ describe('logging.utils', () => {
   const ORIGINAL_NO_COLOR = process.env.NO_COLOR;
 
   afterEach(() => {
-    process.env.NODE_ENV = ORIGINAL_ENV;
-    process.env.NO_COLOR = ORIGINAL_NO_COLOR;
+    if (ORIGINAL_ENV === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = ORIGINAL_ENV;
+    if (ORIGINAL_NO_COLOR === undefined) delete process.env.NO_COLOR;
+    else process.env.NO_COLOR = ORIGINAL_NO_COLOR;
   });
 
   describe('f (template tag)', () => {
@@ -179,6 +181,80 @@ describe('logging.utils', () => {
       const result = inspect({ foo: 'bar' });
 
       expect(result).not.toContain('\x1b[');
+    });
+  });
+
+  describe('plain rendering outside production', () => {
+    const useColorfulEnv = () => {
+      process.env.NODE_ENV = 'development';
+      delete process.env.NO_COLOR;
+    };
+
+    it.each([
+      ['number', 1, '1'],
+      ['boolean', true, 'true'],
+      ['string', 'hi', 'hi'],
+      ['null', null, 'null'],
+      ['undefined', undefined, 'undefined'],
+      ['object', { a: 1 }, '{a:1}'],
+    ])('r() renders %s without ANSI', (_name, value, expected) => {
+      useColorfulEnv();
+
+      expect(r(value, { plain: true })).toBe(expected);
+    });
+
+    it('r() renders an Error as single-line JSON5', () => {
+      useColorfulEnv();
+
+      const output = r(new Error('boom'), { plain: true });
+
+      expect(output).not.toContain('\n');
+      expect(JSON5.parse(output)).toMatchObject({ name: 'Error', message: 'boom' });
+    });
+
+    it('r() renders a circular object on one uncolored line', () => {
+      useColorfulEnv();
+      const value: Record<string, unknown> = { a: { b: { c: { d: 1 } } }, list: Array.from({ length: 40 }, () => 7) };
+      value.self = value;
+
+      const output = r(value, { plain: true });
+
+      expect(output).not.toContain('\x1b[');
+      expect(output).not.toContain('\n');
+      expect(output).toContain('Circular');
+      expect(output).toContain('list');
+      expect(output).toContain('d: 1');
+    });
+
+    it('r() without options keeps the colored development rendering', () => {
+      useColorfulEnv();
+      const circular: Record<string, unknown> = { n: 1 };
+      circular.self = circular;
+
+      expect(r(null)).toBe('\x1b[2mnull\x1b[0m');
+      expect(r(1)).toBe('\x1b[33m1\x1b[0m');
+      expect(r(new Error('boom'))).toStartWith('boom\n\x1b[2m');
+      expect(r({ n: 1 })).toContain('\x1b[');
+      expect(r(circular)).toContain('\x1b[');
+    });
+
+    it('inspect() honors colors: false', () => {
+      useColorfulEnv();
+
+      expect(inspect({ n: 1 }, { colors: false })).toBe('{ n: 1 }');
+    });
+  });
+
+  describe('environment restore', () => {
+    it('leaves NO_COLOR set for the shared cleanup', () => {
+      process.env.NO_COLOR = 'true';
+
+      expect(process.env.NO_COLOR).toBe('true');
+    });
+
+    it('sees the original NO_COLOR after that cleanup', () => {
+      expect(process.env.NO_COLOR).toBe(ORIGINAL_NO_COLOR);
+      expect('NO_COLOR' in process.env).toBe(ORIGINAL_NO_COLOR !== undefined);
     });
   });
 });

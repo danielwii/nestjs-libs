@@ -1,12 +1,15 @@
 import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 
+import { extractSanitizedApiErrorDiagnostics } from '../clients/error-diagnostics';
 import { LLM } from '../clients/llm.class';
 import { isDecisionInputPartArray } from '../index';
 import { getCostFromUsage } from '../utils/cost-calculator';
 import { D } from './d';
 import { setDecideFetcherForTest } from './decide.client';
+import { classifyDecideError, DecideHttpError } from './decide.errors';
 
+import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import type { DecideParams, ScoreAnswer } from './decide.types';
@@ -27,6 +30,42 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     SysEnv.AI_TYPESAFE_API_KEY = prevTypeSafeKey;
     SysEnv.AI_GOOGLE_API_KEY = prevGoogleKey;
     SysEnv.AI_OPENAI_API_KEY = prevOpenAIKey;
+  });
+
+  it('marks the locally priced decision cost as estimated on the usage and in the end-of-call log', async () => {
+    setDecideFetcherForTest(
+      Object.assign(
+        async () =>
+          Response.json({
+            model: 'jev-1.14.0',
+            answers: { ok: { type: 'noul', noul: 0.9 } },
+            usage: { input_tokens: 2000 },
+          }),
+        { preconnect: fetch.preconnect },
+      ),
+    );
+    const lines: string[] = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+    });
+
+    try {
+      const result = await LLM.decide({
+        id: 'decide-cost-source',
+        model: 'typesafe:jev-1.14.0',
+        input: 'text',
+        questions: { ok: D.noul('Is it ok?') },
+      });
+
+      // 2000 input tokens at Jev's $0.042 per million, worked out by hand rather than through the price table.
+      expect(result.usage.cost).toBeCloseTo(0.000084, 9);
+      expect(result.usage.costSource).toBe('estimated');
+      expect(lines.find((line) => line.includes('[LLM:end]'))).toContain('cost=$0.000084(est)');
+    } finally {
+      await resetLogTape();
+    }
   });
 
   it('compiles TypeSafe (typesafe:jev-1.14.0) wire request with multimodal assets, headers, and normalizes noul/choice/score/box answers + cost', async () => {
@@ -171,10 +210,44 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       confidence: 0.91,
     });
 
-    // 2000 tokens * $0.05 / 1M = $0.0001
+    // 2000 tokens * $0.042 / 1M = $0.000084
     expect(result.usage.inputTokens).toBe(2000);
     expect(result.usage.outputTokens).toBe(0);
-    expect(result.usage.cost).toBeCloseTo(0.0001, 8);
+    expect(result.usage.cost).toBeCloseTo(0.000084, 9);
+  });
+
+  it('sends typesafe:jev-1.16.0 with noul and box questions and bills input tokens only', async () => {
+    let capturedBody: unknown;
+    setDecideFetcherForTest((async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({
+          model: 'jev-1.16.0',
+          answers: {
+            isInvoice: { type: 'noul', noul: 0.9 },
+            total: { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.3, right: 0.4 }, confidence: 0.8 },
+          },
+          usage: { input_tokens: 2000, output_tokens: 300 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch);
+
+    const result = await LLM.decide({
+      id: 'ts-jev-1-16',
+      model: 'typesafe:jev-1.16.0',
+      input: 'Invoice total: 42',
+      questions: { isInvoice: D.noul('Is this an invoice?'), total: D.box('Locate the total') },
+    });
+
+    expect(capturedBody).toMatchObject({
+      model: 'jev-1.16.0',
+      questions: { isInvoice: { type: 'noul' }, total: { type: 'box' } },
+    });
+    expect([result.answers.isInvoice.type, result.answers.total.type]).toEqual(['noul', 'box']);
+    // Output is free: the adapter records no output tokens even when the response reports some
+    expect([result.usage.inputTokens, result.usage.outputTokens]).toEqual([2000, 0]);
+    expect(result.usage.cost).toBeCloseTo(0.000084, 9);
   });
 
   it('compiles Google (google:gemini-decision-1) wire request with PDF + fileUri parts, strips symmetric confidence on noul, and bills cached tokens at $0.006/1M', async () => {
@@ -436,7 +509,20 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(D.band({ normalizedScore: 0.9 }, { low: 0.3, high: 0.75 })).toBe('high');
     expect(D.band(0.05, { low: 0.1, high: 0.9 })).toBe('low');
 
-    expect(() => D.band(0.5, { low: 0.8, high: 0.2 })).toThrow(Oops.Block);
+    try {
+      D.band(0.5, { low: 0.8, high: 0.2 });
+      expect.unreachable('Expected D.band to throw Oops.Panic.Invariant');
+    } catch (err) {
+      expect(err).toBeInstanceOf(Oops.Panic);
+      expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
+    }
+    try {
+      D.choiceBand({ topProbability: 0.72, margin: 0.35 }, { minProbability: 1.5, minMargin: 0.2 });
+      expect.unreachable('Expected D.choiceBand to throw Oops.Panic.Invariant');
+    } catch (err) {
+      expect(err).toBeInstanceOf(Oops.Panic);
+      expect((err as Oops.Panic).getCombinedCode()).toBe('0x0403GN08');
+    }
 
     expect(D.choiceBand({ topProbability: 0.72, margin: 0.35 }, { minProbability: 0.7, minMargin: 0.2 })).toBe(
       'confident',
@@ -446,7 +532,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     );
   });
 
-  it('classifies HTTP 402/429 as RateLimited, Google HTTP 400 SAFETY as AI03 Block, invalid HTTP 400 as GN01 Validation, and OpenAI refusal as AI03 Block via safeDecide', async () => {
+  it('classifies HTTP 402/429 as RateLimited, Google/OpenAI HTTP 400 safety blocks as AI03 Block, non-safety HTTP 400/422 as AI01 Panic with sanitized cause, and OpenAI refusal as AI03 Block via safeDecide', async () => {
     // 1. TypeSafe HTTP 402 quota exhausted -> AIModelRateLimited (AI02)
     setDecideFetcherForTest(
       async () =>
@@ -467,14 +553,46 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(quotaErr.oopsCode).toBe('AI02');
     expect(quotaErr.httpStatus).toBe(429);
 
-    // 2. Google HTTP 400 structured SAFETY block -> AI03 Block
+    // 1b. HTTP 429 rate limited -> AIModelRateLimited (AI02) with preserved DecideHttpError cause
+    setDecideFetcherForTest(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: { error_type: 'rate_limit_exceeded', message: 'ECHO_429_RAW_SECRET too many requests' },
+          }),
+          { status: 429 },
+        ),
+    );
+
+    const rateLimitRes = await LLM.safeDecide({
+      id: 'err-429',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    });
+    expect(rateLimitRes.isErr()).toBe(true);
+    const rateLimitErr = rateLimitRes._unsafeUnwrapErr();
+    expect(rateLimitErr).toBeInstanceOf(Oops.Block);
+    expect(rateLimitErr.oopsCode).toBe('AI02');
+    expect(rateLimitErr.httpStatus).toBe(429);
+    expect(rateLimitErr.internalDetails ?? '').not.toContain('ECHO_429_RAW_SECRET');
+    expect(rateLimitErr.cause).toBeInstanceOf(DecideHttpError);
+    expect((rateLimitErr.cause as DecideHttpError).status).toBe(429);
+    expect(JSON.stringify((rateLimitErr.cause as DecideHttpError).body)).toContain('ECHO_429_RAW_SECRET');
+    expect(extractSanitizedApiErrorDiagnostics(rateLimitErr)).toEqual({
+      statusCode: 429,
+      providerName: 'TypeSafe',
+      errorType: 'rate_limit_exceeded',
+    });
+
+    // 2. Google HTTP 400 structured SAFETY block -> AI03 Block with sanitized internalDetails
     setDecideFetcherForTest(
       async () =>
         new Response(
           JSON.stringify({
             error: {
               status: 'INVALID_ARGUMENT',
-              message: 'Request blocked by SAFETY filter',
+              message: 'ECHO_SAFETY_TEXT_400 Request blocked by SAFETY filter',
               details: [{ reason: 'SAFETY' }],
             },
           }),
@@ -489,9 +607,16 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { q: D.noul('test') },
     });
     expect(safetyRes.isErr()).toBe(true);
-    expect(safetyRes._unsafeUnwrapErr().oopsCode).toBe('AI03');
+    const safetyErr = safetyRes._unsafeUnwrapErr();
+    expect(safetyErr.oopsCode).toBe('AI03');
+    expect(safetyErr.internalDetails ?? '').toContain('statusCode=400');
+    expect(safetyErr.internalDetails ?? '').toContain('providerName=Google');
+    expect(safetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
+    expect(safetyErr.internalDetails ?? '').not.toContain('ECHO_SAFETY_TEXT_400');
+    expect(safetyErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((safetyErr.cause as DecideHttpError).body)).toContain('ECHO_SAFETY_TEXT_400');
 
-    // 2b. HTTP 400 with free-text 'safety' in validation message (F2 regression) -> GN01 Validation (NOT AI03)
+    // 2b. HTTP 400 with free-text 'safety' in validation message (F2 regression) -> AI01 Panic (NOT AI03, NOT 400)
     setDecideFetcherForTest(
       async () =>
         new Response(
@@ -512,7 +637,15 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { safety: D.noul('test') },
     });
     expect(freeTextSafetyRes.isErr()).toBe(true);
-    expect(freeTextSafetyRes._unsafeUnwrapErr().oopsCode).toBe('GN01');
+    const freeTextSafetyErr = freeTextSafetyRes._unsafeUnwrapErr();
+    expect(freeTextSafetyErr).toBeInstanceOf(Oops.Panic);
+    expect(freeTextSafetyErr.httpStatus).toBe(500);
+    expect(freeTextSafetyErr.getCombinedCode()).toBe('0x0305AI01');
+    expect(freeTextSafetyErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(freeTextSafetyErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
+    expect(freeTextSafetyErr.internalDetails ?? '').not.toContain('options must be non-empty');
+    expect(freeTextSafetyErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((freeTextSafetyErr.cause as DecideHttpError).body)).toContain('options must be non-empty');
 
     // 2c. OpenAI HTTP 400 structured content_policy_violation code -> AI03 Block
     setDecideFetcherForTest(
@@ -522,7 +655,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
             error: {
               code: 'content_policy_violation',
               type: 'invalid_request_error',
-              message: 'Blocked by policy',
+              message: 'ECHO_OPENAI_POLICY_RAW Blocked by policy',
             },
           }),
           { status: 400 },
@@ -536,9 +669,12 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { q: D.noul('test') },
     });
     expect(openaiPolicyRes.isErr()).toBe(true);
-    expect(openaiPolicyRes._unsafeUnwrapErr().oopsCode).toBe('AI03');
+    const openaiPolicyErr = openaiPolicyRes._unsafeUnwrapErr();
+    expect(openaiPolicyErr.oopsCode).toBe('AI03');
+    expect(openaiPolicyErr.internalDetails ?? '').toContain('errorCode=content_policy_violation');
+    expect(openaiPolicyErr.internalDetails ?? '').not.toContain('ECHO_OPENAI_POLICY_RAW');
 
-    // 3. Google HTTP 400 malformed schema -> GN01 Validation
+    // 3. Google HTTP 400 malformed schema -> AI01 Panic with neutral userMessage, sanitized internalDetails, preserved cause
     setDecideFetcherForTest(
       async () =>
         new Response(
@@ -556,7 +692,92 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { q: D.noul('test') },
     });
     expect(validationRes.isErr()).toBe(true);
-    expect(validationRes._unsafeUnwrapErr().oopsCode).toBe('GN01');
+    const validationErr = validationRes._unsafeUnwrapErr();
+    expect(validationErr).toBeInstanceOf(Oops.Panic);
+    expect(validationErr.httpStatus).toBe(500);
+    expect(validationErr.getCombinedCode()).toBe('0x0305AI01');
+    expect(validationErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(validationErr.internalDetails ?? '').toContain('errorType=INVALID_ARGUMENT');
+    expect(validationErr.internalDetails ?? '').not.toContain('questions field is malformed');
+    expect(validationErr.cause).toBeInstanceOf(DecideHttpError);
+    expect((validationErr.cause as DecideHttpError).status).toBe(400);
+    expect(JSON.stringify((validationErr.cause as DecideHttpError).body)).toContain('questions field is malformed');
+
+    // 3b. TypeSafe HTTP 400 max_tokens_exceeded -> AI01 Panic, sanitized diagnostics extracted via cause, raw echo omitted
+    setDecideFetcherForTest(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: {
+              error_type: 'max_tokens_exceeded',
+              message: 'ECHO_TYPESAFE_USER_PROMPT_SECRET exceeded 4096 tokens',
+            },
+          }),
+          { status: 400 },
+        ),
+    );
+
+    const maxTokensRes = await LLM.safeDecide({
+      id: 'err-typesafe-max-tokens',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    });
+    expect(maxTokensRes.isErr()).toBe(true);
+    const maxTokensErr = maxTokensRes._unsafeUnwrapErr();
+    expect(maxTokensErr).toBeInstanceOf(Oops.Panic);
+    expect(maxTokensErr.httpStatus).toBe(500);
+    expect(maxTokensErr.getCombinedCode()).toBe('0x0305AI01');
+    expect(maxTokensErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(maxTokensErr.internalDetails ?? '').toContain('errorType=max_tokens_exceeded');
+    expect(maxTokensErr.internalDetails ?? '').not.toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
+    expect(maxTokensErr.userMessage).not.toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
+    expect(maxTokensErr.cause).toBeInstanceOf(DecideHttpError);
+    expect(JSON.stringify((maxTokensErr.cause as DecideHttpError).body)).toContain('ECHO_TYPESAFE_USER_PROMPT_SECRET');
+    expect(extractSanitizedApiErrorDiagnostics(maxTokensErr)).toEqual({
+      statusCode: 400,
+      providerName: 'TypeSafe',
+      errorType: 'max_tokens_exceeded',
+    });
+
+    // 3c. TypeSafe HTTP 422 unprocessable schema -> AI01 Panic (NOT Oops.Validation), sanitized cause & diagnostics
+    setDecideFetcherForTest(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: {
+              error_type: 'unprocessable_schema',
+              message: 'ECHO_422_RAW_SECRET invalid question definition',
+            },
+          }),
+          { status: 422 },
+        ),
+    );
+
+    const unprocessableRes = await LLM.safeDecide({
+      id: 'err-typesafe-422',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    });
+    expect(unprocessableRes.isErr()).toBe(true);
+    const unprocessableErr = unprocessableRes._unsafeUnwrapErr();
+    expect(unprocessableErr).toBeInstanceOf(Oops.Panic);
+    expect(unprocessableErr.httpStatus).toBe(500);
+    expect(unprocessableErr.getCombinedCode()).toBe('0x0305AI01');
+    expect(unprocessableErr.userMessage).toBe('服务暂时不可用，请稍后重试');
+    expect(unprocessableErr.internalDetails ?? '').toContain('statusCode=422');
+    expect(unprocessableErr.internalDetails ?? '').toContain('errorType=unprocessable_schema');
+    expect(unprocessableErr.internalDetails ?? '').not.toContain('ECHO_422_RAW_SECRET');
+    expect(unprocessableErr.userMessage).not.toContain('ECHO_422_RAW_SECRET');
+    expect(unprocessableErr.cause).toBeInstanceOf(DecideHttpError);
+    expect((unprocessableErr.cause as DecideHttpError).status).toBe(422);
+    expect(JSON.stringify((unprocessableErr.cause as DecideHttpError).body)).toContain('ECHO_422_RAW_SECRET');
+    expect(extractSanitizedApiErrorDiagnostics(unprocessableErr)).toEqual({
+      statusCode: 422,
+      providerName: 'TypeSafe',
+      errorType: 'unprocessable_schema',
+    });
 
     // 4. OpenAI refusal item -> AI03 Block (and LLM.decide throws it)
     setDecideFetcherForTest(
@@ -703,8 +924,18 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
   });
 
   it('keeps decision models isolated from generative LLMModelRegistry while computing cost for both prefixed and bare decision model keys', () => {
-    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'typesafe:jev-1.14.0')).toBeCloseTo(0.05, 6);
-    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'typesafe:jev-latest')).toBeCloseTo(0.05, 6);
+    for (const key of [
+      'typesafe:jev-1.16.0',
+      'jev-1.16.0',
+      'typesafe:jev-1.14.0',
+      'jev-1.14.0',
+      'typesafe:jev-latest',
+      'jev-latest',
+      'typesafe:jev-preview',
+      'jev-preview',
+    ]) {
+      expect([key, getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 500_000 }, key)]).toEqual([key, 0.042]);
+    }
     expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, 'google:gemini-decision-1')).toBeCloseTo(
       0.06,
       6,
@@ -759,10 +990,130 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       questions: { ok: D.noul('is valid?') },
     };
 
+    // 3. jev-1.16.0 has the same capabilities as 1.14.0: box accepted, pdf rejected
+    const _validJev116Box: DecideParams<'typesafe:jev-1.16.0'> = {
+      id: 'compile-check-6',
+      model: 'typesafe:jev-1.16.0',
+      input: 'hello',
+      questions: { loc: D.box('find button') },
+    };
+
+    const _invalidJev116Pdf: DecideParams<'typesafe:jev-1.16.0'> = {
+      id: 'compile-check-7',
+      model: 'typesafe:jev-1.16.0',
+      // @ts-expect-error D.pdf is only supported on google:* models
+      input: [D.pdf(new Uint8Array([1, 2, 3]))],
+      questions: { ok: D.noul('is valid?') },
+    };
+
+    expect([_validJev116Box.model, _invalidJev116Pdf.model]).toEqual(['typesafe:jev-1.16.0', 'typesafe:jev-1.16.0']);
     expect(_invalidGoogleBox.model).toBe('google:gemini-decision-1');
     expect(_invalidOpenAIBox.model).toBe('openai:gpt-6-luna');
     expect(_invalidTypeSafePdf.model).toBe('typesafe:jev-1.14.0');
     expect(_invalidOpenAIAudio.model).toBe('openai:gpt-6-luna');
     expect(_invalidTypeSafeFileUri.model).toBe('typesafe:jev-1.14.0');
+  });
+
+  it('sanitizes internalDetails across all DecideHttpError status branches and classifies caller/media boundaries cleanly', async () => {
+    const rawSecret = 'RAW_PROVIDER_BODY_SECRET_9911';
+    for (const [status, expectedCode] of [
+      [400, '0x0305AI01'],
+      [422, '0x0305AI01'],
+      [401, '0x0402GN11'],
+      [403, '0x0402GN11'],
+      [408, '0x0305AI01'],
+      [504, '0x0305AI01'],
+      [500, '0x0305AI01'],
+    ] as const) {
+      const originalError = new DecideHttpError(
+        'typesafe',
+        'typesafe:jev-1.14.0',
+        status,
+        { message: rawSecret },
+        `HTTP ${status}: ${rawSecret}`,
+      );
+      const classified = classifyDecideError(originalError, 'typesafe:jev-1.14.0');
+      expect(classified).toBeInstanceOf(Oops.Panic);
+      expect(classified.getCombinedCode()).toBe(expectedCode);
+      expect(classified.internalDetails ?? '').not.toContain(rawSecret);
+      expect(classified.userMessage).not.toContain(rawSecret);
+      expect(classified.cause).toBe(originalError);
+    }
+
+    setDecideFetcherForTest(async () => {
+      throw new Error('Unexpected network call during boundary validation test');
+    });
+
+    // Unsupported media type on Google Decision keeps HTTP 400 with neutral Chinese userMessage
+    const badMediaRes = await LLM.safeDecide({
+      id: 'err-google-bad-media',
+      model: 'google:gemini-decision-1',
+      input: [D.image('abc', { mediaType: 'text/plain' as never })],
+      questions: { q: D.noul('test') },
+    });
+    expect(badMediaRes.isErr()).toBe(true);
+    const badMediaErr = badMediaRes._unsafeUnwrapErr();
+    expect(badMediaErr).toBeInstanceOf(Oops.Block);
+    expect(badMediaErr.httpStatus).toBe(400);
+    expect(badMediaErr.userMessage).toBe('不支持该文件格式，请更换后重试');
+    expect(badMediaErr.internalDetails).toContain('text/plain');
+
+    // Empty questions & unsupported model key throw Oops.Panic.Invariant (0x0403GN08)
+    const emptyQRes = await LLM.safeDecide({
+      id: 'err-empty-questions',
+      model: 'typesafe:jev-1.14.0',
+      input: 'hello',
+      questions: {} as never,
+    });
+    expect(emptyQRes.isErr()).toBe(true);
+    expect(emptyQRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+    expect(emptyQRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
+
+    const badModelRes = await LLM.safeDecide({
+      id: 'err-bad-model',
+      model: 'unknown:model',
+      input: 'hello',
+      questions: { q: D.noul('test') },
+    } as never);
+    expect(badModelRes.isErr()).toBe(true);
+    expect(badModelRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+    expect(badModelRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
+
+    // Unsupported fileUri on TypeSafe / OpenAI throws Oops.Panic.Invariant (0x0403GN08)
+    for (const model of ['typesafe:jev-1.14.0', 'openai:gpt-6-luna'] as const) {
+      const uriRes = await LLM.safeDecide({
+        id: `err-file-uri-${model}`,
+        model,
+        input: [D.fileUri('gs://bucket/doc.pdf', { mediaType: 'application/pdf' }) as never],
+        questions: { q: D.noul('test') },
+      });
+      expect(uriRes.isErr()).toBe(true);
+      expect(uriRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(uriRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
+    }
+
+    // Unsupported question type on Google / OpenAI throws Oops.Panic.Invariant (0x0403GN08)
+    for (const model of ['google:gemini-decision-1', 'openai:gpt-6-luna'] as const) {
+      const badQRes = await LLM.safeDecide({
+        id: `err-bad-q-${model}`,
+        model,
+        input: 'hello',
+        questions: { box: D.box('find') } as never,
+      });
+      expect(badQRes.isErr()).toBe(true);
+      expect(badQRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+      expect(badQRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
+    }
+
+    // Unsupported binary DataContent throws Oops.Panic.Invariant (0x0403GN08)
+    const badBinaryRes = await LLM.safeDecide({
+      id: 'err-bad-binary',
+      model: 'google:gemini-decision-1',
+      input: [D.image(12345 as never, { mediaType: 'image/png' })],
+      questions: { q: D.noul('test') },
+    });
+    expect(badBinaryRes.isErr()).toBe(true);
+    expect(badBinaryRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
+    expect(badBinaryRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
   });
 });
