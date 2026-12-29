@@ -25,6 +25,7 @@ import { maskSecret } from '@app/utils/security';
 
 import { resolveInboundSchema } from '../contract';
 import { createAccessLogMiddleware } from './access-log';
+import { createSchedulerShutdownDecorator } from './scheduler-drain';
 import { applySecurityHeaders } from './security-headers';
 
 import os from 'node:os';
@@ -495,6 +496,9 @@ export async function bootstrap(
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- @nestjs/common declares NestApplicationContextOptions as a class rather than an interface
   const app = await NestFactory.create<NestExpressApplication>(wrapWithBootModule(AppModule), {
     logger: new LogtapeNestLogger(),
+    instrument: {
+      instanceDecorator: createSchedulerShutdownDecorator(),
+    },
   });
   if (isApi) {
     app.set('query parser', 'extended');
@@ -708,7 +712,7 @@ export async function bootstrap(
   // --- listen ---
   const port = isGrpc ? (options.httpPort ?? SysEnv.PORT) : SysEnv.PORT;
 
-  await runApp(app)
+  await runApp(app, { mode })
     .listen(port)
     .then(() => {
       printBanner(mode, { app, port, grpcPort, options, startedAt: now });

@@ -7,6 +7,8 @@ import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.f
 
 import { TaskRegistryService } from './task-registry.service';
 
+import { setImmediate } from 'node:timers/promises';
+
 import * as Sentry from '@sentry/bun';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
@@ -133,6 +135,94 @@ describe('TaskRegistryService', () => {
     const registry = createRegistry();
     await registry.beforeApplicationShutdown('SIGTERM');
     expect(registry.shuttingDown).toBe(true);
+  });
+
+  it('runTracked 一个任务完成时只移除自己，drain 继续等其余在途任务', async () => {
+    const registry = createRegistry();
+    const jobA = Promise.withResolvers<void>();
+    const jobB = Promise.withResolvers<void>();
+    const runningA = registry.runTracked('jobA', () => jobA.promise);
+    const runningB = registry.runTracked('jobB', () => jobB.promise);
+    expect(registry.activeTaskNames).toEqual(['jobA', 'jobB']);
+
+    jobA.resolve();
+    await runningA;
+    expect(registry.activeTaskCount).toBe(1);
+    expect(registry.activeTaskNames).toEqual(['jobB']);
+
+    let drainSettled = false;
+    const draining = registry.drain(2000, 'SIGTERM').then((result) => {
+      drainSettled = true;
+      return result;
+    });
+    await setImmediate();
+    expect(drainSettled).toBe(false);
+
+    jobB.resolve();
+    await expect(draining).resolves.toEqual({ drained: true, remaining: [] });
+    await runningB;
+  });
+
+  it('stopAccepting 等异步停接回调完成，已取消注册的回调不再执行', async () => {
+    const registry = createRegistry();
+    let removedCalls = 0;
+    const unsubscribe = registry.registerStopHandler('removed', () => {
+      removedCalls += 1;
+    });
+    unsubscribe();
+    const poller = Promise.withResolvers<void>();
+    registry.registerStopHandler('poller', () => poller.promise);
+
+    let stopped = false;
+    const stopping = registry.stopAccepting('SIGTERM').then(() => {
+      stopped = true;
+    });
+    await setImmediate();
+    expect(stopped).toBe(false);
+
+    poller.resolve();
+    await stopping;
+    expect(removedCalls).toBe(0);
+  });
+
+  it('runTracked + stopAccepting + drain 幂等排空：停接新任务、等待在途完成，且超时后二次调用不重复等待', async () => {
+    const registry = createRegistry();
+    let stoppedCount = 0;
+    registry.registerStopHandler('timers', () => {
+      stoppedCount += 1;
+    });
+
+    const gate = Promise.withResolvers<void>();
+    const inFlight = registry.runTracked('cron:batch', async () => {
+      await gate.promise;
+      return 'done';
+    });
+
+    expect(registry.activeTaskCount).toBe(1);
+    expect(registry.activeTaskNames).toEqual(['cron:batch']);
+
+    await registry.stopAccepting('SIGTERM');
+    expect(stoppedCount).toBe(1);
+    expect(registry.shuttingDown).toBe(true);
+    // stopAccepting 幂等
+    await registry.stopAccepting('SIGTERM');
+    expect(stoppedCount).toBe(1);
+
+    // shutdown 后新任务被跳过
+    expect(registry.runTracked('cron:after-stop', async () => 'nope')).toBeUndefined();
+
+    // drain 超时返回 remaining，且随后的 beforeApplicationShutdown 复用结果不二次等待
+    const firstDrain = registry.drain(40, 'SIGTERM');
+    await expect(firstDrain).resolves.toEqual({ drained: false, remaining: ['cron:batch'] });
+
+    // 复用同一次 drain：不启动新的等待，任务仍被挂住时 shutdown 钩子直接返回
+    expect(registry.drain(60_000, 'SIGTERM')).toBe(firstDrain);
+    await registry.beforeApplicationShutdown('SIGTERM');
+    expect(registry.activeTaskCount).toBe(1);
+
+    gate.resolve();
+    await expect(inFlight).resolves.toBe('done');
+    expect(registry.activeTaskCount).toBe(0);
   });
 });
 
