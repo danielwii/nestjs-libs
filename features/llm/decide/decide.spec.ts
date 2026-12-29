@@ -59,11 +59,10 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         questions: { ok: D.noul('Is it ok?') },
       });
 
-      const cost = getCostFromUsage({ inputTokens: 2000, outputTokens: 0 }, 'typesafe:jev-1.14.0');
-      expect(result.usage.cost).toBeGreaterThan(0);
-      expect(result.usage.cost).toBe(cost ?? Number.NaN);
+      // 2000 input tokens at Jev's $0.042 per million, worked out by hand rather than through the price table.
+      expect(result.usage.cost).toBeCloseTo(0.000084, 9);
       expect(result.usage.costSource).toBe('estimated');
-      expect(lines.find((line) => line.includes('[LLM:end]'))).toContain(`cost=$${result.usage.cost?.toFixed(6)}(est)`);
+      expect(lines.find((line) => line.includes('[LLM:end]'))).toContain('cost=$0.000084(est)');
     } finally {
       await resetLogTape();
     }

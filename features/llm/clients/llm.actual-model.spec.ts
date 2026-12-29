@@ -184,6 +184,12 @@ describe('LLM actual execution model', () => {
       expect(reported.usage.costSource).toBe('reported');
       expect(endLines().at(-1)).toContain('cost=$0.123000(reported)');
 
+      providerCost = 0;
+      const zero = await invoke('text', PRIMARY);
+      expect(zero.usage.cost).toBe(0);
+      expect(zero.usage.costSource).toBe('reported');
+      expect(endLines().at(-1)).toContain('cost=$0.000000(reported)');
+
       providerCost = undefined;
       const estimated = await invoke('text', PRIMARY);
       expect(estimated.usage.costSource).toBeUndefined();
