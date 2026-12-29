@@ -8,6 +8,7 @@ import {
   DatabaseField,
   SysEnv,
 } from './configure';
+import { row, store } from './sys-app-setting.fixture';
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import { z } from 'zod';
@@ -592,6 +593,9 @@ describe('AppConfigure', () => {
     }
 
     it('should call static syncFromDB with correct args', async () => {
+      // The constructor falls back to APP_NAME for the scope, so this case must not inherit the caller's.
+      const originalAppName = process.env.APP_NAME;
+      delete process.env.APP_NAME;
       process.env.KEY = 'from-environment';
       const appConfig = new AppConfigure(TestEnvs);
       const mockPrisma = { sysAppSetting: {} };
@@ -612,6 +616,8 @@ describe('AppConfigure', () => {
         expect(calls[3].baseline).toBe(appConfig.originalVars);
       } finally {
         delete process.env.KEY;
+        if (originalAppName === undefined) delete process.env.APP_NAME;
+        else process.env.APP_NAME = originalAppName;
         (AppConfigure as any).syncFromDB = originalSyncFromDB;
       }
     });
@@ -1960,84 +1966,22 @@ describe('AppConfigure', () => {
         }
 
         const appConfig = new AppConfigure(ResetTestEnvs, { scope: 'sample-reset-app' });
-        const dbRows: Array<Record<string, unknown>> = [
-          {
-            key: 'API_KEY',
-            scope: 'shared',
-            value: 'db-secret',
-            format: 'string',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'AI_LLM_TIMEOUT_MS',
-            scope: 'shared',
-            value: '45000',
-            format: 'number',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'I18N_EXCEPTION_ENABLED',
-            scope: 'shared',
-            value: 'true',
-            format: 'boolean',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_ENV_STR',
-            scope: 'shared',
-            value: 'db-env-str',
-            format: 'string',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_DEF_STR',
-            scope: 'shared',
-            value: 'db-def-str',
-            format: 'string',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_NUM',
-            scope: 'shared',
-            value: '42',
-            format: 'number',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_BOOL',
-            scope: 'shared',
-            value: 'false',
-            format: 'boolean',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_JSON',
-            scope: 'shared',
-            value: '{"flags":["db"],"count":9}',
-            format: 'json',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-          {
-            key: 'CUSTOM_STR_EMPTY',
-            scope: 'shared',
-            value: 'db-str',
-            format: 'string',
-            deprecatedAt: null,
-            createdBy: 'sample-reset-app',
-          },
-        ];
-        const prisma = buildStatefulDbMock(dbRows);
+        const seed = (key: string, value: string, format: string) =>
+          row(key, value, { scope: 'shared', format, deprecatedAt: null, createdBy: 'sample-reset-app' });
+        const { rows: dbRows, client } = store([
+          seed('API_KEY', 'db-secret', 'string'),
+          seed('AI_LLM_TIMEOUT_MS', '45000', 'number'),
+          seed('I18N_EXCEPTION_ENABLED', 'true', 'boolean'),
+          seed('CUSTOM_ENV_STR', 'db-env-str', 'string'),
+          seed('CUSTOM_DEF_STR', 'db-def-str', 'string'),
+          seed('CUSTOM_NUM', '42', 'number'),
+          seed('CUSTOM_BOOL', 'false', 'boolean'),
+          seed('CUSTOM_JSON', '{"flags":["db"],"count":9}', 'json'),
+          seed('CUSTOM_STR_EMPTY', 'db-str', 'string'),
+        ]);
 
         // 1. Apply all DB overrides
-        await appConfig.sync(prisma as never);
+        await appConfig.sync(client);
         expect(appConfig.vars.API_KEY).toBe('db-secret');
         expect(SysEnv.API_KEY).toBe('db-secret');
         expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(45_000);
@@ -2065,7 +2009,7 @@ describe('AppConfigure', () => {
         dbRows.find((r) => r.key === 'CUSTOM_JSON')!.value = 'null'; // JSON null -> cloned baseline object
         dbRows.find((r) => r.key === 'CUSTOM_STR_EMPTY')!.value = ''; // format='string' '' stays valid override!
 
-        await appConfig.sync(prisma as never);
+        await appConfig.sync(client);
         expect(appConfig.vars.API_KEY).toBeUndefined();
         expect(SysEnv.API_KEY).toBeUndefined();
         expect(appConfig.vars.AI_LLM_TIMEOUT_MS).toBe(90_000);
@@ -2109,68 +2053,20 @@ describe('AppConfigure', () => {
       active.AI_LLM_TIMEOUT_MS = 95_000;
       active.JSON_OPT = { items: ['env-base'] };
       const baseline = structuredClone(active);
-      const rows: Array<Record<string, unknown>> = [
-        {
-          key: 'API_KEY',
-          scope: 'shared',
-          value: 'keep-api-key',
-          format: 'string',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'AI_LLM_MAX_RETRIES',
-          scope: 'shared',
-          value: '2',
-          format: 'number',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'PRISMA_TRANSACTION_TIMEOUT',
-          scope: 'shared',
-          value: '30000',
-          format: 'number',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'I18N_EXCEPTION_ENABLED',
-          scope: 'shared',
-          value: 'false',
-          format: 'boolean',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'AI_LLM_TIMEOUT_MS',
-          scope: 'shared',
-          value: '60000',
-          format: 'number',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'JSON_OPT',
-          scope: 'shared',
-          value: '{"items":["db"]}',
-          format: 'json',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-        {
-          key: 'BOOL_OPT',
-          scope: 'shared',
-          value: 'true',
-          format: 'boolean',
-          deprecatedAt: null,
-          createdBy: 'sample-app',
-        },
-      ];
-      const prisma = buildStatefulDbMock(rows);
+      const seed = (key: string, value: string, format: string) =>
+        row(key, value, { scope: 'shared', format, deprecatedAt: null, createdBy: 'sample-app' });
+      const { rows, client } = store([
+        seed('API_KEY', 'keep-api-key', 'string'),
+        seed('AI_LLM_MAX_RETRIES', '2', 'number'),
+        seed('PRISMA_TRANSACTION_TIMEOUT', '30000', 'number'),
+        seed('I18N_EXCEPTION_ENABLED', 'false', 'boolean'),
+        seed('AI_LLM_TIMEOUT_MS', '60000', 'number'),
+        seed('JSON_OPT', '{"items":["db"]}', 'json'),
+        seed('BOOL_OPT', 'true', 'boolean'),
+      ]);
 
       // Seed valid DB overrides first
-      const seedStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+      const seedStats = await AppConfigure.syncFromDB(client, declared, active, {
         scope: 'sample-app',
         baseline,
       });
@@ -2183,7 +2079,7 @@ describe('AppConfigure', () => {
       rows.find((r) => r.key === 'JSON_OPT')!.value = '{oops';
       rows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '500';
       rows.find((r) => r.key === 'BOOL_OPT')!.value = 'yes';
-      const invalidStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+      const invalidStats = await AppConfigure.syncFromDB(client, declared, active, {
         scope: 'sample-app',
         baseline,
       });
@@ -2198,7 +2094,7 @@ describe('AppConfigure', () => {
       rows.find((r) => r.key === 'JSON_OPT')!.value = null;
       rows.find((r) => r.key === 'AI_LLM_TIMEOUT_MS')!.value = '60000';
       rows.find((r) => r.key === 'BOOL_OPT')!.value = 'true';
-      const noBaselineStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+      const noBaselineStats = await AppConfigure.syncFromDB(client, declared, active, {
         scope: 'sample-app',
       });
       expect(active.JSON_OPT).toEqual({ items: ['db'] });
@@ -2206,14 +2102,14 @@ describe('AppConfigure', () => {
       expect(noBaselineStats.runtimeOverridesReset).toBe(0);
 
       // Clear with baseline -> resets once (runtimeOverridesReset === 1), idempotent on repeat (=== 0)
-      const resetStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+      const resetStats = await AppConfigure.syncFromDB(client, declared, active, {
         scope: 'sample-app',
         baseline,
       });
       expect(active.JSON_OPT).toEqual({ items: ['env-base'] });
       expect(resetStats.runtimeOverridesReset).toBe(1);
 
-      const repeatStats = await AppConfigure.syncFromDB(prisma as never, declared, active, {
+      const repeatStats = await AppConfigure.syncFromDB(client, declared, active, {
         scope: 'sample-app',
         baseline,
       });

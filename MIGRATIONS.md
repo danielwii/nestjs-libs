@@ -5,10 +5,13 @@
 Previously, `AppConfigure.syncFromDB` skipped fields whose stored value was `null`, blank (for non-`string` formats), or deleted, leaving
 the previous database override in `vars` and `SysEnv` until restart. It also turned invalid JSON into `null` and counted it as missing.
 
-- **`AppConfigure.sync()`** now passes `baseline: this.originalVars` (startup environment values taking precedence over declared defaults,
-  matching `createEnvConfig().sync()`). Clearing a stored value to `null` (or blank / JSON `null` for non-`string` formats) or deleting
-  the row restores both `vars` and `SysEnv` to the baseline value and increments `stats.runtimeOverridesReset` (idempotent when unchanged).
-  An explicit empty string `''` on a `format: 'string'` field remains a valid override.
+- **`AppConfigure.sync()`** now passes `baseline: this.originalVars`, taking the same startup baseline source as
+  `createEnvConfig().sync()` (startup environment values taking precedence over declared defaults). When scope resolution
+  (`scoped → shared`) finds no effective database override, `vars` and `SysEnv` return to the baseline value and
+  `stats.runtimeOverridesReset` is incremented (idempotent when unchanged). A stored value counts as no override when it is `null`,
+  or blank / JSON `null` for non-`string` formats, or its row is gone. Deleting only the project row while a shared row still holds a
+  value falls back to the shared value first (the existing `scoped → shared` priority). An explicit empty string `''` on a
+  `format: 'string'` field remains a valid override.
 - **Invalid JSON and invalid values remain Safe-Reject:** malformed JSON now increments `stats.runtimeInvalidDBValue` and keeps the
   previous effective value instead of counting as missing or resetting to baseline.
 - **Static `AppConfigure.syncFromDB()` callers** keep the existing skip behavior unless they pass `options.baseline`.
