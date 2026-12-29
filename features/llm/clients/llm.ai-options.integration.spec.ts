@@ -450,25 +450,6 @@ describe('LLM ai namespace', () => {
       expect(jsonBody(1)).toHaveProperty('reasoning', { effort: 'low' });
     });
 
-    it('generateText: prepareStep returning non-llm patch preserves default providerOptions', async () => {
-      await callIgnoringError(() =>
-        LLM.generateText({
-          id: 'ai-step-non-llm-default-opts',
-          model: 'openrouter:grok-4.3',
-          instructions: TEST_INSTRUCTIONS,
-          messages: SIMPLE_MESSAGE,
-          thinking: 'none',
-          maxRetries: 0,
-          ai: {
-            prepareStep: () => ({ messages: SIMPLE_MESSAGE }),
-          },
-        }),
-      );
-
-      const body = firstJsonBody();
-      expect(body.reasoning).toEqual({ enabled: false, effort: 'none' });
-    });
-
     it('generateObject: OpenRouter thinking none -> low drops enabled:false', async () => {
       await callIgnoringError(() =>
         LLM.generateObject({
@@ -677,6 +658,32 @@ describe('LLM ai namespace', () => {
     }
 
     describe.each(entryPoints)('%s', (_name, run) => {
+      it('keeps the default reasoning without prepareStep', async () => {
+        await callIgnoringError(() => run(entryParams('openrouter:grok-4.3', undefined)));
+
+        expect(firstJsonBody()).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
+      });
+
+      it('keeps the Bedrock service tier without prepareStep', async () => {
+        await callIgnoringError(() =>
+          run(entryParams('bedrock:claude-sonnet-4.5?bedrock.serviceTier=flex', undefined)),
+        );
+
+        expect(firstJsonBody()).toHaveProperty('serviceTier', { type: 'flex' });
+      });
+
+      it('takes the Bedrock service tier from the model a step switches to', async () => {
+        await callIgnoringError(() =>
+          run(
+            entryParams('bedrock:claude-sonnet-4.5?bedrock.serviceTier=flex', {
+              prepareStep: () => ({ llm: { model: 'bedrock:claude-sonnet-4.5?bedrock.serviceTier=priority' } }),
+            }),
+          ),
+        );
+
+        expect(firstJsonBody()).toHaveProperty('serviceTier', { type: 'priority' });
+      });
+
       it('keeps the default reasoning when prepareStep returns nothing', async () => {
         await callIgnoringError(() => run(entryParams('openrouter:grok-4.3', { prepareStep: () => undefined })));
 
