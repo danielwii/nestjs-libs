@@ -1292,6 +1292,45 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
     }
   });
 
+  it('rethrows the startup error when closing the app also fails', async () => {
+    const initError = new Error('grpc onModuleInit boom');
+    const { ProbeModule, counts } = createProbeModule({
+      onInit: () => {
+        throw initError;
+      },
+    });
+    // Nest only logs errors thrown by destroy hooks and its app proxy ignores assignments,
+    // so make app.close() reject through the real HTTP adapter it disposes.
+    let adapterCloseCalls = 0;
+    const failClose = async (app: INestApplication): Promise<void> => {
+      app.getHttpAdapter().close = async () => {
+        adapterCloseCalls += 1;
+        throw new Error('close boom');
+      };
+    };
+
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+
+    await expect(
+      bootstrap(ProbeModule, failClose, {
+        mode: 'grpc',
+        validation: 'standard-schema',
+        httpPort: await freePort(),
+        grpc: {
+          port: await freePort(),
+          package: 'libs.test.hybrid',
+          protoPath: HYBRID_PROTO,
+          loader: HYBRID_LOADER,
+          reflection: false,
+        },
+      }),
+    ).rejects.toBe(initError);
+
+    expect(adapterCloseCalls).toBe(1);
+    expect(counts.moduleDestroy).toBe(1);
+  });
+
   it('pure grpc mode: binds port after init and runs lifecycle hooks exactly once', async () => {
     const grpcPort = await freePort();
     const httpPort = await freePort();
