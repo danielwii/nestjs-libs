@@ -1,5 +1,22 @@
 # Migrations
 
+## `AppConfigure.sync()` now resets cleared or deleted database overrides to the startup baseline
+
+Previously, `AppConfigure.syncFromDB` skipped fields whose stored value was `null`, blank (for non-`string` formats), or deleted, leaving
+the previous database override in `vars` and `SysEnv` until restart. It also turned invalid JSON into `null` and counted it as missing.
+
+- **`AppConfigure.sync()`** now passes `baseline: this.originalVars`, taking the same startup baseline source as
+  `createEnvConfig().sync()` (startup environment values taking precedence over declared defaults). When scope resolution
+  (`scoped → shared`) finds no effective database override, `vars` and `SysEnv` return to the baseline value and
+  `stats.runtimeOverridesReset` is incremented (idempotent when unchanged). A stored value counts as no override when it is `null`,
+  or blank / JSON `null` for non-`string` formats, or its row is gone. Deleting only the project row while a shared row still holds a
+  value falls back to the shared value first (the existing `scoped → shared` priority). An explicit empty string `''` on a
+  `format: 'string'` field remains a valid override.
+- **Invalid JSON and invalid values remain Safe-Reject:** malformed JSON now increments `stats.runtimeInvalidDBValue` and keeps the
+  previous effective value instead of counting as missing or resetting to baseline.
+- **Static `AppConfigure.syncFromDB()` callers** keep the existing skip behavior unless they pass `options.baseline`.
+  `declaredDefaults` remains purely code-declared defaults for metadata writes and conflict detection.
+
 ## `reason=minimal`, and several Gemini routes now default to `minimal`
 
 `ThinkingEffort` and `?reason=` accept `minimal`. A model that does not support it is raised to its default effort (`low`) instead of
