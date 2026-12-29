@@ -1,11 +1,10 @@
 import 'reflect-metadata';
 
-import { ArgsType, Field, Float, ID, InputType, Int, TypeMetadataStorage } from '@nestjs/graphql';
+import { ArgsType, CLASS_TYPE_METADATA, Field, Float, ID, InputType, Int } from '@nestjs/graphql';
 
 import { isStandardSchema, SCHEMA_DTO_BRAND } from './schema-dto';
 
 import type { SchemaDtoConstructor } from './schema-dto';
-import type { Type } from '@nestjs/common';
 import type { FieldOptions, ReturnTypeFuncValue } from '@nestjs/graphql';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 
@@ -54,14 +53,33 @@ interface UnwrappedFieldAnalysis {
   meta: Record<string, unknown>;
 }
 
+interface DerivedFieldMeta {
+  propertyKey: string;
+  typeFn: () => ReturnTypeFuncValue;
+  fieldOptions: FieldOptions;
+}
+
+type SchemaHostMeta = (
+  | {
+      kind: 'inputType';
+      name: string;
+      inputOptions: SchemaInputTypeOptions;
+      registryKeys: object[];
+    }
+  | {
+      kind: 'args';
+    }
+) & {
+  fields: DerivedFieldMeta[];
+  claimedBy?: object;
+};
+
 /**
- * 註冊表：紀錄透過 createSchemaInputType 建立的 Schema -> InputType Host 映射，
+ * 註冊表：紀錄已透過 createSchemaInputType() 搭配 @SchemaGqlType() 註冊的 Schema -> 具體子類映射，
  * 支援嵌套對象 Schema 自動解析對應的 GraphQL InputType。
  */
-const SCHEMA_INPUT_TYPE_REGISTRY = new WeakMap<object, Type<unknown>>();
-const PROMOTED_METADATA_BY_TARGET = new WeakMap<Type<unknown>, object>();
-const SUBCLASS_PROMOTERS = new Set<() => void>();
-const SUBCLASS_FIELD_SYNCS = new Set<() => void>();
+const SCHEMA_INPUT_TYPE_REGISTRY = new WeakMap<object, ReturnTypeFuncValue>();
+const SCHEMA_HOST_META = new WeakMap<object, SchemaHostMeta>();
 
 function getZodDef(node: unknown): ZodDefLike | undefined {
   if (!node || typeof node !== 'object') return undefined;
@@ -117,7 +135,7 @@ function analyzeFieldSchema(fieldSchema: unknown, isRoot = false): UnwrappedFiel
     visited.add(current);
     const node = current as ZodNodeLike;
 
-    // 若當前節點已是透過 createSchemaInputType 註冊的嵌套 InputType Schema，
+    // 若當前節點已是透過 createSchemaInputType() 搭配 @SchemaGqlType() 註冊的嵌套 InputType Schema，
     // 停止向內剝離，避免將嵌套 InputType 自身的類級 description / meta 誤貼到父級欄位上。
     if (!isRoot && SCHEMA_INPUT_TYPE_REGISTRY.has(node)) {
       return {
@@ -268,15 +286,15 @@ function resolveGqlTypeFn(
     return () => customType;
   }
 
-  // 2. 檢查是否為已透過 createSchemaInputType 註冊的嵌套 Schema（動態讀取註冊表以支援子類自動提升後的單一引用）
+  // 2. 檢查是否為已透過 @SchemaGqlType() 註冊的嵌套 InputType Schema
   const lookupKey = SCHEMA_INPUT_TYPE_REGISTRY.has(leafNode)
     ? leafNode
     : leafNode.shape && typeof leafNode.shape === 'object' && SCHEMA_INPUT_TYPE_REGISTRY.has(leafNode.shape)
       ? leafNode.shape
       : undefined;
-  const fallbackInput = lookupKey ? SCHEMA_INPUT_TYPE_REGISTRY.get(lookupKey) : undefined;
-  if (lookupKey && fallbackInput) {
-    return () => SCHEMA_INPUT_TYPE_REGISTRY.get(lookupKey) ?? fallbackInput;
+  const registeredInput = lookupKey ? SCHEMA_INPUT_TYPE_REGISTRY.get(lookupKey) : undefined;
+  if (lookupKey && registeredInput) {
+    return () => SCHEMA_INPUT_TYPE_REGISTRY.get(lookupKey) ?? registeredInput;
   }
 
   // 3. 根據 Zod v4 _zod.def.type 自動推導
@@ -329,10 +347,10 @@ function resolveGqlTypeFn(
     case 'object': {
       const registeredInput = SCHEMA_INPUT_TYPE_REGISTRY.get(leafNode);
       if (registeredInput) {
-        return () => (SCHEMA_INPUT_TYPE_REGISTRY.get(leafNode) ?? registeredInput) as ReturnTypeFuncValue;
+        return () => SCHEMA_INPUT_TYPE_REGISTRY.get(leafNode) ?? registeredInput;
       }
       throw new TypeError(
-        `[${callerName}] Nested object field '${propertyKey}' must be created via createSchemaInputType() first or annotated with .meta({ gqlType }).`,
+        `[${callerName}] Nested object field '${propertyKey}' must be created via createSchemaInputType() with @SchemaGqlType() first or annotated with .meta({ gqlType }).`,
       );
     }
 
@@ -373,8 +391,13 @@ function resolveGqlFieldName(meta: Record<string, unknown>): string | undefined 
   return undefined;
 }
 
-function attachAutoDerivedFields(prototype: object, schema: unknown, callerName: string): Record<string, unknown> {
+function deriveAutoFields(
+  schema: unknown,
+  callerName: string,
+): { shape: Record<string, unknown>; fields: DerivedFieldMeta[] } {
   const shape = extractObjectShape(schema, callerName);
+  const fields: DerivedFieldMeta[] = [];
+
   for (const [propertyKey, fieldSchema] of Object.entries(shape)) {
     const analysis = analyzeFieldSchema(fieldSchema);
     const typeFn = resolveGqlTypeFn(analysis, propertyKey, callerName);
@@ -397,198 +420,91 @@ function attachAutoDerivedFields(prototype: object, schema: unknown, callerName:
             nullable: nullableOpt,
             ...sharedFieldOptions,
           };
-    const decorator = Field(typeFn, fieldOptions);
-    decorator(prototype, propertyKey);
+    fields.push({ propertyKey, typeFn, fieldOptions });
   }
-  return shape;
-}
 
-interface GqlLazyMetadataStorageLike {
-  store: (targetOrFn: object | (() => void), fn?: () => void, options?: { isField?: boolean }) => void;
-}
-
-function getGqlLazyStorage(): GqlLazyMetadataStorageLike | undefined {
-  return (globalThis as { GqlLazyMetadataStorageHost?: GqlLazyMetadataStorageLike }).GqlLazyMetadataStorageHost;
+  return { shape, fields };
 }
 
 /**
- * 讓 `class MyInput extends createSchemaInputType(schema, 'MyInput') {}` 自動被 NestJS GraphQL `GraphQLSchemaFactory` 識別；
- * 子類不得重複標註 `@InputType()` 或 `@ArgsType()`（否則在 Schema 建構期 Fail-Fast 拋出 Error，防止雙重真理源覆寫工廠元數據）。
+ * Registers GraphQL `@InputType()` or `@ArgsType()` and Zod-derived `@Field()` metadata directly on a concrete
+ * subclass of `createSchemaInputType()` or `createSchemaArgsType()` using only public `@nestjs/graphql` APIs.
+ *
+ * Because TypeScript evaluates class decorators bottom-up:
+ * - A duplicate `@SchemaGqlType()` on the same class, or reusing a single factory host class across two
+ *   subclasses, throws `Error` before mutating the registry or NestJS metadata.
+ * - An `@InputType()` or `@ArgsType()` placed **below** `@SchemaGqlType()` writes `CLASS_TYPE_METADATA` first
+ *   and is detected and rejected before `@SchemaGqlType()` registers its own fields or type metadata.
+ * - **Known limitation:** Placing `@InputType('Other')` or `@ArgsType()` **above** `@SchemaGqlType()` executes
+ *   after `@SchemaGqlType()` returns and overwrites the metadata in place via `@nestjs/graphql`'s `replaceOrPush`;
+ *   the inner decorator cannot intercept it. Do not stack `@InputType()` or `@ArgsType()` above `@SchemaGqlType()`.
  */
-function registerSubclassAutoPromotion(
-  hostClass: Type<unknown>,
-  kind: 'inputType' | 'args',
-  name?: string,
-  registryKeys: object[] = [],
-  inputOptions?: SchemaInputTypeOptions,
-): void {
-  const lazyStorage = getGqlLazyStorage();
-  if (!lazyStorage) return;
-
-  const promotedInputTargets = new Set<Type<unknown>>();
-  const syncedInputTargets = new Set<Type<unknown>>();
-
-  const runPromotionPass = () => {
-    const allOperations = [
-      ...TypeMetadataStorage.getQueriesMetadata(),
-      ...TypeMetadataStorage.getMutationsMetadata(),
-      ...TypeMetadataStorage.getSubscriptionsMetadata(),
-    ];
-
-    const collection = (
-      TypeMetadataStorage as unknown as {
-        metadataByTargetCollection?: {
-          get: (target: object) => {
-            params: { getByName: (methodName: string) => Array<{ kind?: string; typeFn?: () => unknown }> };
-          };
-        };
-      }
-    ).metadataByTargetCollection;
-
-    if (!collection) return;
-
-    const promoteTarget = (candidate: unknown) => {
-      if (
-        typeof candidate !== 'function' ||
-        (candidate !== hostClass && !Object.prototype.isPrototypeOf.call(hostClass, candidate))
-      ) {
-        return;
-      }
-
-      const targetType = candidate as Type<unknown>;
-
-      if (kind === 'inputType') {
-        if (targetType !== hostClass) {
-          promotedInputTargets.add(targetType);
-          const hostMeta = TypeMetadataStorage.getInputTypeMetadataByTarget(hostClass);
-          if (hostMeta) {
-            hostMeta.isAbstract = true;
-          }
-          for (const key of registryKeys) {
-            SCHEMA_INPUT_TYPE_REGISTRY.set(key, targetType);
-          }
-        }
-        const existing = TypeMetadataStorage.getInputTypeMetadataByTarget(targetType);
-        if (!existing) {
-          const promotedMeta = {
-            target: targetType,
-            name: name ?? targetType.name,
-            description: inputOptions?.description,
-            isOneOf: inputOptions?.isOneOf,
-            isAbstract: false,
-          };
-          PROMOTED_METADATA_BY_TARGET.set(targetType, promotedMeta);
-          TypeMetadataStorage.addInputTypeMetadata(promotedMeta);
-        } else if (targetType !== hostClass && PROMOTED_METADATA_BY_TARGET.get(targetType) !== existing) {
-          throw new Error(
-            `[createSchemaInputType] Subclass "${targetType.name}" must not be decorated with @InputType(). Remove @InputType() and configure name/description/isOneOf via createSchemaInputType(schema, name, options) or schema.describe()/meta() instead.`,
-          );
-        }
-      } else {
-        const existing = TypeMetadataStorage.getArgumentsMetadataByTarget(targetType);
-        if (!existing) {
-          const promotedMeta = {
-            target: targetType,
-            name: targetType.name || hostClass.name,
-          };
-          PROMOTED_METADATA_BY_TARGET.set(targetType, promotedMeta);
-          TypeMetadataStorage.addArgsMetadata(promotedMeta);
-        } else if (targetType !== hostClass && PROMOTED_METADATA_BY_TARGET.get(targetType) !== existing) {
-          throw new Error(
-            `[createSchemaArgsType] Subclass "${targetType.name}" must not be decorated with @ArgsType(). Remove @ArgsType() and let createSchemaArgsType(schema) manage GraphQL metadata as the single source of truth.`,
-          );
-        }
-      }
-    };
-
-    for (const op of allOperations) {
-      const params = collection.get(op.target).params.getByName(op.methodName);
-      for (const param of params) {
-        const rawType = param.typeFn?.();
-        const candidate = Array.isArray(rawType) ? rawType[0] : rawType;
-        promoteTarget(candidate);
-      }
+export function SchemaGqlType(): ClassDecorator {
+  return (target) => {
+    const hostClass: unknown = Object.getPrototypeOf(target);
+    const meta = hostClass && typeof hostClass === 'function' ? SCHEMA_HOST_META.get(hostClass) : undefined;
+    if (!meta) {
+      throw new TypeError(
+        `[SchemaGqlType] "${target.name}" must directly extend createSchemaInputType() or createSchemaArgsType().`,
+      );
     }
 
-    for (const inputMeta of TypeMetadataStorage.getInputTypesMetadata()) {
-      if (inputMeta.target !== hostClass) {
-        promoteTarget(inputMeta.target);
-      }
-      const fields = (
-        collection.get(inputMeta.target) as unknown as {
-          fields?: { getAll: () => Array<{ typeFn?: () => unknown }> };
-        }
-      ).fields?.getAll();
-      if (!fields) continue;
-      for (const field of fields) {
-        const rawType = field.typeFn?.();
-        const candidate = Array.isArray(rawType) ? rawType[0] : rawType;
-        promoteTarget(candidate);
-      }
+    if (meta.claimedBy === target) {
+      throw new Error(
+        `[SchemaGqlType] "${target.name}" is already decorated with @SchemaGqlType(). Remove the duplicate decorator.`,
+      );
     }
 
-    for (const argsMeta of TypeMetadataStorage.getArgumentsMetadata()) {
-      if (argsMeta.target !== hostClass) {
-        promoteTarget(argsMeta.target);
+    if (meta.claimedBy !== undefined) {
+      const existingName =
+        'name' in meta.claimedBy && typeof meta.claimedBy.name === 'string' ? meta.claimedBy.name : 'unknown';
+      const factoryName = meta.kind === 'inputType' ? 'createSchemaInputType' : 'createSchemaArgsType';
+      throw new Error(
+        `[SchemaGqlType] Factory host class for "${target.name}" is already claimed by "${existingName}". Call ${factoryName}() separately for each subclass.`,
+      );
+    }
+
+    const existingClassType: unknown = Reflect.getOwnMetadata(CLASS_TYPE_METADATA, target);
+    if (existingClassType !== undefined) {
+      const existingDecorator =
+        existingClassType === 'inputType'
+          ? '@InputType()'
+          : existingClassType === 'args'
+            ? '@ArgsType()'
+            : typeof existingClassType === 'string'
+              ? `GraphQL class metadata ("${existingClassType}")`
+              : 'another GraphQL class decorator';
+      const factoryName = meta.kind === 'inputType' ? 'createSchemaInputType' : 'createSchemaArgsType';
+      throw new Error(
+        `[${factoryName}] Subclass "${target.name}" must not be decorated with ${existingDecorator}. Remove ${existingDecorator} and let @SchemaGqlType() manage GraphQL metadata as the single source of truth.`,
+      );
+    }
+
+    meta.claimedBy = target;
+
+    if (meta.kind === 'inputType') {
+      for (const key of meta.registryKeys) {
+        SCHEMA_INPUT_TYPE_REGISTRY.set(key, target);
       }
+      SCHEMA_INPUT_TYPE_REGISTRY.set(target, target);
+    }
+
+    const prototype = Reflect.get(target, 'prototype');
+    for (const field of meta.fields) {
+      Field(field.typeFn, field.fieldOptions)(prototype, field.propertyKey);
+    }
+
+    if (meta.kind === 'inputType') {
+      InputType(meta.name, meta.inputOptions)(target);
+    } else {
+      ArgsType()(target);
     }
   };
-
-  SUBCLASS_PROMOTERS.add(runPromotionPass);
-  lazyStorage.store(() => {
-    for (const promote of SUBCLASS_PROMOTERS) {
-      promote();
-    }
-  });
-
-  if (kind === 'inputType') {
-    // @nestjs/graphql 的 TypeFieldsAccessor.extractFromInputType 從父類繼承欄位時會漏掉 deprecationReason；
-    // 因此在 FIELD_LAZY_METADATA 階段將 hostClass 欄位元數據直接掛載至提升後的子類 targetType。
-    const runFieldSyncPass = () => {
-      if (promotedInputTargets.size === 0) return;
-      const collection = (
-        TypeMetadataStorage as unknown as {
-          metadataByTargetCollection?: {
-            get: (target: object) => {
-              fields?: { getAll: () => Array<Record<string, unknown>> };
-            };
-          };
-        }
-      ).metadataByTargetCollection;
-      const hostFields = collection?.get(hostClass).fields?.getAll();
-      if (!hostFields || hostFields.length === 0) return;
-      for (const targetType of promotedInputTargets) {
-        if (syncedInputTargets.has(targetType)) continue;
-        syncedInputTargets.add(targetType);
-        for (const fieldMeta of hostFields) {
-          TypeMetadataStorage.addClassFieldMetadata({
-            ...(fieldMeta as unknown as Parameters<typeof TypeMetadataStorage.addClassFieldMetadata>[0]),
-            target: targetType,
-            options: { ...((fieldMeta.options as Record<string, unknown> | undefined) ?? {}) },
-          });
-        }
-      }
-    };
-
-    SUBCLASS_FIELD_SYNCS.add(runFieldSyncPass);
-  }
-
-  lazyStorage.store(
-    hostClass,
-    () => {
-      for (const promote of SUBCLASS_PROMOTERS) {
-        promote();
-      }
-      for (const sync of SUBCLASS_FIELD_SYNCS) {
-        sync();
-      }
-    },
-    { isField: true },
-  );
 }
 
 /**
- * 創建 GraphQL @InputType() 類型的 Schema DTO 基類工廠（100% 從 Zod v4 AST 自動推導，零手寫字段表）。
+ * 創建 GraphQL `@InputType()` 類型的 Schema DTO 基類工廠（100% 從 Zod v4 AST 自動推導，零手寫字段表）。
+ * 具體子類必須標註 `@SchemaGqlType()`，由公開 NestJS 裝飾器直接註冊元數據與嵌套註冊表。
  *
  * @param schema 符合 Standard Schema 規範的 Zod v4 物件 Schema
  * @param name GraphQL SDL 中的 InputType 唯一名稱
@@ -605,15 +521,8 @@ export function createSchemaInputType<S extends StandardSchemaV1>(
     );
   }
 
-  class SchemaInputHost {
-    static readonly schema = schema;
-    static readonly [SCHEMA_DTO_BRAND] = true as const;
-  }
-
-  Object.defineProperty(SchemaInputHost, 'name', { value: name });
-
-  // 1. 從 Zod v4 AST 自動推導並附加 @Field()
-  const shape = attachAutoDerivedFields(SchemaInputHost.prototype, schema, 'createSchemaInputType');
+  // 1. 工廠呼叫當下立即從 Zod v4 AST 推導欄位定義（Fail-Fast），但不提前寫入任何 NestJS 裝飾器或嵌套註冊表
+  const { shape, fields } = deriveAutoFields(schema, 'createSchemaInputType');
 
   // 2. 提取根 Schema 的類級元數據（options 顯式參數優先，否則讀取根 Schema 的 .describe() / .meta()）
   const rootAnalysis = analyzeFieldSchema(schema, true);
@@ -622,21 +531,27 @@ export function createSchemaInputType<S extends StandardSchemaV1>(
     isOneOf: options?.isOneOf ?? (rootAnalysis.meta.isOneOf === true ? true : undefined),
   };
 
-  // 3. 附加 @InputType(name, options) 與註冊 Schema（含外層包裝、解包後的內層 z.object 節點與 shape）-> Host 映射
-  const unwrappedRoot = rootAnalysis.leafNode;
-  const registryKeys: object[] = [schema, unwrappedRoot, shape, SchemaInputHost];
-  for (const key of registryKeys) {
-    SCHEMA_INPUT_TYPE_REGISTRY.set(key, SchemaInputHost);
+  class SchemaInputHost {
+    static readonly schema = schema;
+    static readonly [SCHEMA_DTO_BRAND] = true as const;
   }
-  InputType(name, resolvedInputOptions)(SchemaInputHost);
-  registerSubclassAutoPromotion(SchemaInputHost, 'inputType', name, registryKeys, resolvedInputOptions);
+
+  Object.defineProperty(SchemaInputHost, 'name', { value: name });
+
+  SCHEMA_HOST_META.set(SchemaInputHost, {
+    kind: 'inputType',
+    name,
+    inputOptions: resolvedInputOptions,
+    fields,
+    registryKeys: [schema, rootAnalysis.leafNode, shape],
+  });
 
   return SchemaInputHost;
 }
 
 /**
- * 創建 GraphQL @ArgsType() 類型的 Schema DTO 基類工廠（100% 從 Zod v4 AST 自動推導，零手寫字段表）。
- * 用於將標量 `@Args('x', { type })` 收整為整體 DTO 時，SDL 中展開成相同的參數列表，確保 GraphQL SDL 契約不變。
+ * 創建 GraphQL `@ArgsType()` 類型的 Schema DTO 基類工廠（100% 從 Zod v4 AST 自動推導，零手寫字段表）。
+ * 具體子類必須標註 `@SchemaGqlType()`，由公開 NestJS 裝飾器直接註冊元數據。
  *
  * @param schema 符合 Standard Schema 規範的 Zod v4 物件 Schema
  */
@@ -649,17 +564,18 @@ export function createSchemaArgsType<S extends StandardSchemaV1>(
     );
   }
 
+  // 1. 工廠呼叫當下立即從 Zod v4 AST 推導欄位定義（Fail-Fast），但不提前寫入任何 NestJS 裝飾器
+  const { fields } = deriveAutoFields(schema, 'createSchemaArgsType');
+
   class SchemaArgsHost {
     static readonly schema = schema;
     static readonly [SCHEMA_DTO_BRAND] = true as const;
   }
 
-  // 1. 從 Zod v4 AST 自動推導並附加 @Field()
-  attachAutoDerivedFields(SchemaArgsHost.prototype, schema, 'createSchemaArgsType');
-
-  // 2. 附加 @ArgsType()
-  ArgsType()(SchemaArgsHost);
-  registerSubclassAutoPromotion(SchemaArgsHost, 'args');
+  SCHEMA_HOST_META.set(SchemaArgsHost, {
+    kind: 'args',
+    fields,
+  });
 
   return SchemaArgsHost;
 }
