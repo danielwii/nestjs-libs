@@ -140,9 +140,14 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
   }
 
   describe('createSchemaInputType factory', () => {
-    it('應 100% 從 Zod v4 AST 自動推導建立帶有 @InputType 與字段元數據的具體子類，且受 resolveInboundSchema 認可', () => {
+    it('應 100% 從 Zod v4 AST 自動推導建立帶有 @InputType 與字段元數據的具體子類，且工廠 host 與子類均受 resolveInboundSchema 認可', () => {
+      const CreateArticleInputHost = createSchemaInputType(CreateArticleSchema, 'CreateArticleInput');
+      expect(CreateArticleInputHost.schema).toBe(CreateArticleSchema);
+      expect(Reflect.get(CreateArticleInputHost, SCHEMA_DTO_BRAND)).toBe(true);
+      expect(resolveInboundSchema(CreateArticleInputHost)).toBe(CreateArticleSchema);
+
       @SchemaGqlType()
-      class CreateArticleInput extends createSchemaInputType(CreateArticleSchema, 'CreateArticleInput') {}
+      class CreateArticleInput extends CreateArticleInputHost {}
 
       // 1. 驗證 Schema 綁定與品牌標記
       expect(CreateArticleInput.schema).toBe(CreateArticleSchema);
@@ -175,12 +180,16 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       expect(Reflect.get(BareInput, SCHEMA_DTO_BRAND)).toBe(true);
     });
 
-    it('若傳入無效 Schema 或非物件 Schema 應拋出 TypeError (Fail-Fast)', () => {
-      expect(() => createSchemaInputType({} as any, 'InvalidInput')).toThrow(TypeError);
-      expect(() => createSchemaInputType(z.string() as any, 'InvalidScalarInput')).toThrow(TypeError);
+    it('若傳入無效 Schema、非物件 Schema 或不支援的 Zod 欄位型別應拋出 TypeError (Fail-Fast)', () => {
+      // @ts-expect-error object with shape but missing ~standard must be rejected by isStandardSchema()
+      expect(() => createSchemaInputType({ shape: { name: z.string() } }, 'InvalidInput')).toThrow(TypeError);
+      expect(() => createSchemaInputType(z.string(), 'InvalidScalarInput')).toThrow(TypeError);
+      expect(() =>
+        createSchemaInputType(z.object({ bad: z.map(z.string(), z.string()) }), 'UnsupportedFieldInput'),
+      ).toThrow(TypeError);
     });
 
-    it('若嵌套物件 Schema 未先透過 createSchemaInputType 註冊應拋出 TypeError (Fail-Fast)', () => {
+    it('若嵌套物件 Schema 未先透過 createSchemaInputType() 搭配 @SchemaGqlType() 註冊應拋出 TypeError (Fail-Fast)', () => {
       const UnregisteredNestedSchema = z.object({
         nested: z.object({ foo: z.string() }),
       });
@@ -200,9 +209,15 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
   });
 
   describe('createSchemaArgsType factory', () => {
-    it('應 100% 從 Zod v4 AST 自動推導建立帶有 @ArgsType 與字段元數據的具體子類，且受 resolveInboundSchema 認可', () => {
+    it('應 100% 從 Zod v4 AST 自動推導建立帶有 @ArgsType 與字段元數據的具體子類，且工廠 host 與子類均受 resolveInboundSchema 認可', () => {
+      const QueryArgsHost = createSchemaArgsType(QueryArgsSchema);
+      expect(QueryArgsHost.schema).toBe(QueryArgsSchema);
+      expect(Reflect.get(QueryArgsHost, SCHEMA_DTO_BRAND)).toBe(true);
+      expect(resolveInboundSchema(QueryArgsHost)).toBe(QueryArgsSchema);
+      expect(Reflect.getOwnMetadata(CLASS_TYPE_METADATA, QueryArgsHost)).toBeUndefined();
+
       @SchemaGqlType()
-      class QueryArgsDto extends createSchemaArgsType(QueryArgsSchema) {}
+      class QueryArgsDto extends QueryArgsHost {}
 
       // 1. 驗證 Schema 綁定與品牌標記
       expect(QueryArgsDto.schema).toBe(QueryArgsSchema);
@@ -217,10 +232,19 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       expect(classType).toBe('args');
     });
 
-    it('若傳入無效 Schema 或非物件 Schema 應拋出 TypeError (Fail-Fast)', () => {
-      // @ts-expect-error non-Standard-Schema input must be rejected at runtime too
-      expect(() => createSchemaArgsType({})).toThrow(TypeError);
+    it('未貼 @SchemaGqlType() 時 ArgsType 工廠基類與子類不得預寫 class_type 元數據', () => {
+      const BareArgsHost = createSchemaArgsType(z.object({ cursor: z.string().optional() }));
+      class BareArgs extends BareArgsHost {}
+
+      expect(Reflect.getOwnMetadata(CLASS_TYPE_METADATA, BareArgsHost)).toBeUndefined();
+      expect(Reflect.getOwnMetadata(CLASS_TYPE_METADATA, BareArgs)).toBeUndefined();
+    });
+
+    it('若傳入無效 Schema、非物件 Schema 或不支援的 Zod 欄位型別應拋出 TypeError (Fail-Fast)', () => {
+      // @ts-expect-error object with shape but missing ~standard must be rejected by isStandardSchema()
+      expect(() => createSchemaArgsType({ shape: { page: z.number() } })).toThrow(TypeError);
       expect(() => createSchemaArgsType(z.string())).toThrow(TypeError);
+      expect(() => createSchemaArgsType(z.object({ bad: z.map(z.string(), z.string()) }))).toThrow(TypeError);
     });
   });
 
@@ -258,6 +282,7 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       expect(sdl).toContain('"""搜尋關鍵字"""');
       expect(sdl).toContain('keyword: String!');
       expect(sdl).toContain('limit: Int');
+      expect(sdl).not.toContain('limit: Int!');
       expect(sdl).toContain('oldFilter: String @deprecated(reason: "已廢棄的過濾參數")');
 
       // 驗證 InputType 類級 description 與所有標量、枚舉、陣列、可選、deprecationReason、別名與嵌套類型精確推導
@@ -286,6 +311,7 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       expect(sdl).toContain('legacyCode: String @deprecated(reason: "will be removed")');
       expect(sdl).toContain('legacyFlag: Boolean @deprecated');
       expect(sdl).toContain('external_alias: String');
+      expect(sdl).not.toContain('external_alias: String!');
       expect(sdl).toContain('tags: [String!]!');
       expect(sdl).toContain('nullableItemTags: [String]!');
       expect(sdl).toContain('optionalNullableItemTags: [String]');
@@ -326,6 +352,30 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
           '\n',
         ),
       );
+    });
+
+    it('應支援根 Schema .meta({ isOneOf: true }) 與透過解包後內層物件節點查找嵌套 InputType', async () => {
+      const MetaOneOfSchema = z
+        .object({
+          bySlug: z.string().optional(),
+          byTag: TagInputSchema.unwrap().optional(),
+        })
+        .meta({ isOneOf: true });
+
+      @SchemaGqlType()
+      class MetaOneOfDto extends createSchemaInputType(MetaOneOfSchema, 'MetaOneOfInput') {}
+
+      @Resolver()
+      class MetaOneOfResolver {
+        @Query(() => String)
+        findByOneOf(@Args('filter') filter: MetaOneOfDto): string {
+          return filter.bySlug ?? filter.byTag?.label ?? '';
+        }
+      }
+
+      const sdl = printSchema(await buildSchema([MetaOneOfResolver]));
+      expect(sdl).toContain('input MetaOneOfInput @oneOf {');
+      expect(sdl).toContain('byTag: TagInput');
     });
 
     it('應支援同一 Schema 中並存多個不同的 createSchemaInputType 子類且互不誤判為外部裝飾器', async () => {
@@ -522,7 +572,7 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
         }
       }
 
-      await expect(buildSchema([MissingDecResolver])).rejects.toThrow('Cannot determine a GraphQL input type');
+      await expect(buildSchema([MissingDecResolver])).rejects.toThrow(/MissingDecInput|input type/i);
     });
 
     it('將 @SchemaGqlType() 貼在非工廠子類上應立即拋出 TypeError', () => {
@@ -535,29 +585,45 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
         caught = err;
       }
       expect(caught).toBeInstanceOf(TypeError);
-      expect(caught instanceof Error ? caught.message : '').toContain(
-        'must directly extend createSchemaInputType() or createSchemaArgsType()',
-      );
+      const message = caught instanceof Error ? caught.message : '';
+      expect(message).toContain('SchemaGqlType');
+      expect(message).toContain('PlainClass');
     });
 
     it('同一類別重複貼 @SchemaGqlType() 應立即拋出 Error', () => {
       const DupDecSchema = z.object({ name: z.string() });
-      expect(() => {
+      let caught: unknown;
+      try {
         @SchemaGqlType()
         @SchemaGqlType()
         class DoubleDecoratedInput extends createSchemaInputType(DupDecSchema, 'DoubleDecoratedInput') {}
-        return DoubleDecoratedInput;
-      }).toThrow('already decorated with @SchemaGqlType()');
+        void DoubleDecoratedInput;
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = caught instanceof Error ? caught.message : '';
+      expect(message).toContain('DoubleDecoratedInput');
+      expect(message).toContain('SchemaGqlType');
+      expect(message).toContain('already decorated');
     });
 
     it('同一 ArgsType 類別重複貼 @SchemaGqlType() 應立即拋出 Error', () => {
       const DupArgsSchema = z.object({ page: z.number().int() });
-      expect(() => {
+      let caught: unknown;
+      try {
         @SchemaGqlType()
         @SchemaGqlType()
         class DoubleDecoratedArgs extends createSchemaArgsType(DupArgsSchema) {}
-        return DoubleDecoratedArgs;
-      }).toThrow('already decorated with @SchemaGqlType()');
+        void DoubleDecoratedArgs;
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = caught instanceof Error ? caught.message : '';
+      expect(message).toContain('DoubleDecoratedArgs');
+      expect(message).toContain('SchemaGqlType');
+      expect(message).toContain('already decorated');
     });
 
     it('兩個不同子類共用同一個 factory host class 時第二個應立即拋出 Error，且第一個仍可建構 Schema', async () => {
@@ -567,11 +633,18 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       @SchemaGqlType()
       class FirstClaimerInput extends SharedHost {}
 
-      expect(() => {
+      let caught: unknown;
+      try {
         @SchemaGqlType()
         class SecondClaimerInput extends SharedHost {}
-        return SecondClaimerInput;
-      }).toThrow('already claimed by "FirstClaimerInput"');
+        void SecondClaimerInput;
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = caught instanceof Error ? caught.message : '';
+      expect(message).toContain('SecondClaimerInput');
+      expect(message).toContain('FirstClaimerInput');
 
       @Resolver()
       class FirstClaimerResolver {
@@ -592,37 +665,75 @@ describe('schema-gql (100% Zod v4 AST Native Auto-Derivation)', () => {
       class FirstArgsClaimer extends SharedArgsHost {}
       expect(FirstArgsClaimer.schema).toBeDefined();
 
-      expect(() => {
+      let caught: unknown;
+      try {
         @SchemaGqlType()
         class SecondArgsClaimer extends SharedArgsHost {}
-        return SecondArgsClaimer;
-      }).toThrow('already claimed by "FirstArgsClaimer"');
+        void SecondArgsClaimer;
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = caught instanceof Error ? caught.message : '';
+      expect(message).toContain('SecondArgsClaimer');
+      expect(message).toContain('FirstArgsClaimer');
     });
 
-    it('在 @SchemaGqlType() 下方放置 @InputType() / @InputType("Other") / @ArgsType() 應立即拋錯且不汙染後續正常 Schema 建構', async () => {
+    it('在 @SchemaGqlType() 下方放置 @InputType() / @InputType("Other") / @ArgsType()（含混用）應立即拋錯且不汙染註冊表與後續正常 Schema 建構', async () => {
       const DupInputSchema = z.object({ name: z.string() }).describe('不應被覆寫的描述');
       const DupArgsSchema = z.object({ page: z.number().int() });
 
-      expect(() => {
+      const captureError = (fn: () => unknown): unknown => {
+        try {
+          fn();
+          return undefined;
+        } catch (err) {
+          return err;
+        }
+      };
+
+      const lowerInputErr = captureError(() => {
         @SchemaGqlType()
         @InputType()
         class LowerInputType extends createSchemaInputType(DupInputSchema, 'LowerInputType') {}
         return LowerInputType;
-      }).toThrow('[createSchemaInputType] Subclass "LowerInputType" must not be decorated with @InputType()');
+      });
+      expect(lowerInputErr).toBeInstanceOf(Error);
+      expect(lowerInputErr instanceof Error ? lowerInputErr.message : '').toContain('LowerInputType');
+      expect(lowerInputErr instanceof Error ? lowerInputErr.message : '').toContain('@InputType()');
 
-      expect(() => {
+      // 拒絕後不得寫入嵌套註冊表：以同一個 DupInputSchema 當嵌套欄位仍須拋 TypeError
+      expect(() => createSchemaInputType(z.object({ nested: DupInputSchema }), 'ParentOfRejected')).toThrow(TypeError);
+
+      const lowerRenamedErr = captureError(() => {
         @SchemaGqlType()
         @InputType('OtherInputName')
         class LowerRenamedInputType extends createSchemaInputType(DupInputSchema, 'LowerRenamedInputType') {}
         return LowerRenamedInputType;
-      }).toThrow('[createSchemaInputType] Subclass "LowerRenamedInputType" must not be decorated with @InputType()');
+      });
+      expect(lowerRenamedErr).toBeInstanceOf(Error);
+      expect(lowerRenamedErr instanceof Error ? lowerRenamedErr.message : '').toContain('LowerRenamedInputType');
+      expect(lowerRenamedErr instanceof Error ? lowerRenamedErr.message : '').toContain('@InputType()');
 
-      expect(() => {
+      const lowerMixedErr = captureError(() => {
+        @SchemaGqlType()
+        @ArgsType()
+        class LowerMixedInputType extends createSchemaInputType(DupInputSchema, 'LowerMixedInputType') {}
+        return LowerMixedInputType;
+      });
+      expect(lowerMixedErr).toBeInstanceOf(Error);
+      expect(lowerMixedErr instanceof Error ? lowerMixedErr.message : '').toContain('LowerMixedInputType');
+      expect(lowerMixedErr instanceof Error ? lowerMixedErr.message : '').toContain('@ArgsType()');
+
+      const lowerArgsErr = captureError(() => {
         @SchemaGqlType()
         @ArgsType()
         class LowerArgsType extends createSchemaArgsType(DupArgsSchema) {}
         return LowerArgsType;
-      }).toThrow('[createSchemaArgsType] Subclass "LowerArgsType" must not be decorated with @ArgsType()');
+      });
+      expect(lowerArgsErr).toBeInstanceOf(Error);
+      expect(lowerArgsErr instanceof Error ? lowerArgsErr.message : '').toContain('LowerArgsType');
+      expect(lowerArgsErr instanceof Error ? lowerArgsErr.message : '').toContain('@ArgsType()');
 
       // 確認上述負向案例拋錯後，同程序後續正常 Schema 建構完全不受汙染
       const HealthySchema = z.object({ ok: z.boolean() });

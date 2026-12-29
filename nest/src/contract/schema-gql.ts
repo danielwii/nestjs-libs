@@ -53,10 +53,6 @@ interface UnwrappedFieldAnalysis {
   meta: Record<string, unknown>;
 }
 
-/**
- * 註冊表：紀錄透過 createSchemaInputType 建立的 Schema -> InputType Host 映射，
- * 支援嵌套對象 Schema 自動解析對應的 GraphQL InputType。
- */
 interface DerivedFieldMeta {
   propertyKey: string;
   typeFn: () => ReturnTypeFuncValue;
@@ -78,6 +74,10 @@ type SchemaHostMeta = (
   claimedBy?: object;
 };
 
+/**
+ * 註冊表：紀錄已透過 createSchemaInputType() 搭配 @SchemaGqlType() 註冊的 Schema -> 具體子類映射，
+ * 支援嵌套對象 Schema 自動解析對應的 GraphQL InputType。
+ */
 const SCHEMA_INPUT_TYPE_REGISTRY = new WeakMap<object, ReturnTypeFuncValue>();
 const SCHEMA_HOST_META = new WeakMap<object, SchemaHostMeta>();
 
@@ -135,7 +135,7 @@ function analyzeFieldSchema(fieldSchema: unknown, isRoot = false): UnwrappedFiel
     visited.add(current);
     const node = current as ZodNodeLike;
 
-    // 若當前節點已是透過 createSchemaInputType 註冊的嵌套 InputType Schema，
+    // 若當前節點已是透過 createSchemaInputType() 搭配 @SchemaGqlType() 註冊的嵌套 InputType Schema，
     // 停止向內剝離，避免將嵌套 InputType 自身的類級 description / meta 誤貼到父級欄位上。
     if (!isRoot && SCHEMA_INPUT_TYPE_REGISTRY.has(node)) {
       return {
@@ -464,11 +464,19 @@ export function SchemaGqlType(): ClassDecorator {
       );
     }
 
-    if (Reflect.getOwnMetadata(CLASS_TYPE_METADATA, target) !== undefined) {
-      const decoratorName = meta.kind === 'inputType' ? '@InputType()' : '@ArgsType()';
+    const existingClassType: unknown = Reflect.getOwnMetadata(CLASS_TYPE_METADATA, target);
+    if (existingClassType !== undefined) {
+      const existingDecorator =
+        existingClassType === 'inputType'
+          ? '@InputType()'
+          : existingClassType === 'args'
+            ? '@ArgsType()'
+            : typeof existingClassType === 'string'
+              ? `GraphQL class metadata ("${existingClassType}")`
+              : 'another GraphQL class decorator';
       const factoryName = meta.kind === 'inputType' ? 'createSchemaInputType' : 'createSchemaArgsType';
       throw new Error(
-        `[${factoryName}] Subclass "${target.name}" must not be decorated with ${decoratorName}. Remove ${decoratorName} and let @SchemaGqlType() manage GraphQL metadata as the single source of truth.`,
+        `[${factoryName}] Subclass "${target.name}" must not be decorated with ${existingDecorator}. Remove ${existingDecorator} and let @SchemaGqlType() manage GraphQL metadata as the single source of truth.`,
       );
     }
 

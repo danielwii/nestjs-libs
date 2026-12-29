@@ -201,7 +201,7 @@ checks inside this library (configuration, `LLM.decide`, batch, prompt timezone)
   the raw tag have to be updated.
 - **The dialogue policy also covers the script:** answer Traditional Chinese in Traditional and Simplified in Simplified. The
   configured-language sentence still triggers on `"no clear language signal"` and adds a script rule (`"If the message is in that language
-but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
+  but its script is unclear, use the script named here."`); the sentences about explicit requests and the standing request now say
   `"language and script"`. A product rule
   that says the same can go; a rule that forces the script of the question contradicts `Honor explicit requests` and has to go.
 - **New `@app/utils/locale`:** `canonicalizeLocaleTag`, `resolveDisplayLocale`, `formatPromptLanguageLabel`, `DISPLAY_LOCALES`, `DEFAULT_LOCALE`. Bare `zh` is refused, not guessed.
@@ -210,12 +210,12 @@ but its script is unclear, use the script named here."`); the sentences about ex
 
 Every HTTP and GraphQL error response now takes its text from `toPublicError` (`@app/nest/exceptions/public-error`):
 
-| Error                                               | Text a user gets                                                                                |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Error | Text a user gets |
+| --- | --- |
 | this service's `Oops` / `Oops.Block` / `Oops.Panic` | its `userMessage`, as before; blank becomes the category's preset (was `Internal server error`) |
-| Nest `HttpException` family                         | a preset chosen by HTTP status, unless the product lists the sentence (below)                   |
-| `ZodError`, Prisma, `FetchError`                    | the category's preset (was a fixed English sentence)                                            |
-| anything else                                       | `Internal server error`, as before                                                              |
+| Nest `HttpException` family | a preset chosen by HTTP status, unless the product lists the sentence (below) |
+| `ZodError`, Prisma, `FetchError` | the category's preset (was a fixed English sentence) |
+| anything else | `Internal server error`, as before |
 
 The error code, HTTP status, response shape and gRPC payloads are unchanged. In the `errors` field, shape, `path` and `code` are
 unchanged and each sentence becomes the one shown in `message`. The replaced text is still logged, now with `route=`.
@@ -564,7 +564,7 @@ migrating to NestJS 12 first-class `@standard-schema/spec` (Zod, Valibot, ArkTyp
   - **Decouple `DEFAULT_LLM_MODEL` from SysEnv**: `DEFAULT_LLM_MODEL` is no longer a system-level environment variable on `AbstractEnvironmentVariables` / `SysEnv`. Downstream applications requiring a default LLM model should declare it directly in their own application environment class (e.g. `class AppEnvironmentVariables extends AbstractEnvironmentVariables { @LLMModelField() DEFAULT_LLM_MODEL?: string; }`). This prevents non-AI API services from being blocked by mandatory AI provider key validations during bootstrap.
 - **GraphQL Code-First DTOs (`@app/nest/contract` — 100% Zod v4 AST Auto-Derivation)**:
   - Instead of maintaining duplicate `@Field()` decorators or manual field tables alongside Zod schemas, use `createSchemaInputType(schema, 'MyInput', options?)` and `createSchemaArgsType(schema)` from `@app/nest/contract` (or `@app/nest/contract/schema-gql`).
-  - Both factories inspect the Zod v4 AST (`schema.shape` and `_zod.def`) and derive `@Field()` / `@InputType(name, options)` / `@ArgsType()` metadata when the concrete subclass is decorated with `@SchemaGqlType()` (for example `@SchemaGqlType() class MyInput extends createSchemaInputType(MySchema, 'MyInput') {}`).
+  - Both factories inspect the Zod v4 AST (`schema.shape` and `_zod.def`) and derive field definitions immediately in the factory; metadata is registered on the concrete subclass when decorated with `@SchemaGqlType()` (for example `@SchemaGqlType() class MyInput extends createSchemaInputType(MySchema, 'MyInput') {}`).
   - **Zod v4 $\to$ GraphQL SDL Derivation Mapping Table**:
 
     | Zod v4 Schema Expression                                                                            | Derived GraphQL SDL Type                        | Notes                                                                                                                                                                                               |
@@ -577,7 +577,7 @@ migrating to NestJS 12 first-class `@standard-schema/spec` (Zod, Valibot, ArkTyp
     | `z.boolean()`                                                                                       | `Boolean!`                                      | Boolean scalar                                                                                                                                                                                      |
     | `z.date()`                                                                                          | `DateTime!`                                     | Mapped to `@nestjs/graphql` `Date` scalar                                                                                                                                                           |
     | `z.enum(MyEnum)` / `z.nativeEnum(MyEnum)`                                                           | `MyEnum!`                                       | Enum must be registered via `registerEnumType(MyEnum, { name })`                                                                                                                                    |
-    | `NestedInputSchema` (registered via `createSchemaInputType`)                                        | `NestedInput!`                                  | Looked up automatically from the `createSchemaInputType` WeakMap registry (without leaking the nested `InputType`'s class-level description onto the parent field)                                  |
+    | `NestedInputSchema` (registered via `createSchemaInputType`)                                        | `NestedInput!`                                  | Looked up automatically from the WeakMap registry populated when `@SchemaGqlType()` decorates the nested subclass (without leaking the nested `InputType`'s class-level description onto the parent field)                                  |
     | `z.array(T)`                                                                                        | `[T!]!`                                         | Non-null list of non-null items (`nullable: false`)                                                                                                                                                 |
     | `z.array(T).optional()` / `.nullable()` / `.nullish()`                                              | `[T!]`                                          | Nullable list of non-null items (`nullable: true`)                                                                                                                                                  |
     | `z.array(T.nullable())`                                                                             | `[T]!`                                          | Non-null list of nullable items (`nullable: 'items'`)                                                                                                                                               |
@@ -587,7 +587,7 @@ migrating to NestJS 12 first-class `@standard-schema/spec` (Zod, Valibot, ArkTyp
     | `T.optional().default(val)` / `T.nullable().default(val)`                                           | `T = val`                                       | Passes `defaultValue: val` with `nullable: true`                                                                                                                                                    |
     | `T.prefault(val)`                                                                                   | `T` (nullable in SDL)                           | Marks SDL field as `nullable: true` without printing `= val` in SDL while Zod supplies `val` pre-parse at runtime                                                                                   |
     | `T.describe('text')` / `T.meta({ description: 'text' })`                                            | `"""text"""`                                    | Emitted as GraphQL SDL field description (on fields) or `@InputType` class description (when placed on the root object schema or passed via `createSchemaInputType(schema, name, { description })`) |
-    | `T.meta({ deprecationReason: 'reason' })` (or `{ deprecated: true, deprecationReason?: 'reason' }`) | `@deprecated(reason: "reason")` / `@deprecated` | Emitted on both `@InputType` fields and `@ArgsType` arguments (including promoted subclasses)                                                                                                       |
+    | `T.meta({ deprecationReason: 'reason' })` (or `{ deprecated: true, deprecationReason?: 'reason' }`) | `@deprecated(reason: "reason")` / `@deprecated` | Emitted on both `@InputType` fields and `@ArgsType` arguments (including `@SchemaGqlType()` concrete subclasses)                                                                                                       |
     | `T.meta({ gqlName: 'external_name' })`                                                              | `external_name: T`                              | Overrides the GraphQL SDL field/argument name (`@Field({ name })`)                                                                                                                                  |
     | `RootSchema.meta({ isOneOf: true })` / `createSchemaInputType(S, name, { isOneOf: true })`          | `input X @oneOf`                                | Forwards `isOneOf: true` to `@InputType`                                                                                                                                                            |
 
