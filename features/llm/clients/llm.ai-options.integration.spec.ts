@@ -32,6 +32,7 @@ interface CapturedRequest {
 let capturedRequests: CapturedRequest[] = [];
 let responseStatuses: number[] = [];
 let streamResponse: string | undefined;
+let scriptedResponses: Response[] = [];
 const originalFetch = ApiFetcher.fetch;
 
 beforeEach(() => {
@@ -40,6 +41,7 @@ beforeEach(() => {
   capturedRequests = [];
   responseStatuses = [400];
   streamResponse = undefined;
+  scriptedResponses = [];
   (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
     url: string | URL | Request,
     init?: RequestInit,
@@ -49,6 +51,9 @@ beforeEach(() => {
       headers: new Headers(init?.headers),
       body: typeof init?.body === 'string' ? init.body : undefined,
     });
+
+    const scripted = scriptedResponses.shift();
+    if (scripted) return scripted;
 
     if (streamResponse !== undefined) {
       return new Response(streamResponse, {
@@ -89,6 +94,10 @@ function firstJsonBody(): Record<string, unknown> {
   const body = capturedRequests[0]?.body;
   expect(body).toBeDefined();
   return JSON.parse(body!) as Record<string, unknown>;
+}
+
+function jsonBody(index: number): unknown {
+  return JSON.parse(capturedRequests[index]?.body ?? 'null');
 }
 
 const SIMPLE_MESSAGE = [{ role: 'user' as const, content: 'test' }];
@@ -390,90 +399,55 @@ describe('LLM ai namespace', () => {
 
   describe('prepareStep replaces providerOptions cleanly (no deep-merge contradictions)', () => {
     it('generateText: OpenRouter multi-step thinking none -> low keeps step 0 disabled and drops enabled:false on step 1', async () => {
-      const originalMock = (ApiFetcher as unknown as { fetch: typeof fetch }).fetch;
-      let stepCall = 0;
-      (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = (async (
-        url: string | URL | Request,
-        init?: RequestInit,
-      ) => {
-        capturedRequests.push({
-          url: typeof url === 'string' ? url : url instanceof URL ? url.href : url.url,
-          headers: new Headers(init?.headers),
-          body: typeof init?.body === 'string' ? init.body : undefined,
-        });
-        stepCall += 1;
-        if (stepCall === 1) {
-          return new Response(
-            JSON.stringify({
-              id: 'chatcmpl-step-0',
-              object: 'chat.completion',
-              created: 0,
-              model: 'fixture-model',
-              choices: [
-                {
-                  index: 0,
-                  message: {
-                    role: 'assistant',
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: 'call-step-0',
-                        type: 'function',
-                        function: { name: 'lookup', arguments: '{"city":"Taipei"}' },
-                      },
-                    ],
-                  },
-                  finish_reason: 'tool_calls',
-                },
-              ],
-              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
-            }),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            id: 'chatcmpl-step-1',
-            object: 'chat.completion',
-            created: 0,
-            model: 'fixture-model',
-            choices: [
-              {
-                index: 0,
-                message: { role: 'assistant', content: 'Taipei done' },
-                finish_reason: 'stop',
+      scriptedResponses = [
+        Response.json({
+          id: 'chatcmpl-step-0',
+          object: 'chat.completion',
+          created: 0,
+          model: 'fixture-model',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 'call-step-0', type: 'function', function: { name: 'lookup', arguments: '{"city":"Taipei"}' } },
+                ],
               },
-            ],
-            usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }) as typeof fetch;
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+        }),
+        Response.json({
+          id: 'chatcmpl-step-1',
+          object: 'chat.completion',
+          created: 0,
+          model: 'fixture-model',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'Taipei done' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+        }),
+      ];
 
-      try {
-        const result = await LLM.generateText({
-          id: 'ai-step-openrouter-none-to-low',
-          model: 'openrouter:grok-4.3',
-          instructions: TEST_INSTRUCTIONS,
-          messages: SIMPLE_MESSAGE,
-          thinking: 'none',
-          maxRetries: 0,
-          ai: {
-            tools: { lookup: lookupTool },
-            stopWhen: ({ steps }) => steps.length >= 2,
-            prepareStep: ({ stepNumber }) => (stepNumber === 0 ? undefined : { llm: { thinking: 'low' } }),
-          },
-        });
-        expect(result.text).toBe('Taipei done');
-      } finally {
-        (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalMock;
-      }
+      const result = await LLM.generateText({
+        id: 'ai-step-openrouter-none-to-low',
+        model: 'openrouter:grok-4.3',
+        instructions: TEST_INSTRUCTIONS,
+        messages: SIMPLE_MESSAGE,
+        thinking: 'none',
+        maxRetries: 0,
+        ai: {
+          tools: { lookup: lookupTool },
+          stopWhen: ({ steps }) => steps.length >= 2,
+          prepareStep: ({ stepNumber }) => (stepNumber === 0 ? undefined : { llm: { thinking: 'low' } }),
+        },
+      });
+      expect(result.text).toBe('Taipei done');
 
       expect(capturedRequests).toHaveLength(2);
-      const step0Body = JSON.parse(capturedRequests[0]!.body!) as Record<string, unknown>;
-      const step1Body = JSON.parse(capturedRequests[1]!.body!) as Record<string, unknown>;
-      expect(step0Body.reasoning).toEqual({ enabled: false, effort: 'none' });
-      expect(step1Body.reasoning).toEqual({ effort: 'low' });
+      expect(jsonBody(0)).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
+      expect(jsonBody(1)).toHaveProperty('reasoning', { effort: 'low' });
     });
 
     it('generateText: prepareStep returning non-llm patch preserves default providerOptions', async () => {
@@ -559,9 +533,7 @@ describe('LLM ai namespace', () => {
       );
 
       const body = firstJsonBody();
-      const thinkingConfig = (body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig as
-        Record<string, unknown> | undefined;
-      expect(thinkingConfig).toEqual({ thinkingLevel: 'low' });
+      expect(body).toHaveProperty('generationConfig.thinkingConfig', { thinkingLevel: 'low' });
     });
 
     it('streamText: OpenRouter thinking none -> low drops enabled:false', async () => {
@@ -666,6 +638,82 @@ describe('LLM ai namespace', () => {
       const body = firstJsonBody();
       expect(body.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
       expect(JSON.stringify(body)).not.toContain('budget_tokens');
+    });
+  });
+
+  describe('prepareStep keeps the attempt providerOptions on every entry point', () => {
+    const schema = z.object({ ok: z.boolean() });
+    type EntryParams = Pick<
+      Parameters<typeof LLM.generateText>[0],
+      'id' | 'model' | 'instructions' | 'messages' | 'thinking' | 'maxRetries' | 'ai'
+    >;
+
+    async function drain(stream: AsyncIterable<unknown>): Promise<void> {
+      for await (const _part of stream) {
+        // only the emitted request matters
+      }
+    }
+
+    const streamingEntryPoints: [string, (params: EntryParams) => Promise<unknown>][] = [
+      ['streamText', (params) => drain(LLM.streamText(params).textStream)],
+      ['streamObject', (params) => drain(LLM.streamObject({ ...params, schema }).textStream)],
+    ];
+    const entryPoints: typeof streamingEntryPoints = [
+      ['generateObject', (params) => LLM.generateObject({ ...params, schema })],
+      ['generateText', (params) => LLM.generateText(params)],
+      ...streamingEntryPoints,
+    ];
+
+    function entryParams(model: EntryParams['model'], ai: EntryParams['ai']): EntryParams {
+      return {
+        id: 'ai-step-entry-points',
+        model,
+        instructions: TEST_INSTRUCTIONS,
+        messages: SIMPLE_MESSAGE,
+        thinking: 'none',
+        maxRetries: 0,
+        ai,
+      };
+    }
+
+    describe.each(entryPoints)('%s', (_name, run) => {
+      it('keeps the default reasoning when prepareStep returns nothing', async () => {
+        await callIgnoringError(() => run(entryParams('openrouter:grok-4.3', { prepareStep: () => undefined })));
+
+        expect(firstJsonBody()).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
+      });
+
+      it('keeps the default reasoning when prepareStep returns a non-llm patch', async () => {
+        await callIgnoringError(() =>
+          run(entryParams('openrouter:grok-4.3', { prepareStep: () => ({ messages: SIMPLE_MESSAGE }) })),
+        );
+
+        expect(firstJsonBody()).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
+      });
+
+      it('keeps the Bedrock service tier when a step only overrides thinking', async () => {
+        await callIgnoringError(() =>
+          run(
+            entryParams('bedrock:claude-sonnet-4.5?bedrock.serviceTier=flex', {
+              prepareStep: () => ({ llm: { thinking: 'low' } }),
+            }),
+          ),
+        );
+
+        expect(firstJsonBody()).toHaveProperty('serviceTier', { type: 'flex' });
+      });
+    });
+
+    it.each(streamingEntryPoints)('%s: each fallback candidate sends its own reasoning options', async (_name, run) => {
+      responseStatuses = [502, 400];
+
+      await callIgnoringError(() =>
+        run(entryParams('openrouter:grok-4.3?fallback=vertex:gemini-2.5-flash', { prepareStep: () => undefined })),
+      );
+
+      expect(capturedRequests).toHaveLength(2);
+      expect(jsonBody(0)).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
+      expect(jsonBody(1)).toHaveProperty('generationConfig.thinkingConfig', { thinkingBudget: 0 });
     });
   });
 });
