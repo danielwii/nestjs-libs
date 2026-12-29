@@ -9,6 +9,7 @@ import { D } from './d';
 import { setDecideFetcherForTest } from './decide.client';
 import { classifyDecideError, DecideHttpError } from './decide.errors';
 
+import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import type { DecideParams, ScoreAnswer } from './decide.types';
@@ -29,6 +30,43 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     SysEnv.AI_TYPESAFE_API_KEY = prevTypeSafeKey;
     SysEnv.AI_GOOGLE_API_KEY = prevGoogleKey;
     SysEnv.AI_OPENAI_API_KEY = prevOpenAIKey;
+  });
+
+  it('marks the locally priced decision cost as estimated on the usage and in the end-of-call log', async () => {
+    setDecideFetcherForTest(
+      Object.assign(
+        async () =>
+          Response.json({
+            model: 'jev-1.14.0',
+            answers: { ok: { type: 'noul', noul: 0.9 } },
+            usage: { input_tokens: 2000 },
+          }),
+        { preconnect: fetch.preconnect },
+      ),
+    );
+    const lines: string[] = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+    });
+
+    try {
+      const result = await LLM.decide({
+        id: 'decide-cost-source',
+        model: 'typesafe:jev-1.14.0',
+        input: 'text',
+        questions: { ok: D.noul('Is it ok?') },
+      });
+
+      const cost = getCostFromUsage({ inputTokens: 2000, outputTokens: 0 }, 'typesafe:jev-1.14.0');
+      expect(result.usage.cost).toBeGreaterThan(0);
+      expect(result.usage.cost).toBe(cost ?? Number.NaN);
+      expect(result.usage.costSource).toBe('estimated');
+      expect(lines.find((line) => line.includes('[LLM:end]'))).toContain(`cost=$${result.usage.cost?.toFixed(6)}(est)`);
+    } finally {
+      await resetLogTape();
+    }
   });
 
   it('compiles TypeSafe (typesafe:jev-1.14.0) wire request with multimodal assets, headers, and normalizes noul/choice/score/box answers + cost', async () => {

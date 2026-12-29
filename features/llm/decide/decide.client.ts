@@ -305,7 +305,7 @@ function buildTokenUsage(modelKey: DecisionModelKey, inputTokens: number, cached
       cacheReadTokens: cachedRead,
       cacheWriteTokens: 0,
     },
-    ...(cost !== null ? { cost } : {}),
+    ...(cost !== null ? { cost, costSource: 'estimated' } : {}),
   };
 }
 

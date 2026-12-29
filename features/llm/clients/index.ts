@@ -88,6 +88,7 @@ export {
   type Message,
   type StreamTextParams,
   type ThinkingEffort,
+  type TokenCostSource,
   type TokenUsage,
   type WebSource,
 } from './llm.class';
