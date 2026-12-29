@@ -27,8 +27,20 @@ function serverDrainsLastScript(mode: 'api' | 'grpc', last: 'http' | 'grpc'): st
     import { TaskRegistryService } from './nest/src/task/task-registry.service';
 
     const events = [];
-    Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 1; } });
+    Object.defineProperty(SysEnv, 'DRAIN_DELAY_MS', { get: () => { events.push('phase2:drain-delay'); return 12_345; } });
     SysEnv.IN_FLIGHT_TIMEOUT_MS = 5_000;
+
+    // Hold the Phase 2 timer only, and check one turn later that Phase 3 has not started behind its back.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      if (ms !== 12_345) return realSetTimeout(callback, ms, ...args);
+      setImmediate(() => {
+        events.push(events.includes('phase3:start') ? 'phase3:entered-early' : 'phase2:waiting');
+        events.push('phase2:delay-complete');
+        callback();
+      });
+      return 0;
+    };
 
     const taskRegistry = new TaskRegistryService();
     taskRegistry.registerStopHandler('cron-timers', () => events.push('phase1:stop-timers'));
@@ -505,7 +517,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       orchestrator.addCron(async () => {
         await job.promise;
         events.push('job:end');
-      }, { name: 'sync' });
+      }, { name: 'sync', cronTime: '0 * * * *' });
       void orchestrator.jobs.get('sync')();
       events.push('tracked=' + app.get(TaskRegistryService).activeTaskNames.join(','));
 
@@ -533,6 +545,8 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
         'job:start',
         'phase1:stop-timers',
         'phase2:drain-delay',
+        'phase2:waiting',
+        'phase2:delay-complete',
         'phase3:start',
         'job:end',
         `app.close:waiting-for-${last}`,
