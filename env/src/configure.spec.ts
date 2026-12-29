@@ -656,7 +656,8 @@ describe('AppConfigure', () => {
       } finally {
         if (ORIGINAL_PORT !== undefined) process.env.PORT = ORIGINAL_PORT;
         else delete process.env.PORT;
-        process.env.NODE_ENV = ORIGINAL_NODE_ENV;
+        if (ORIGINAL_NODE_ENV === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = ORIGINAL_NODE_ENV;
       }
     });
 
@@ -830,7 +831,8 @@ describe('AppConfigure', () => {
         const appConfig = new AppConfigure(AbstractEnvironmentVariables);
         expect(appConfig.vars).toBeDefined();
       } finally {
-        process.env.CONFIGURE_DEBUG = ORIGINAL_DEBUG;
+        if (ORIGINAL_DEBUG === undefined) delete process.env.CONFIGURE_DEBUG;
+        else process.env.CONFIGURE_DEBUG = ORIGINAL_DEBUG;
       }
     });
 

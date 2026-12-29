@@ -18,8 +18,10 @@ const ORIGINAL_NO_COLOR = process.env.NO_COLOR;
 
 afterEach(() => {
   setActiveTraceIdResolver(undefined);
-  process.env.NODE_ENV = ORIGINAL_NODE_ENV;
-  process.env.NO_COLOR = ORIGINAL_NO_COLOR;
+  if (ORIGINAL_NODE_ENV === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = ORIGINAL_NODE_ENV;
+  if (ORIGINAL_NO_COLOR === undefined) delete process.env.NO_COLOR;
+  else process.env.NO_COLOR = ORIGINAL_NO_COLOR;
 });
 
 function makeRecord(properties: Record<string, unknown> = {}): LogRecord {
@@ -159,5 +161,50 @@ describe('prodFormatter message rendering', () => {
     expect(output.message).not.toContain('[object Object]');
     expect(output.message).not.toContain('\x1b[');
     expect(output.message).toContain('Circular');
+  });
+});
+
+describe('prodFormatter renders plain single-line text outside production', () => {
+  function render(message: LogRecord['message']): string {
+    process.env.NODE_ENV = 'development';
+    delete process.env.NO_COLOR;
+    const line = prodFormatter({ ...makeRecord(), message });
+    expect(line).not.toContain('\n');
+    const entry: { message: string } = JSON.parse(line);
+    return entry.message;
+  }
+
+  it.each([
+    ['number', 3700, '3700'],
+    ['boolean', false, 'false'],
+    ['null', null, 'null'],
+    ['undefined', undefined, 'undefined'],
+    ['object', { a: 1, b: ['x'] }, "{a:1,b:['x']}"],
+  ])('interpolated %s', (_name, value, expected) => {
+    expect(render(['v=', value, ''])).toBe(`v=${expected}`);
+  });
+
+  it('interpolated Error as single-line JSON5', () => {
+    const message = render(['failed: ', new TypeError('boom'), '']);
+
+    expect(message).not.toContain('\x1b[');
+    expect(message).not.toContain('\n');
+    expect(JSON5.parse(message.slice('failed: '.length))).toMatchObject({ name: 'TypeError', message: 'boom' });
+  });
+
+  it('interpolated circular object as uncolored single-line inspect', () => {
+    const value: Record<string, unknown> = { a: { b: { c: { d: 1 } } }, list: Array.from({ length: 40 }, () => 7) };
+    value.self = value;
+
+    const message = render(['v=', value, '']);
+
+    expect(message).not.toContain('\x1b[');
+    expect(message).not.toContain('\n');
+    expect(message).toContain('self: [Circular *1]');
+  });
+
+  it('message that is not an array', () => {
+    // LogTape always passes an array; JSON.parse reaches the runtime fallback without a type cast.
+    expect(render(JSON.parse('123'))).toBe('123');
   });
 });
