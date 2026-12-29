@@ -656,8 +656,10 @@ describe('AppConfigure', () => {
       } finally {
         if (ORIGINAL_PORT !== undefined) process.env.PORT = ORIGINAL_PORT;
         else delete process.env.PORT;
-        process.env.NODE_ENV = ORIGINAL_NODE_ENV;
+        if (ORIGINAL_NODE_ENV === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = ORIGINAL_NODE_ENV;
       }
+      expect(process.env.NODE_ENV).toBe(ORIGINAL_NODE_ENV);
     });
 
     it('should correctly coerce optional boolean and number environment variables', () => {
@@ -830,8 +832,11 @@ describe('AppConfigure', () => {
         const appConfig = new AppConfigure(AbstractEnvironmentVariables);
         expect(appConfig.vars).toBeDefined();
       } finally {
-        process.env.CONFIGURE_DEBUG = ORIGINAL_DEBUG;
+        if (ORIGINAL_DEBUG === undefined) delete process.env.CONFIGURE_DEBUG;
+        else process.env.CONFIGURE_DEBUG = ORIGINAL_DEBUG;
       }
+      expect(process.env.CONFIGURE_DEBUG).toBe(ORIGINAL_DEBUG);
+      expect('CONFIGURE_DEBUG' in process.env).toBe(ORIGINAL_DEBUG !== undefined);
     });
 
     it('EnvironmentVariables properties coverage', () => {

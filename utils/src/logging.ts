@@ -22,9 +22,22 @@ export function f(strings: TemplateStringsArray, ...values: unknown[]): string {
   return result;
 }
 
-export function r(o: unknown): string {
+export interface RenderValueOptions {
+  /**
+   * Render as under `NODE_ENV=production`, regardless of `NODE_ENV` / `NO_COLOR`: the renderer adds no ANSI colors and
+   * no multi-line dev `util.inspect` (top-level `Error`s and objects become single-line JSON5, circular structures an
+   * uncolored compact `util.inspect`). Caller strings pass through unchanged; an outer sink keeps its line single by
+   * `JSON.stringify`. Defaults to `NODE_ENV === 'production'`.
+   */
+  plain?: boolean;
+}
+
+export function r(o: unknown, options?: RenderValueOptions): string {
+  const plain = options?.plain ?? process.env.NODE_ENV === 'production';
+  const noColor = plain || Boolean(process.env.NO_COLOR);
+
   if (o instanceof Error) {
-    if (process.env.NODE_ENV === 'production') {
+    if (plain) {
       return JSON5.stringify({ name: o.name, message: o.message, stack: onelineStack(o.stack) });
     }
     // dev: message + stack trace (dim), custom Error name shown if not generic 'Error'
@@ -42,12 +55,12 @@ export function r(o: unknown): string {
 
   // 原始类型：prod 直接 String，dev 加类型颜色（不加引号）
   if (o === null || o === undefined) {
-    return process.env.NODE_ENV === 'production' || process.env.NO_COLOR ? String(o) : `\x1b[2m${String(o)}\x1b[0m`;
+    return noColor ? String(o) : `\x1b[2m${String(o)}\x1b[0m`;
   }
   if (typeof o !== 'object') {
     // eslint-disable-next-line @typescript-eslint/no-base-to-string -- 日志场景：unknown 窄化后的原始类型转字符串是安全的
     const s = String(o);
-    if (process.env.NODE_ENV === 'production' || process.env.NO_COLOR) return s;
+    if (noColor) return s;
     if (typeof o === 'number' || typeof o === 'boolean') return `\x1b[33m${s}\x1b[0m`; // yellow
     if (typeof o === 'string') return o.includes('\x1b[') ? o : `\x1b[36m${o}\x1b[0m`; // cyan, skip if already colored
     return s;
@@ -56,9 +69,9 @@ export function r(o: unknown): string {
   // 对象和数组都需要格式化
   try {
     const value = toPlain(o);
-    return process.env.NODE_ENV === 'production' ? JSON5.stringify(value) : inspect(value);
+    return plain ? JSON5.stringify(value) : inspect(value);
   } catch {
-    return inspect(o);
+    return plain ? inspect(o, { breakLength: Infinity, compact: true, depth: 5, colors: false }) : inspect(o);
   }
 }
 
@@ -130,8 +143,10 @@ export function toPlain(
 }
 
 export function inspect(o: unknown, options: util.InspectOptions = { colors: true, depth: 5 }): string {
-  const colors = process.env.NODE_ENV !== 'production' && !process.env.NO_COLOR;
-  return process.env.NODE_ENV === 'production'
+  const isProd = process.env.NODE_ENV === 'production';
+  // An explicit `colors: false` always wins; production and NO_COLOR never color.
+  const colors = options.colors !== false && !isProd && !process.env.NO_COLOR;
+  return isProd
     ? util.inspect(o, { breakLength: Infinity, ...options, colors })
     : util.inspect(o, { ...options, colors });
 }
