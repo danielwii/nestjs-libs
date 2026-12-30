@@ -1492,7 +1492,8 @@ export class LLM {
     const inputTokens = usage.inputTokens ?? usage.promptTokens ?? 0;
     const outputTokens = usage.outputTokens ?? usage.completionTokens ?? 0;
     const totalTokens = inputTokens + outputTokens;
-    const cost = getCostFromUsage(usage, modelKey, { bedrockServiceTier });
+    // decide 适配器自己决定 cost（实报或价表估算）；没给就是没有，这里不再按价表补算。
+    const cost = method === 'decide' ? (usage.cost ?? null) : getCostFromUsage(usage, modelKey, { bedrockServiceTier });
     // 标注来源：reported=provider 实际扣费额，est=MODEL_PRICING 标价估算（可能过期/档位不符）
     const costSource = usage.costSource === 'estimated' || usage.cost === undefined ? 'est' : 'reported';
     const costStr = cost !== null ? `, cost=$${cost.toFixed(6)}(${costSource})` : '';
@@ -3145,14 +3146,15 @@ export class LLM {
   }
 
   /**
-   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*`) — Safe `ResultAsync` entry
+   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*` | `openrouter:*`) — Safe `ResultAsync` entry
    *
    * Compiles `D.noul`, `D.choice`, `D.score`, `D.box` and multimodal inputs (`D.text`, `D.image`,
-   * `D.pdf`, `D.audio`, `D.video`, `D.fileUri`) into provider-native wire calls with zero output tokens.
+   * `D.pdf`, `D.audio`, `D.video`, `D.fileUri`) into provider-native wire calls. TypeSafe, Google and OpenAI
+   * usage has zero output tokens; OpenRouter's are recorded from its response.
    */
   static safeDecide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
     params: DecideParams<M, Q>,
-  ): ResultAsync<DecideResult<Q>, OopsError> {
+  ): ResultAsync<DecideResult<Q, M>, OopsError> {
     return ResultAsync.fromPromise(
       (async () => {
         const { id, model: modelKey, timeout, abortSignal } = params;
@@ -3180,11 +3182,11 @@ export class LLM {
   }
 
   /**
-   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*`)
+   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*` | `openrouter:*`)
    */
   static async decide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
     params: DecideParams<M, Q>,
-  ): Promise<DecideResult<Q>> {
+  ): Promise<DecideResult<Q, M>> {
     return (await LLM.safeDecide(params)).match(
       (value) => value,
       (error) => {

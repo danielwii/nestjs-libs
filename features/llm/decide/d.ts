@@ -9,6 +9,8 @@
 
 import { Oops } from '@app/nest/exceptions/oops';
 
+import { DECISION_PART_BRAND } from './decide.types';
+
 import type {
   AbstentionBand,
   AbstentionThresholds,
@@ -29,10 +31,13 @@ import type {
   NoulCriteria,
   NoulQuestion,
   PdfMediaType,
+  RefusalAnswer,
   ScoreQuestion,
   VideoMediaType,
 } from './decide.types';
 import type { DataContent } from '@ai-sdk/provider-utils';
+
+export { DECISION_PART_BRAND };
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. Question Builders
@@ -72,21 +77,9 @@ function box(instructions: string): BoxQuestion {
 // 2. Multimodal Input Builders (AI SDK `TextPart` / `FilePart` Compatible)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/**
- * Non-enumerable brand symbol attached to parts constructed via `D.text`, `D.image`,
- * `D.pdf`, `D.audio`, `D.video`, and `D.fileUri` so `isDecisionInputPartArray`
- * unambiguously distinguishes multimodal parts from domain JSON arrays.
- */
-export const DECISION_PART_BRAND: unique symbol = Symbol.for('@danielwii/libs/decide.part');
-
-function brandDecisionPart<T extends object>(part: T): T {
-  Object.defineProperty(part, DECISION_PART_BRAND, {
-    value: true,
-    enumerable: false,
-    configurable: false,
-    writable: false,
-  });
-  return part;
+/** Enumerable, so a spread copy (`{ ...D.image(x), key }`) is still a part, as its type says. JSON ignores it. */
+function brandDecisionPart<const T extends object>(part: T) {
+  return Object.assign(part, { [DECISION_PART_BRAND]: true as const });
 }
 
 function text(value: string): DecisionTextPart {
@@ -186,6 +179,10 @@ function fileUri(uri: string | URL, options: FileUriPartOptions): DecisionUriFil
 // 3. Polarity-Neutral Abstention Bands (`[AIN-03]` Law 3)
 // ═══════════════════════════════════════════════════════════════════════════
 
+function isRefusal(value: object): value is RefusalAnswer {
+  return 'type' in value && value.type === 'refusal';
+}
+
 /**
  * Evaluates a `noul` probability or normalized `score` against a two-sided
  * abstention band `{ low, high }`.
@@ -193,9 +190,10 @@ function fileUri(uri: string | URL, options: FileUriPartOptions): DecisionUriFil
  * - `p < low`   -> `'low'`
  * - `p >= high` -> `'high'`
  * - otherwise   -> `'abstain'` (route to System-2 LLM or human review)
+ * - a `RefusalAnswer` -> `'abstain'`
  */
 function band(
-  input: { readonly probability: number } | { readonly normalizedScore: number } | number,
+  input: { readonly probability: number } | { readonly normalizedScore: number } | RefusalAnswer | number,
   thresholds: AbstentionThresholds,
 ): AbstentionBand {
   const { low, high } = thresholds;
@@ -204,6 +202,8 @@ function band(
       `Invalid abstention band thresholds: expected 0 <= low < high <= 1, got low=${low}, high=${high}`,
     );
   }
+
+  if (typeof input !== 'number' && isRefusal(input)) return 'abstain';
 
   const value = typeof input === 'number' ? input : 'probability' in input ? input.probability : input.normalizedScore;
 
@@ -217,10 +217,10 @@ function band(
  * top-1 vs top-2 margin thresholds (`[AIN-03]` Law 3).
  *
  * Returns `'confident'` only when both `topProbability >= minProbability`
- * and `margin >= (minMargin ?? 0)` hold; otherwise returns `'abstain'`.
+ * and `margin >= (minMargin ?? 0)` hold; otherwise (including a `RefusalAnswer`) returns `'abstain'`.
  */
 function choiceBand<K extends string>(
-  answer: Pick<ChoiceAnswer<K>, 'topProbability' | 'margin'>,
+  answer: Pick<ChoiceAnswer<K>, 'topProbability' | 'margin'> | RefusalAnswer,
   thresholds: ChoiceBandThresholds,
 ): ChoiceBand {
   const minProbability = thresholds.minProbability;
@@ -238,6 +238,8 @@ function choiceBand<K extends string>(
       `Invalid choiceBand thresholds: expected minProbability and minMargin in [0, 1], got minProbability=${minProbability}, minMargin=${minMargin}`,
     );
   }
+
+  if (isRefusal(answer)) return 'abstain';
 
   if (answer.topProbability >= minProbability && answer.margin >= minMargin) {
     return 'confident';

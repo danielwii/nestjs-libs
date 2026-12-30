@@ -5,23 +5,27 @@
  * - TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`)
  * - Google Gemini Decision 1 (`POST https://generativelanguage.googleapis.com/v1beta/decisions`)
  * - OpenAI Decisions API (`POST https://api.openai.com/v1/decisions`)
+ * - OpenRouter Decisions (`POST https://openrouter.ai/api/v1/decisions`)
  *
- * Normalizes responses into isomorphic `DecideResult<Q>` with `TokenUsage` and USD `cost`.
+ * Normalizes responses into isomorphic `DecideResult<Q, M>` with `TokenUsage` and USD `cost`.
  */
 
 import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
+import { applyOpenRouterDeny } from '@app/utils/openrouter-deny';
 
 import { getTypeSafeApiKey } from '../../typesafe/api-key';
+import { isPlainRecord } from '../clients/error-diagnostics';
 import { getCostFromUsage } from '../utils/cost-calculator';
-import { DECISION_PART_BRAND } from './d';
 import { createDecisionSafetyBlockError, DecideHttpError, resolveDecisionProvider } from './decide.errors';
+import { DECISION_PART_BRAND } from './decide.types';
+
+import { z } from 'zod';
 
 import type { TokenUsage } from '../clients/llm.class';
 import type {
-  BoundingBox,
   BoxAnswer,
   ChoiceAnswer,
   ChoiceCriterionValue,
@@ -36,9 +40,11 @@ import type {
   DecisionQuestionFor,
   DecisionQuestions,
   GoogleDecisionProviderOptions,
-  NoulAnswer,
   NoulQuestion,
   OpenAIDecisionProviderOptions,
+  OpenRouterDecisionModelKey,
+  OpenRouterDecisionProviderOptions,
+  RefusalAnswer,
   ScoreAnswer,
   TypeSafeProviderOptions,
 } from './decide.types';
@@ -48,6 +54,7 @@ const DEFAULT_TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_GOOGLE_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const decideLogger = getAppLogger('features', 'LLM', 'decide');
 const DEFAULT_OPENAI_URL = 'https://api.openai.com/v1/decisions';
+const DEFAULT_OPENROUTER_URL = 'https://openrouter.ai/api/v1/decisions';
 
 export type DecideFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -64,38 +71,8 @@ export function setDecideFetcherForTest(fetcher: DecideFetcher | null): void {
 // Shared Normalization & Compilation Helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-const ALLOWED_TEXT_PART_KEYS = new Set(['type', 'text', 'providerOptions']);
-const ALLOWED_FILE_PART_KEYS = new Set([
-  'type',
-  'mediaType',
-  'data',
-  'filename',
-  'fileUri',
-  'key',
-  'resolution',
-  'providerOptions',
-]);
-
 function isSingleDecisionInputPart(item: unknown): boolean {
-  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-    return false;
-  }
-  if ((item as Record<symbol, unknown>)[DECISION_PART_BRAND] === true) {
-    return true;
-  }
-  const record = item as Record<string, unknown>;
-  const keys = Object.keys(record);
-  if (record.type === 'text') {
-    return typeof record.text === 'string' && keys.every((k) => ALLOWED_TEXT_PART_KEYS.has(k));
-  }
-  if (record.type === 'file') {
-    return (
-      typeof record.mediaType === 'string' &&
-      (('data' in record && record.data !== undefined) || typeof record.fileUri === 'string') &&
-      keys.every((k) => ALLOWED_FILE_PART_KEYS.has(k))
-    );
-  }
-  return false;
+  return typeof item === 'object' && item !== null && (item as Record<symbol, unknown>)[DECISION_PART_BRAND] === true;
 }
 
 export function isDecisionInputPartArray<M extends DecisionModelKey>(
@@ -214,71 +191,6 @@ function computeScoreAnswer(score: number, probabilities: readonly number[]): Sc
   };
 }
 
-function normalizeScoreProbabilities(
-  provider: DecisionProvider,
-  questionKey: string,
-  rawProbabilities: unknown,
-  expectedLength: number,
-): readonly number[] {
-  if (Array.isArray(rawProbabilities)) {
-    if (
-      rawProbabilities.length === expectedLength &&
-      rawProbabilities.every((item): item is number => typeof item === 'number' && Number.isFinite(item))
-    ) {
-      return rawProbabilities;
-    }
-    const ordered = new Array<number | undefined>(expectedLength).fill(undefined);
-    for (const item of rawProbabilities) {
-      if (item && typeof item === 'object') {
-        const entry = item as { value?: unknown; label?: unknown; probability?: unknown };
-        const idx =
-          typeof entry.value === 'number'
-            ? entry.value
-            : typeof entry.label === 'string'
-              ? Number.parseInt(entry.label, 10)
-              : Number.NaN;
-        if (
-          Number.isInteger(idx) &&
-          idx >= 0 &&
-          idx < expectedLength &&
-          typeof entry.probability === 'number' &&
-          Number.isFinite(entry.probability)
-        ) {
-          ordered[idx] = entry.probability;
-        }
-      }
-    }
-    if (ordered.every((val): val is number => typeof val === 'number' && Number.isFinite(val))) {
-      return ordered;
-    }
-    throw Oops.Panic.ExternalService(
-      provider,
-      `Malformed score probabilities for question "${questionKey}": expected ${expectedLength} finite numeric levels`,
-    );
-  }
-
-  if (rawProbabilities && typeof rawProbabilities === 'object') {
-    const record = rawProbabilities as Record<string, unknown>;
-    const ordered = new Array<number>(expectedLength);
-    for (let i = 0; i < expectedLength; i++) {
-      const val = record[String(i)];
-      if (typeof val !== 'number' || !Number.isFinite(val)) {
-        throw Oops.Panic.ExternalService(
-          provider,
-          `Malformed score probabilities for question "${questionKey}": missing finite numeric level "${i}"`,
-        );
-      }
-      ordered[i] = val;
-    }
-    return ordered;
-  }
-
-  throw Oops.Panic.ExternalService(
-    provider,
-    `Malformed score answer for question "${questionKey}": missing probabilities distribution`,
-  );
-}
-
 function buildTokenUsage(modelKey: DecisionModelKey, inputTokens: number, cachedInputTokens = 0): TokenUsage {
   const totalInput = Math.max(0, inputTokens);
   const cachedRead = Math.min(Math.max(0, cachedInputTokens), totalInput);
@@ -309,14 +221,255 @@ function buildTokenUsage(modelKey: DecisionModelKey, inputTokens: number, cached
   };
 }
 
-async function postDecisionRequest<TResponse>(
-  provider: 'typesafe' | 'google' | 'openai',
+function toRefusalAnswer(
+  params: { readonly id: string; readonly model: DecisionModelKey },
+  questionKey: string,
+  ...reasons: unknown[]
+): RefusalAnswer {
+  const reason = reasons.find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+  decideLogger.warning`[LLM:refusal] id=${params.id}, model=${params.model}, question=${questionKey}, reason=${reason ?? '-'}`;
+  return { type: 'refusal', ...(reason ? { reason } : {}) };
+}
+
+function resolveDecisionApiKey(
+  envVarName: string,
+  explicitKey: string | undefined,
+  sysEnvValue: string | undefined,
+  processEnvValue: string | undefined,
+): string {
+  for (const candidate of [explicitKey, sysEnvValue, processEnvValue]) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  throw Oops.Panic.Config(`${envVarName} is not configured`);
+}
+
+function rejectDecisionResponse(provider: DecisionProvider, problem: string, options?: { cause: unknown }): never {
+  throw Oops.Panic.ExternalService(provider, `Malformed Decision API response: ${problem}`, options);
+}
+
+/** Decodes a provider's value with `schema`; a failure names each field below `at` and keeps the Zod error as cause. */
+function decodeDecisionResponse<T>(
+  provider: DecisionProvider,
+  schema: z.ZodType<T>,
+  value: unknown,
+  ...at: string[]
+): T {
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  const issues = parsed.error.issues
+    .map((issue) => `${[...at, ...issue.path].join('.') || '(root)'}: ${issue.message}`)
+    .join('; ');
+  rejectDecisionResponse(provider, issues, { cause: parsed.error });
+}
+
+const plainRecordSchema = z.custom<Record<string, unknown>>(isPlainRecord);
+
+/**
+ * Decodes an object that has to hold exactly the keys asked for. The keys are read off the parsed JSON itself, because
+ * `z.record()` drops a `__proto__` key before it validates anything.
+ */
+function decodeExactOwnRecord<T>(
+  provider: DecisionProvider,
+  raw: unknown,
+  expectedKeys: readonly string[],
+  valueSchema: z.ZodType<T>,
+  ...at: string[]
+): Map<string, T> {
+  const record = decodeDecisionResponse(provider, plainRecordSchema, raw, ...at);
+  const missing = expectedKeys.find((key) => !Object.hasOwn(record, key));
+  if (missing !== undefined) rejectDecisionResponse(provider, `${[...at, missing].join('.')}: missing required key`);
+  // Every key asked for is there, so any further one was not. Its name is the provider's text and is not repeated.
+  if (Object.keys(record).length !== expectedKeys.length) {
+    rejectDecisionResponse(provider, `${at.join('.')}: unexpected key`);
+  }
+  return new Map(
+    expectedKeys.map((key) => [key, decodeDecisionResponse(provider, valueSchema, record[key], ...at, key)]),
+  );
+}
+
+/** The same rule for a list whose entries name their own key: each key asked for exactly once, and no other. */
+function decodeExactKeyedArray<TItem, TKey extends string | number>(
+  provider: DecisionProvider,
+  raw: unknown,
+  expectedKeys: readonly TKey[],
+  itemSchema: z.ZodType<TItem>,
+  getKey: (item: TItem) => TKey,
+  ...at: string[]
+): Map<TKey, TItem> {
+  const expected = new Set(expectedKeys);
+  const found = new Map<TKey, TItem>();
+  for (const [index, entry] of decodeDecisionResponse(provider, z.array(z.unknown()), raw, ...at).entries()) {
+    const item = decodeDecisionResponse(provider, itemSchema, entry, ...at, String(index));
+    const key = getKey(item);
+    if (!expected.has(key) || found.has(key)) {
+      rejectDecisionResponse(provider, `${[...at, index].join('.')}: not asked for, or listed twice`);
+    }
+    found.set(key, item);
+  }
+  return new Map(
+    expectedKeys.map((key) => {
+      const item = found.get(key);
+      if (item === undefined) rejectDecisionResponse(provider, `${[...at, key].join('.')}: missing required key`);
+      return [key, item];
+    }),
+  );
+}
+
+const modelNameSchema = z.string().min(1).optional();
+const tokenCountSchema = z.number().min(0).optional();
+/** A probability, a confidence, or a box edge normalized to the image. */
+const probabilitySchema = z.number().min(0).max(1);
+const confidenceSchema = probabilitySchema.optional();
+
+// ── Answer schemas ──
+// Not `.strict()`: a field that says nothing about the answer (an id, a note) is dropped, not refused.
+
+const forbiddenField = z.undefined().optional();
+/** The fields that carry an answer's value. A schema overrides its own; any other one contradicts the `type`. */
+const noOtherValueFields = {
+  noul: forbiddenField,
+  probability: forbiddenField,
+  choice: forbiddenField,
+  probabilities: forbiddenField,
+  score: forbiddenField,
+  box: forbiddenField,
+  legend: forbiddenField,
+};
+
+const noulAnswerSchema = z.object({
+  ...noOtherValueFields,
+  type: z.literal('noul'),
+  noul: probabilitySchema,
+  confidence: confidenceSchema,
+});
+/** `probabilities` is decoded against the options of the question. */
+const choiceAnswerSchema = z.object({
+  ...noOtherValueFields,
+  type: z.literal('choice'),
+  choice: z.string(),
+  probabilities: z.unknown(),
+  confidence: confidenceSchema,
+});
+/** `probabilities` and `legend` are decoded against the levels of the question. */
+function scoreAnswerSchema(levels: number) {
+  return z.object({
+    ...noOtherValueFields,
+    type: z.literal('score'),
+    score: z
+      .number()
+      .min(0)
+      .max(levels - 1),
+    probabilities: z.unknown(),
+    legend: z.unknown().optional(),
+    confidence: confidenceSchema,
+  });
+}
+/** A level's description, echoed back as the text or JSON it was sent as. */
+const scoreLegendValueSchema = z.union([z.string(), z.array(z.unknown()), plainRecordSchema]);
+const boxAnswerSchema = z.object({
+  ...noOtherValueFields,
+  type: z.literal('box'),
+  box: z
+    .object({ top: probabilitySchema, bottom: probabilitySchema, left: probabilitySchema, right: probabilitySchema })
+    .nullable(),
+  confidence: probabilitySchema,
+});
+const refusalAnswerSchema = z.object({
+  ...noOtherValueFields,
+  type: z.literal('refusal'),
+  reason: z.string().optional(),
+  confidence: forbiddenField,
+});
+
+/** Picks the refusal schema; the schema then checks the whole answer. */
+function declaresRefusal(answer: unknown): boolean {
+  return isPlainRecord(answer) && answer.type === 'refusal';
+}
+
+function toChoiceAnswer(
+  provider: DecisionProvider,
+  questionKey: string,
+  choice: string,
+  probabilities: ReadonlyMap<string, number>,
+): ChoiceAnswer {
+  if (!probabilities.has(choice)) {
+    rejectDecisionResponse(provider, `answers.${questionKey}.choice: not one of the options of the question`, {
+      cause: new Error(`Winning choice "${choice}" is not an option of the question`),
+    });
+  }
+  return computeChoiceAnswer(choice, Object.fromEntries(probabilities));
+}
+
+/** One answer from a provider that keys them by question name (TypeSafe, Google, OpenRouter). */
+function decodeNamedAnswer(
+  provider: DecisionProvider,
+  questionKey: string,
+  question: DecisionQuestionFor<DecisionModelKey>,
+  raw: unknown,
+): DecisionAnswer {
+  const at = ['answers', questionKey];
+
+  if (question.type === 'noul') {
+    return { type: 'noul', probability: decodeDecisionResponse(provider, noulAnswerSchema, raw, ...at).noul };
+  }
+
+  if (question.type === 'choice') {
+    const answer = decodeDecisionResponse(provider, choiceAnswerSchema, raw, ...at);
+    const probabilities = decodeExactOwnRecord(
+      provider,
+      answer.probabilities,
+      Object.keys(question.criteria),
+      probabilitySchema,
+      ...at,
+      'probabilities',
+    );
+    return toChoiceAnswer(provider, questionKey, answer.choice, probabilities);
+  }
+
+  if (question.type === 'score') {
+    const answer = decodeDecisionResponse(provider, scoreAnswerSchema(question.criteria.length), raw, ...at);
+    const levels = question.criteria.map((_, level) => String(level));
+    // Google may also list the level probabilities in order.
+    const probabilities =
+      provider === 'google' && Array.isArray(answer.probabilities)
+        ? decodeDecisionResponse(
+            provider,
+            z.array(probabilitySchema).length(levels.length),
+            answer.probabilities,
+            ...at,
+            'probabilities',
+          )
+        : [
+            ...decodeExactOwnRecord(
+              provider,
+              answer.probabilities,
+              levels,
+              probabilitySchema,
+              ...at,
+              'probabilities',
+            ).values(),
+          ];
+    if (answer.legend !== undefined) {
+      decodeExactOwnRecord(provider, answer.legend, levels, scoreLegendValueSchema, ...at, 'legend');
+    }
+    return computeScoreAnswer(answer.score, probabilities);
+  }
+
+  // Only TypeSafe is ever asked `box`; the other adapters refuse the question before calling out.
+  const { box, confidence } = decodeDecisionResponse(provider, boxAnswerSchema, raw, ...at);
+  const answer: BoxAnswer = { type: 'box', box, confidence };
+  return answer;
+}
+
+async function postDecisionRequest(
+  provider: DecisionProvider,
   modelKey: DecisionModelKey,
   url: string,
   headers: Record<string, string>,
   body: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<TResponse> {
+): Promise<unknown> {
   const fetcher = testFetcher ?? ApiFetcher.fetch;
   const response = await fetcher(url, {
     method: 'POST',
@@ -350,25 +503,23 @@ async function postDecisionRequest<TResponse>(
     );
   }
 
-  return (await response.json()) as TResponse;
+  return response.json();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. TypeSafe Jev Adapter (`/v1/systemone`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface TypeSafeWireResponse {
-  model?: string;
-  answers?: Record<string, Record<string, unknown>>;
-  usage?: {
-    input_tokens?: number;
-  };
-}
+const TypeSafeWireResponseSchema = z.object({
+  model: modelNameSchema,
+  answers: z.unknown(),
+  usage: z.object({ input_tokens: tokenCountSchema.nullable() }).optional(),
+});
 
 async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const tsOptions = (params.providerOptions as { typesafe?: TypeSafeProviderOptions } | undefined)?.typesafe;
   const explicitKey = tsOptions?.apiKey?.trim();
   const apiKey = explicitKey && explicitKey.length > 0 ? explicitKey : getTypeSafeApiKey();
@@ -466,23 +617,22 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
     questions: wireQuestions,
   };
 
-  const raw = await postDecisionRequest<TypeSafeWireResponse>('typesafe', params.model, url, headers, wireBody, signal);
+  const raw = decodeDecisionResponse(
+    'typesafe',
+    TypeSafeWireResponseSchema,
+    await postDecisionRequest('typesafe', params.model, url, headers, wireBody, signal),
+  );
 
-  const rawAnswers = raw.answers ?? {};
-  const normalizedAnswers: Record<string, DecisionAnswer> = {};
-
-  for (const [key, q] of Object.entries(params.questions)) {
-    const rawAns = rawAnswers[key];
-    if (!rawAns) {
-      throw Oops.Panic.ExternalService('typesafe', `Missing answer for question "${key}" in TypeSafe response`);
-    }
-    normalizedAnswers[key] = normalizeProviderAnswer('typesafe', key, q, rawAns);
-  }
-
+  const answers = decodeExactOwnRecord('typesafe', raw.answers, Object.keys(params.questions), z.unknown(), 'answers');
   const inputTokens = raw.usage?.input_tokens ?? 0;
 
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: Object.fromEntries(
+      Object.entries(params.questions).map(([key, q]) => [
+        key,
+        decodeNamedAnswer('typesafe', key, q, answers.get(key)),
+      ]),
+    ) as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, 0),
     model: raw.model ?? modelId,
   };
@@ -492,46 +642,44 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
 // 2. Google Gemini Decision 1 Adapter (`/v1beta/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface GoogleWireResponse {
-  model?: string;
-  answers?: Record<string, Record<string, unknown>>;
-  promptFeedback?: {
-    blockReason?: string;
-    blockReasonMessage?: string;
-  };
-  block_reason?: string;
-  usage_metadata?: {
-    prompt_token_count?: number;
-    cached_content_token_count?: number;
-    total_token_count?: number;
-  };
-  usage?: {
-    input_tokens?: number;
-    total_input_tokens?: number;
-    total_tokens?: number;
-    cached_tokens?: number;
-    total_cached_tokens?: number;
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-  };
-}
-
-function resolveGoogleDecisionApiKey(explicitKey?: string): string {
-  const candidates = [explicitKey, SysEnv.AI_GOOGLE_API_KEY, process.env.AI_GOOGLE_API_KEY];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
-  }
-  throw Oops.Panic.Config('AI_GOOGLE_API_KEY is not configured');
-}
+const GoogleWireResponseSchema = z.object({
+  model: modelNameSchema,
+  // A blocked request carries no answers; every other reply is checked for them below.
+  answers: z.unknown().optional(),
+  promptFeedback: z
+    .object({ blockReason: z.string().optional(), blockReasonMessage: z.string().optional() })
+    .optional(),
+  block_reason: z.string().optional(),
+  usage_metadata: z
+    .object({
+      prompt_token_count: tokenCountSchema,
+      cached_content_token_count: tokenCountSchema,
+      total_token_count: tokenCountSchema,
+    })
+    .optional(),
+  usage: z
+    .object({
+      input_tokens: tokenCountSchema,
+      total_input_tokens: tokenCountSchema,
+      total_tokens: tokenCountSchema,
+      cached_tokens: tokenCountSchema,
+      total_cached_tokens: tokenCountSchema,
+      input_tokens_details: z.object({ cached_tokens: tokenCountSchema }).optional(),
+    })
+    .optional(),
+});
 
 async function executeGoogleDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const googleOpts = (params.providerOptions as { google?: GoogleDecisionProviderOptions } | undefined)?.google;
-  const apiKey = resolveGoogleDecisionApiKey(googleOpts?.apiKey);
+  const apiKey = resolveDecisionApiKey(
+    'AI_GOOGLE_API_KEY',
+    googleOpts?.apiKey,
+    SysEnv.AI_GOOGLE_API_KEY,
+    process.env.AI_GOOGLE_API_KEY,
+  );
   const url = googleOpts?.baseUrl ?? DEFAULT_GOOGLE_URL;
   const modelId = params.model.slice('google:'.length);
 
@@ -572,7 +720,7 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     }
   }
 
-  const raw = await postDecisionRequest<GoogleWireResponse>(
+  const body = await postDecisionRequest(
     'google',
     params.model,
     url,
@@ -585,20 +733,11 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     signal,
   );
 
+  const raw = decodeDecisionResponse('google', GoogleWireResponseSchema, body);
+
   const blockReason = raw.promptFeedback?.blockReason ?? raw.block_reason;
   if (blockReason) {
     throw createDecisionSafetyBlockError(params.model, raw.promptFeedback?.blockReasonMessage ?? blockReason);
-  }
-
-  const rawAnswers = raw.answers ?? {};
-  const normalizedAnswers: Record<string, DecisionAnswer> = {};
-
-  for (const [key, q] of Object.entries(params.questions)) {
-    const rawAns = rawAnswers[key];
-    if (!rawAns) {
-      throw Oops.Panic.ExternalService('google', `Missing answer for question "${key}" in Google Decision response`);
-    }
-    normalizedAnswers[key] = normalizeProviderAnswer('google', key, q, rawAns);
   }
 
   const inputTokens =
@@ -614,8 +753,12 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     raw.usage?.input_tokens_details?.cached_tokens ??
     0;
 
+  const answers = decodeExactOwnRecord('google', raw.answers, Object.keys(params.questions), z.unknown(), 'answers');
+
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: Object.fromEntries(
+      Object.entries(params.questions).map(([key, q]) => [key, decodeNamedAnswer('google', key, q, answers.get(key))]),
+    ) as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, cachedTokens),
     model: raw.model ?? modelId,
   };
@@ -625,47 +768,100 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
 // 3. OpenAI Decisions API Adapter (`/v1/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface OpenAIWireAnswer {
-  type: 'predicate' | 'noul' | 'choice' | 'score' | 'refusal';
-  name: string;
-  probability?: number;
-  noul?: number;
-  choice?: string;
-  probabilities?: unknown;
-  score?: number;
-  confidence?: number;
-  reason?: string;
-  message?: string;
-}
+const OpenAIWireResponseSchema = z.object({
+  id: z.string().optional(),
+  model: modelNameSchema,
+  answers: z.unknown(),
+  usage: z
+    .object({
+      input_tokens: tokenCountSchema,
+      input_tokens_details: z.object({ cached_tokens: tokenCountSchema }).optional(),
+    })
+    .optional(),
+});
 
-interface OpenAIWireResponse {
-  id?: string;
-  model?: string;
-  answers?: OpenAIWireAnswer[];
-  decisions?: OpenAIWireAnswer[];
-  usage?: {
-    input_tokens?: number;
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-  };
-}
+/** Only the name is read here, to pair each answer with its question; the other fields are kept for its own schema. */
+const openAIAnswerItemSchema = z.looseObject({ name: z.string() });
+const openAIPredicateSchema = z.object({
+  ...noOtherValueFields,
+  type: z.literal('predicate'),
+  probability: probabilitySchema,
+  confidence: confidenceSchema,
+});
+const openAIChoiceEntrySchema = z.object({ value: z.string(), probability: probabilitySchema });
+const openAIScoreEntrySchema = z
+  .object({ value: z.number(), label: z.string(), probability: probabilitySchema })
+  .refine((entry) => String(entry.value) === entry.label, { path: ['label'], error: 'does not name the level' });
+const openAIRefusalSchema = refusalAnswerSchema.extend({ message: z.string().optional() });
 
-function resolveOpenAIDecisionApiKey(explicitKey?: string): string {
-  const candidates = [explicitKey, SysEnv.AI_OPENAI_API_KEY, process.env.AI_OPENAI_API_KEY];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
+function decodeOpenAIAnswer(
+  params: { readonly id: string; readonly model: DecisionModelKey },
+  name: string,
+  question: DecisionQuestionFor<DecisionModelKey>,
+  raw: unknown,
+): DecisionAnswer {
+  const at = ['answers', name];
+
+  if (declaresRefusal(raw)) {
+    const { reason, message } = decodeDecisionResponse('openai', openAIRefusalSchema, raw, ...at);
+    return toRefusalAnswer(params, name, reason, message);
   }
-  throw Oops.Panic.Config('AI_OPENAI_API_KEY is not configured');
+
+  if (question.type === 'noul') {
+    return {
+      type: 'noul',
+      probability: decodeDecisionResponse('openai', openAIPredicateSchema, raw, ...at).probability,
+    };
+  }
+
+  if (question.type === 'choice') {
+    const answer = decodeDecisionResponse('openai', choiceAnswerSchema, raw, ...at);
+    const entries = decodeExactKeyedArray(
+      'openai',
+      answer.probabilities,
+      Object.keys(question.criteria),
+      openAIChoiceEntrySchema,
+      (entry) => entry.value,
+      ...at,
+      'probabilities',
+    );
+    const probabilities = new Map(Array.from(entries, ([value, entry]) => [value, entry.probability]));
+    return toChoiceAnswer('openai', name, answer.choice, probabilities);
+  }
+
+  if (question.type === 'score') {
+    // A `legend` is not part of this provider's score answer.
+    const schema = scoreAnswerSchema(question.criteria.length).extend({ legend: forbiddenField });
+    const answer = decodeDecisionResponse('openai', schema, raw, ...at);
+    const entries = decodeExactKeyedArray(
+      'openai',
+      answer.probabilities,
+      question.criteria.map((_, level) => level),
+      openAIScoreEntrySchema,
+      (entry) => entry.value,
+      ...at,
+      'probabilities',
+    );
+    return computeScoreAnswer(
+      answer.score,
+      Array.from(entries.values(), (entry) => entry.probability),
+    );
+  }
+
+  throw Oops.Panic.Invariant(`OpenAI Decisions API does not support question type "${question.type}"`);
 }
 
 async function executeOpenAIDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const openaiOpts = (params.providerOptions as { openai?: OpenAIDecisionProviderOptions } | undefined)?.openai;
-  const apiKey = resolveOpenAIDecisionApiKey(openaiOpts?.apiKey);
+  const apiKey = resolveDecisionApiKey(
+    'AI_OPENAI_API_KEY',
+    openaiOpts?.apiKey,
+    SysEnv.AI_OPENAI_API_KEY,
+    process.env.AI_OPENAI_API_KEY,
+  );
   const url = openaiOpts?.baseUrl ?? DEFAULT_OPENAI_URL;
   const modelId = params.model.slice('openai:'.length);
 
@@ -725,7 +921,7 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
     }
   }
 
-  const raw = await postDecisionRequest<OpenAIWireResponse>(
+  const body = await postDecisionRequest(
     'openai',
     params.model,
     url,
@@ -738,198 +934,173 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
     signal,
   );
 
-  const answerItems = raw.answers ?? raw.decisions ?? [];
-  const answerByName = new Map<string, OpenAIWireAnswer>();
-  for (const item of answerItems) {
-    if (typeof item.name === 'string') {
-      if (item.type === 'refusal') {
-        throw createDecisionSafetyBlockError(
-          params.model,
-          `Refused question "${item.name}": ${item.reason ?? item.message ?? 'Model safety refusal'}`,
-        );
-      }
-      answerByName.set(item.name, item);
-    }
-  }
+  const raw = decodeDecisionResponse('openai', OpenAIWireResponseSchema, body);
 
-  const normalizedAnswers: Record<string, DecisionAnswer> = {};
-  for (const [name, q] of Object.entries(params.questions)) {
-    const rawAns = answerByName.get(name);
-    if (!rawAns) {
-      throw Oops.Panic.ExternalService('openai', `Missing answer for question "${name}" in OpenAI Decisions response`);
-    }
-    normalizedAnswers[name] = normalizeProviderAnswer('openai', name, q, rawAns as unknown as Record<string, unknown>);
-  }
-
+  const items = decodeExactKeyedArray(
+    'openai',
+    raw.answers,
+    Object.keys(params.questions),
+    openAIAnswerItemSchema,
+    (item) => item.name,
+    'answers',
+  );
   const inputTokens = raw.usage?.input_tokens ?? 0;
   const cachedTokens = raw.usage?.input_tokens_details?.cached_tokens ?? 0;
 
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: Object.fromEntries(
+      Object.entries(params.questions).map(([name, q]) => [name, decodeOpenAIAnswer(params, name, q, items.get(name))]),
+    ) as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, cachedTokens),
     model: raw.model ?? modelId,
   };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Unified Answer Normalizer
+// 4. OpenRouter Decisions Adapter (`/api/v1/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-function normalizeProviderAnswer(
-  provider: DecisionProvider,
-  questionKey: string,
-  question: DecisionQuestionFor<DecisionModelKey>,
-  rawAns: Record<string, unknown>,
-): DecisionAnswer {
-  if (question.type === 'noul') {
-    const probability =
-      typeof rawAns.probability === 'number' && Number.isFinite(rawAns.probability)
-        ? rawAns.probability
-        : typeof rawAns.noul === 'number' && Number.isFinite(rawAns.noul)
-          ? rawAns.noul
-          : undefined;
-    if (probability === undefined) {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed noul answer for question "${questionKey}": missing finite numeric probability`,
-      );
-    }
-    const answer: NoulAnswer = {
-      type: 'noul',
-      probability,
-    };
-    return answer;
-  }
+const reportedTokenCountSchema = z.number().int().min(0);
 
-  if (question.type === 'choice') {
-    const choiceKey = typeof rawAns.choice === 'string' && rawAns.choice.length > 0 ? rawAns.choice : undefined;
-    if (!choiceKey) {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed choice answer for question "${questionKey}": missing non-empty string choice`,
-      );
-    }
+/** `DecisionsV1Response` of OpenRouter's OpenAPI document; each answer is decoded against the question it answers. */
+const OpenRouterWireResponseSchema = z.object({
+  model: z.string().min(1),
+  answers: z.unknown(),
+  usage: z.object({
+    input_tokens: reportedTokenCountSchema,
+    output_tokens: reportedTokenCountSchema,
+    input_tokens_details: z.object({ cached_tokens: reportedTokenCountSchema }).optional(),
+    // An unusable cost is left out of the usage; it is not a reason to lose the answers.
+    cost: z.unknown().optional(),
+  }),
+});
 
-    const rawProbs = rawAns.probabilities;
-    if (!rawProbs || typeof rawProbs !== 'object') {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed choice answer for question "${questionKey}": missing probabilities distribution`,
-      );
-    }
-
-    const parsedProbs: Record<string, number> = {};
-    if (Array.isArray(rawProbs)) {
-      for (const item of rawProbs) {
-        if (!item || typeof item !== 'object') {
-          throw Oops.Panic.ExternalService(
-            provider,
-            `Malformed choice probability entry for question "${questionKey}"`,
-          );
-        }
-        const entry = item as { value?: unknown; probability?: unknown };
-        if (
-          typeof entry.value !== 'string' ||
-          typeof entry.probability !== 'number' ||
-          !Number.isFinite(entry.probability)
-        ) {
-          throw Oops.Panic.ExternalService(
-            provider,
-            `Malformed choice probability entry for question "${questionKey}": expected string value and finite probability`,
-          );
-        }
-        parsedProbs[entry.value] = entry.probability;
-      }
-    } else {
-      for (const [k, v] of Object.entries(rawProbs as Record<string, unknown>)) {
-        if (typeof v !== 'number' || !Number.isFinite(v)) {
-          throw Oops.Panic.ExternalService(
-            provider,
-            `Malformed choice probability for question "${questionKey}" option "${k}": expected finite number`,
-          );
-        }
-        parsedProbs[k] = v;
-      }
-    }
-
-    const probsRecord: Record<string, number> = {};
-    for (const optionKey of Object.keys(question.criteria)) {
-      const p = parsedProbs[optionKey];
-      if (typeof p !== 'number' || !Number.isFinite(p)) {
-        throw Oops.Panic.ExternalService(
-          provider,
-          `Malformed choice answer for question "${questionKey}": missing finite probability for option "${optionKey}"`,
-        );
-      }
-      probsRecord[optionKey] = p;
-    }
-
-    if (typeof probsRecord[choiceKey] !== 'number' || !Number.isFinite(probsRecord[choiceKey])) {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed choice answer for question "${questionKey}": winning choice "${choiceKey}" has no finite probability`,
-      );
-    }
-
-    return computeChoiceAnswer(choiceKey, probsRecord);
-  }
-
-  if (question.type === 'score') {
-    if (typeof rawAns.score !== 'number' || !Number.isFinite(rawAns.score)) {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed score answer for question "${questionKey}": missing finite numeric score`,
-      );
-    }
-    const probabilities = normalizeScoreProbabilities(
-      provider,
-      questionKey,
-      rawAns.probabilities,
-      question.criteria.length,
-    );
-    return computeScoreAnswer(rawAns.score, probabilities);
-  }
-
-  if (typeof rawAns.confidence !== 'number' || !Number.isFinite(rawAns.confidence)) {
-    throw Oops.Panic.ExternalService(
-      provider,
-      `Malformed box answer for question "${questionKey}": missing finite numeric confidence`,
-    );
-  }
-
-  const rawBox = rawAns.box as BoundingBox | null | undefined;
-  if (rawBox !== null && rawBox !== undefined) {
-    if (
-      typeof rawBox !== 'object' ||
-      typeof rawBox.top !== 'number' ||
-      !Number.isFinite(rawBox.top) ||
-      typeof rawBox.bottom !== 'number' ||
-      !Number.isFinite(rawBox.bottom) ||
-      typeof rawBox.left !== 'number' ||
-      !Number.isFinite(rawBox.left) ||
-      typeof rawBox.right !== 'number' ||
-      !Number.isFinite(rawBox.right)
-    ) {
-      throw Oops.Panic.ExternalService(
-        provider,
-        `Malformed box coordinates for question "${questionKey}": expected finite top/bottom/left/right numbers`,
-      );
-    }
-  }
-
-  const boxAnswer: BoxAnswer = {
-    type: 'box',
-    box: rawBox
-      ? {
-          top: rawBox.top,
-          bottom: rawBox.bottom,
-          left: rawBox.left,
-          right: rawBox.right,
-        }
-      : null,
-    confidence: rawAns.confidence,
+/** The one upstream each OpenRouter decision model may be served by. A new model key has to declare its own. */
+const OPENROUTER_DECISION_PROVIDER_ONLY: Readonly<Record<OpenRouterDecisionModelKey, readonly [string, ...string[]]>> =
+  {
+    'openrouter:google/gemini-decision-2': ['google-vertex'],
+    'openrouter:openai/gpt-6-luna-decisions': ['openai'],
   };
-  return boxAnswer;
+
+/** Only the cost OpenRouter reports is used; there is no local price for these models, so nothing is estimated. */
+function buildReportedUsage(usage: z.infer<typeof OpenRouterWireResponseSchema>['usage']): TokenUsage {
+  const inputTokens = usage.input_tokens;
+  const outputTokens = usage.output_tokens;
+  const cacheReadTokens = Math.min(usage.input_tokens_details?.cached_tokens ?? 0, inputTokens);
+  const cost = usage.cost;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    inputTokenDetails: {
+      noCacheTokens: inputTokens - cacheReadTokens,
+      cacheReadTokens,
+      cacheWriteTokens: 0,
+    },
+    ...(typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? { cost, costSource: 'reported' } : {}),
+  };
+}
+
+async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
+  params: DecideParams<M, Q>,
+  signal?: AbortSignal,
+): Promise<DecideResult<Q, M>> {
+  const openrouterOpts = (params.providerOptions as { openrouter?: OpenRouterDecisionProviderOptions } | undefined)
+    ?.openrouter;
+  const apiKey = resolveDecisionApiKey(
+    'AI_OPENROUTER_API_KEY',
+    openrouterOpts?.apiKey,
+    SysEnv.AI_OPENROUTER_API_KEY,
+    process.env.AI_OPENROUTER_API_KEY,
+  );
+  const url = openrouterOpts?.baseUrl ?? DEFAULT_OPENROUTER_URL;
+  const modelId = params.model.slice('openrouter:'.length);
+  if (!Object.hasOwn(OPENROUTER_DECISION_PROVIDER_ONLY, params.model)) {
+    throw Oops.Panic.Invariant(`No upstream is declared for OpenRouter decision model "${params.model}"`);
+  }
+  const upstreams = OPENROUTER_DECISION_PROVIDER_ONLY[params.model as OpenRouterDecisionModelKey];
+
+  let state: unknown;
+  if (isDecisionInputPartArray(params.input)) {
+    // In a `state` array OpenRouter takes text as a bare string, not as a `{ type: 'text' }` object.
+    state = params.input.map((part) => {
+      if (part.type === 'text') return part.text;
+      if ('fileUri' in part) {
+        throw Oops.Panic.Invariant('OpenRouter Decisions API does not support fileUri parts; use D.image()');
+      }
+      return { type: 'image_url', image_url: { url: toDataUrl(part.data, part.mediaType) } };
+    });
+  } else {
+    state = params.input;
+  }
+
+  const wireQuestions: Record<string, unknown> = {};
+  for (const [key, q] of Object.entries(params.questions)) {
+    if (q.type === 'noul') {
+      wireQuestions[key] = {
+        type: 'noul',
+        instructions: q.instructions,
+        ...(q.criteria ? { criteria: { true: q.criteria.yes ?? null, false: q.criteria.no ?? null } } : {}),
+      };
+    } else if (q.type === 'choice') {
+      const wireCriteria: Record<string, string | null> = {};
+      for (const [choiceKey, val] of Object.entries(q.criteria)) {
+        // Rich criteria are flattened: the OpenAI backend behind this route rejects nested objects.
+        wireCriteria[choiceKey] = val === null || val === undefined ? null : compileChoiceCriterionString(val);
+      }
+      wireQuestions[key] = { type: 'choice', instructions: q.instructions, criteria: wireCriteria };
+    } else if (q.type === 'score') {
+      wireQuestions[key] = { type: 'score', instructions: q.instructions, criteria: [...q.criteria] };
+    } else {
+      throw Oops.Panic.Invariant(`OpenRouter Decisions API does not support question type "${q.type}"`);
+    }
+  }
+
+  // Data policy, with no switch for the caller:
+  // - `only` pins the upstream, so a second host added by OpenRouter later is not used without a code change.
+  // - `zdr: true` routes only to endpoints on OpenRouter's zero-data-retention list.
+  // - `data_collection: 'deny'` excludes providers that may train on the request.
+  // Zero data retention does not always mean "nothing is kept". `/api/v1/endpoints/zdr` lists
+  // `openai/gpt-6-luna-decisions` (tag `openai`) with `safety_retention: true`, so that upstream may still retain some
+  // content for abuse and safety monitoring; `google/gemini-decision-2` (tag `google-vertex/global`) is listed with
+  // `safety_retention: false`.
+  const wireBody = applyOpenRouterDeny({
+    model: modelId,
+    state,
+    questions: wireQuestions,
+    provider: { only: [...upstreams], zdr: true },
+  });
+
+  const body = await postDecisionRequest(
+    'openrouter',
+    params.model,
+    url,
+    { Authorization: `Bearer ${apiKey}` },
+    wireBody,
+    signal,
+  );
+  const raw = decodeDecisionResponse('openrouter', OpenRouterWireResponseSchema, body);
+
+  const answers = decodeExactOwnRecord(
+    'openrouter',
+    raw.answers,
+    Object.keys(params.questions),
+    z.unknown(),
+    'answers',
+  );
+
+  return {
+    answers: Object.fromEntries(
+      Object.entries(params.questions).map(([key, q]) => {
+        const answer = answers.get(key);
+        if (!declaresRefusal(answer)) return [key, decodeNamedAnswer('openrouter', key, q, answer)];
+        const { reason } = decodeDecisionResponse('openrouter', refusalAnswerSchema, answer, 'answers', key);
+        return [key, toRefusalAnswer(params, key, reason)];
+      }),
+    ) as DecideAnswers<Q, M>,
+    usage: buildReportedUsage(raw.usage),
+    model: raw.model,
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -939,7 +1110,7 @@ function normalizeProviderAnswer(
 export async function executeDecide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const questionKeys = Object.keys(params.questions);
   if (questionKeys.length === 0) {
     throw Oops.Panic.Invariant('LLM.decide requires at least one question in `questions`');
@@ -953,5 +1124,7 @@ export async function executeDecide<const M extends DecisionModelKey, const Q ex
       return executeGoogleDecide(params, signal);
     case 'openai':
       return executeOpenAIDecide(params, signal);
+    case 'openrouter':
+      return executeOpenRouterDecide(params, signal);
   }
 }
