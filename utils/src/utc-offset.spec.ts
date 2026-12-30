@@ -117,6 +117,21 @@ describe('isFixedOffsetZone', () => {
     'GMT+',
     'Etc/Etc/UTC',
     'Etc/EST',
+    'Etc/GMT00',
+    'GMT+00',
+    'xUTC',
+    'UTCx',
+    'Etc/GMT+1x',
+    'xEtc/GMT+1',
+    'Etc/',
+    'GMT-',
+    'Etc/GMT+',
+    'Etc/GMT-',
+    'Etc/GMT1',
+    'Etc/GMT14',
+    'EtcUTC',
+    'EtcGMT',
+    'Etc/GMT-01',
   ])('%p is not', (zone) => {
     expect(isFixedOffsetZone(zone)).toBe(false);
   });
