@@ -18,8 +18,10 @@ import { applyOpenRouterDeny } from '@app/utils/openrouter-deny';
 
 import { getTypeSafeApiKey } from '../../typesafe/api-key';
 import { getCostFromUsage } from '../utils/cost-calculator';
-import { DECISION_PART_BRAND } from './d';
 import { createDecisionSafetyBlockError, DecideHttpError, resolveDecisionProvider } from './decide.errors';
+import { DECISION_PART_BRAND } from './decide.types';
+
+import { z } from 'zod';
 
 import type { TokenUsage } from '../clients/llm.class';
 import type {
@@ -41,6 +43,7 @@ import type {
   NoulAnswer,
   NoulQuestion,
   OpenAIDecisionProviderOptions,
+  OpenRouterDecisionModelKey,
   OpenRouterDecisionProviderOptions,
   RefusalAnswer,
   ScoreAnswer,
@@ -69,38 +72,8 @@ export function setDecideFetcherForTest(fetcher: DecideFetcher | null): void {
 // Shared Normalization & Compilation Helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-const ALLOWED_TEXT_PART_KEYS = new Set(['type', 'text', 'providerOptions']);
-const ALLOWED_FILE_PART_KEYS = new Set([
-  'type',
-  'mediaType',
-  'data',
-  'filename',
-  'fileUri',
-  'key',
-  'resolution',
-  'providerOptions',
-]);
-
 function isSingleDecisionInputPart(item: unknown): boolean {
-  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-    return false;
-  }
-  if ((item as Record<symbol, unknown>)[DECISION_PART_BRAND] === true) {
-    return true;
-  }
-  const record = item as Record<string, unknown>;
-  const keys = Object.keys(record);
-  if (record.type === 'text') {
-    return typeof record.text === 'string' && keys.every((k) => ALLOWED_TEXT_PART_KEYS.has(k));
-  }
-  if (record.type === 'file') {
-    return (
-      typeof record.mediaType === 'string' &&
-      (('data' in record && record.data !== undefined) || typeof record.fileUri === 'string') &&
-      keys.every((k) => ALLOWED_FILE_PART_KEYS.has(k))
-    );
-  }
-  return false;
+  return typeof item === 'object' && item !== null && (item as Record<symbol, unknown>)[DECISION_PART_BRAND] === true;
 }
 
 export function isDecisionInputPartArray<M extends DecisionModelKey>(
@@ -324,14 +297,40 @@ function toRefusalAnswer(
   return { type: 'refusal', ...(reason ? { reason } : {}) };
 }
 
-async function postDecisionRequest<TResponse>(
+function resolveDecisionApiKey(
+  envVarName: string,
+  explicitKey: string | undefined,
+  sysEnvValue: string | undefined,
+  processEnvValue: string | undefined,
+): string {
+  for (const candidate of [explicitKey, sysEnvValue, processEnvValue]) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  throw Oops.Panic.Config(`${envVarName} is not configured`);
+}
+
+/** Decodes a provider's 2xx body once, at the boundary; nothing downstream reads an unchecked response. */
+function decodeDecisionResponse<T>(provider: DecisionProvider, schema: z.ZodType<T>, body: unknown): T {
+  const parsed = schema.safeParse(body);
+  if (parsed.success) return parsed.data;
+  const issues = parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ');
+  throw Oops.Panic.ExternalService(provider, `Malformed Decision API response: ${issues}`, { cause: parsed.error });
+}
+
+const modelNameSchema = z.string().min(1).optional();
+const tokenCountSchema = z.number().min(0).optional();
+const answerSchema = z.record(z.string(), z.unknown());
+const answersByNameSchema = z.record(z.string(), answerSchema).optional();
+
+async function postDecisionRequest(
   provider: DecisionProvider,
   modelKey: DecisionModelKey,
   url: string,
   headers: Record<string, string>,
   body: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<TResponse> {
+): Promise<unknown> {
   const fetcher = testFetcher ?? ApiFetcher.fetch;
   const response = await fetcher(url, {
     method: 'POST',
@@ -365,20 +364,18 @@ async function postDecisionRequest<TResponse>(
     );
   }
 
-  return (await response.json()) as TResponse;
+  return response.json();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. TypeSafe Jev Adapter (`/v1/systemone`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface TypeSafeWireResponse {
-  model?: string;
-  answers?: Record<string, Record<string, unknown>>;
-  usage?: {
-    input_tokens?: number;
-  };
-}
+const TypeSafeWireResponseSchema = z.object({
+  model: modelNameSchema,
+  answers: answersByNameSchema,
+  usage: z.object({ input_tokens: tokenCountSchema }).optional(),
+});
 
 async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
@@ -481,7 +478,11 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
     questions: wireQuestions,
   };
 
-  const raw = await postDecisionRequest<TypeSafeWireResponse>('typesafe', params.model, url, headers, wireBody, signal);
+  const raw = decodeDecisionResponse(
+    'typesafe',
+    TypeSafeWireResponseSchema,
+    await postDecisionRequest('typesafe', params.model, url, headers, wireBody, signal),
+  );
 
   const rawAnswers = raw.answers ?? {};
   const normalizedAnswers: Record<string, DecisionAnswer> = {};
@@ -507,46 +508,43 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
 // 2. Google Gemini Decision 1 Adapter (`/v1beta/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface GoogleWireResponse {
-  model?: string;
-  answers?: Record<string, Record<string, unknown>>;
-  promptFeedback?: {
-    blockReason?: string;
-    blockReasonMessage?: string;
-  };
-  block_reason?: string;
-  usage_metadata?: {
-    prompt_token_count?: number;
-    cached_content_token_count?: number;
-    total_token_count?: number;
-  };
-  usage?: {
-    input_tokens?: number;
-    total_input_tokens?: number;
-    total_tokens?: number;
-    cached_tokens?: number;
-    total_cached_tokens?: number;
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-  };
-}
-
-function resolveGoogleDecisionApiKey(explicitKey?: string): string {
-  const candidates = [explicitKey, SysEnv.AI_GOOGLE_API_KEY, process.env.AI_GOOGLE_API_KEY];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
-  }
-  throw Oops.Panic.Config('AI_GOOGLE_API_KEY is not configured');
-}
+const GoogleWireResponseSchema = z.object({
+  model: modelNameSchema,
+  answers: answersByNameSchema,
+  promptFeedback: z
+    .object({ blockReason: z.string().optional(), blockReasonMessage: z.string().optional() })
+    .optional(),
+  block_reason: z.string().optional(),
+  usage_metadata: z
+    .object({
+      prompt_token_count: tokenCountSchema,
+      cached_content_token_count: tokenCountSchema,
+      total_token_count: tokenCountSchema,
+    })
+    .optional(),
+  usage: z
+    .object({
+      input_tokens: tokenCountSchema,
+      total_input_tokens: tokenCountSchema,
+      total_tokens: tokenCountSchema,
+      cached_tokens: tokenCountSchema,
+      total_cached_tokens: tokenCountSchema,
+      input_tokens_details: z.object({ cached_tokens: tokenCountSchema }).optional(),
+    })
+    .optional(),
+});
 
 async function executeGoogleDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
 ): Promise<DecideResult<Q, M>> {
   const googleOpts = (params.providerOptions as { google?: GoogleDecisionProviderOptions } | undefined)?.google;
-  const apiKey = resolveGoogleDecisionApiKey(googleOpts?.apiKey);
+  const apiKey = resolveDecisionApiKey(
+    'AI_GOOGLE_API_KEY',
+    googleOpts?.apiKey,
+    SysEnv.AI_GOOGLE_API_KEY,
+    process.env.AI_GOOGLE_API_KEY,
+  );
   const url = googleOpts?.baseUrl ?? DEFAULT_GOOGLE_URL;
   const modelId = params.model.slice('google:'.length);
 
@@ -587,7 +585,7 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     }
   }
 
-  const raw = await postDecisionRequest<GoogleWireResponse>(
+  const body = await postDecisionRequest(
     'google',
     params.model,
     url,
@@ -599,6 +597,8 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     },
     signal,
   );
+
+  const raw = decodeDecisionResponse('google', GoogleWireResponseSchema, body);
 
   const blockReason = raw.promptFeedback?.blockReason ?? raw.block_reason;
   if (blockReason) {
@@ -640,47 +640,30 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
 // 3. OpenAI Decisions API Adapter (`/v1/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface OpenAIWireAnswer {
-  type: 'predicate' | 'noul' | 'choice' | 'score' | 'refusal';
-  name: string;
-  probability?: number;
-  noul?: number;
-  choice?: string;
-  probabilities?: unknown;
-  score?: number;
-  confidence?: number;
-  reason?: string;
-  message?: string;
-}
-
-interface OpenAIWireResponse {
-  id?: string;
-  model?: string;
-  answers?: OpenAIWireAnswer[];
-  decisions?: OpenAIWireAnswer[];
-  usage?: {
-    input_tokens?: number;
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-  };
-}
-
-function resolveOpenAIDecisionApiKey(explicitKey?: string): string {
-  const candidates = [explicitKey, SysEnv.AI_OPENAI_API_KEY, process.env.AI_OPENAI_API_KEY];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
-  }
-  throw Oops.Panic.Config('AI_OPENAI_API_KEY is not configured');
-}
+const OpenAIWireResponseSchema = z.object({
+  id: z.string().optional(),
+  model: modelNameSchema,
+  answers: z.array(answerSchema).optional(),
+  decisions: z.array(answerSchema).optional(),
+  usage: z
+    .object({
+      input_tokens: tokenCountSchema,
+      input_tokens_details: z.object({ cached_tokens: tokenCountSchema }).optional(),
+    })
+    .optional(),
+});
 
 async function executeOpenAIDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
 ): Promise<DecideResult<Q, M>> {
   const openaiOpts = (params.providerOptions as { openai?: OpenAIDecisionProviderOptions } | undefined)?.openai;
-  const apiKey = resolveOpenAIDecisionApiKey(openaiOpts?.apiKey);
+  const apiKey = resolveDecisionApiKey(
+    'AI_OPENAI_API_KEY',
+    openaiOpts?.apiKey,
+    SysEnv.AI_OPENAI_API_KEY,
+    process.env.AI_OPENAI_API_KEY,
+  );
   const url = openaiOpts?.baseUrl ?? DEFAULT_OPENAI_URL;
   const modelId = params.model.slice('openai:'.length);
 
@@ -740,7 +723,7 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
     }
   }
 
-  const raw = await postDecisionRequest<OpenAIWireResponse>(
+  const body = await postDecisionRequest(
     'openai',
     params.model,
     url,
@@ -753,8 +736,10 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
     signal,
   );
 
+  const raw = decodeDecisionResponse('openai', OpenAIWireResponseSchema, body);
+
   const answerItems = raw.answers ?? raw.decisions ?? [];
-  const answerByName = new Map<string, OpenAIWireAnswer>();
+  const answerByName = new Map<string, Record<string, unknown>>();
   for (const item of answerItems) {
     if (typeof item.name === 'string') {
       answerByName.set(item.name, item);
@@ -771,7 +756,7 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
       normalizedAnswers[name] = toRefusalAnswer(params, name, rawAns.reason, rawAns.message);
       continue;
     }
-    normalizedAnswers[name] = normalizeProviderAnswer('openai', name, q, rawAns as unknown as Record<string, unknown>);
+    normalizedAnswers[name] = normalizeProviderAnswer('openai', name, q, rawAns);
   }
 
   const inputTokens = raw.usage?.input_tokens ?? 0;
@@ -788,40 +773,39 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
 // 4. OpenRouter Decisions Adapter (`/api/v1/decisions`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-interface OpenRouterWireResponse {
-  model?: string;
-  answers?: Record<string, Record<string, unknown>>;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-    cost?: number;
-  };
-}
+const OpenRouterWireResponseSchema = z.object({
+  model: modelNameSchema,
+  answers: answersByNameSchema,
+  usage: z
+    .object({
+      input_tokens: tokenCountSchema,
+      output_tokens: tokenCountSchema,
+      input_tokens_details: z.object({ cached_tokens: tokenCountSchema }).optional(),
+      // An unusable cost is left out of the usage; it is not a reason to lose the answers.
+      cost: z.unknown().optional(),
+    })
+    .optional(),
+});
 
-function resolveOpenRouterDecisionApiKey(explicitKey?: string): string {
-  const candidates = [explicitKey, SysEnv.AI_OPENROUTER_API_KEY, process.env.AI_OPENROUTER_API_KEY];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
-  }
-  throw Oops.Panic.Config('AI_OPENROUTER_API_KEY is not configured');
-}
+/** The one upstream each OpenRouter decision model may be served by. A new model key has to declare its own. */
+const OPENROUTER_DECISION_PROVIDER_ONLY: Readonly<Record<OpenRouterDecisionModelKey, readonly [string, ...string[]]>> =
+  {
+    'openrouter:google/gemini-decision-2': ['google-vertex'],
+    'openrouter:openai/gpt-6-luna-decisions': ['openai'],
+  };
 
 /** Only the cost OpenRouter reports is used; there is no local price for these models, so nothing is estimated. */
-function buildReportedUsage(usage: OpenRouterWireResponse['usage']): TokenUsage {
-  const inputTokens = Math.max(0, usage?.input_tokens ?? 0);
-  const outputTokens = Math.max(0, usage?.output_tokens ?? 0);
-  const cacheReadTokens = Math.min(Math.max(0, usage?.input_tokens_details?.cached_tokens ?? 0), inputTokens);
+function buildReportedUsage(usage: z.infer<typeof OpenRouterWireResponseSchema>['usage']): TokenUsage {
+  const inputTokens = usage?.input_tokens ?? 0;
+  const outputTokens = usage?.output_tokens ?? 0;
+  const cacheReadTokens = Math.min(usage?.input_tokens_details?.cached_tokens ?? 0, inputTokens);
   const cost = usage?.cost;
   return {
     inputTokens,
     outputTokens,
     totalTokens: inputTokens + outputTokens,
     inputTokenDetails: {
-      noCacheTokens: Math.max(0, inputTokens - cacheReadTokens),
+      noCacheTokens: inputTokens - cacheReadTokens,
       cacheReadTokens,
       cacheWriteTokens: 0,
     },
@@ -835,9 +819,18 @@ async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends Dec
 ): Promise<DecideResult<Q, M>> {
   const openrouterOpts = (params.providerOptions as { openrouter?: OpenRouterDecisionProviderOptions } | undefined)
     ?.openrouter;
-  const apiKey = resolveOpenRouterDecisionApiKey(openrouterOpts?.apiKey);
+  const apiKey = resolveDecisionApiKey(
+    'AI_OPENROUTER_API_KEY',
+    openrouterOpts?.apiKey,
+    SysEnv.AI_OPENROUTER_API_KEY,
+    process.env.AI_OPENROUTER_API_KEY,
+  );
   const url = openrouterOpts?.baseUrl ?? DEFAULT_OPENROUTER_URL;
   const modelId = params.model.slice('openrouter:'.length);
+  if (!Object.hasOwn(OPENROUTER_DECISION_PROVIDER_ONLY, params.model)) {
+    throw Oops.Panic.Invariant(`No upstream is declared for OpenRouter decision model "${params.model}"`);
+  }
+  const upstreams = OPENROUTER_DECISION_PROVIDER_ONLY[params.model as OpenRouterDecisionModelKey];
 
   let state: unknown;
   if (isDecisionInputPartArray(params.input)) {
@@ -876,18 +869,21 @@ async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends Dec
   }
 
   // Data policy, with no switch for the caller:
+  // - `only` pins the upstream, so a second host added by OpenRouter later is not used without a code change.
   // - `zdr: true` routes only to endpoints on OpenRouter's zero-data-retention list.
   // - `data_collection: 'deny'` excludes providers that may train on the request.
-  // This is not "nothing is kept": `/api/v1/endpoints/zdr` lists `openai/gpt-6-luna-decisions` (tag `openai`) with
-  // `safety_retention: true`, so the upstream may still retain some content for abuse and safety monitoring.
+  // Zero data retention does not always mean "nothing is kept". `/api/v1/endpoints/zdr` lists
+  // `openai/gpt-6-luna-decisions` (tag `openai`) with `safety_retention: true`, so that upstream may still retain some
+  // content for abuse and safety monitoring; `google/gemini-decision-2` (tag `google-vertex/global`) is listed with
+  // `safety_retention: false`.
   const wireBody = applyOpenRouterDeny({
     model: modelId,
     state,
     questions: wireQuestions,
-    provider: { zdr: true },
+    provider: { only: [...upstreams], zdr: true },
   });
 
-  const raw = await postDecisionRequest<OpenRouterWireResponse>(
+  const body = await postDecisionRequest(
     'openrouter',
     params.model,
     url,
@@ -895,6 +891,7 @@ async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends Dec
     wireBody,
     signal,
   );
+  const raw = decodeDecisionResponse('openrouter', OpenRouterWireResponseSchema, body);
 
   const rawAnswers = raw.answers ?? {};
   const normalizedAnswers: Record<string, DecisionAnswer> = {};
@@ -924,12 +921,42 @@ async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends Dec
 // Unified Answer Normalizer
 // ═══════════════════════════════════════════════════════════════════════════
 
+/** The `type` values a provider may put on the answer to each question type (OpenAI calls `noul` a `predicate`). */
+const ANSWER_TYPES: Readonly<Record<DecisionQuestionFor<DecisionModelKey>['type'], readonly string[]>> = {
+  noul: ['noul', 'predicate'],
+  choice: ['choice'],
+  score: ['score'],
+  box: ['box'],
+};
+
+function requireWithin(provider: DecisionProvider, questionKey: string, what: string, value: number, max = 1): number {
+  if (value < 0 || value > max) {
+    throw Oops.Panic.ExternalService(
+      provider,
+      `Out-of-range ${what} for question "${questionKey}": ${value} is not in [0, ${max}]`,
+    );
+  }
+  return value;
+}
+
 function normalizeProviderAnswer(
   provider: DecisionProvider,
   questionKey: string,
   question: DecisionQuestionFor<DecisionModelKey>,
   rawAns: Record<string, unknown>,
 ): DecisionAnswer {
+  // OpenRouter always sends `type`; where another provider sends one it has to match the question too.
+  const answerType = rawAns.type;
+  if (
+    (answerType !== undefined || provider === 'openrouter') &&
+    !(typeof answerType === 'string' && ANSWER_TYPES[question.type].includes(answerType))
+  ) {
+    throw Oops.Panic.ExternalService(
+      provider,
+      `Answer type ${JSON.stringify(answerType)} does not match ${question.type} question "${questionKey}"`,
+    );
+  }
+
   if (question.type === 'noul') {
     const probability =
       typeof rawAns.probability === 'number' && Number.isFinite(rawAns.probability)
@@ -945,7 +972,7 @@ function normalizeProviderAnswer(
     }
     const answer: NoulAnswer = {
       type: 'noul',
-      probability,
+      probability: requireWithin(provider, questionKey, 'noul probability', probability),
     };
     return answer;
   }
@@ -1010,7 +1037,7 @@ function normalizeProviderAnswer(
           `Malformed choice answer for question "${questionKey}": missing finite probability for option "${optionKey}"`,
         );
       }
-      probsRecord[optionKey] = p;
+      probsRecord[optionKey] = requireWithin(provider, questionKey, `probability of "${optionKey}"`, p);
     }
 
     if (typeof probsRecord[choiceKey] !== 'number' || !Number.isFinite(probsRecord[choiceKey])) {
@@ -1036,7 +1063,9 @@ function normalizeProviderAnswer(
       rawAns.probabilities,
       question.criteria.length,
     );
-    return computeScoreAnswer(rawAns.score, probabilities);
+    for (const p of probabilities) requireWithin(provider, questionKey, 'score probability', p);
+    const score = requireWithin(provider, questionKey, 'score', rawAns.score, question.criteria.length - 1);
+    return computeScoreAnswer(score, probabilities);
   }
 
   if (typeof rawAns.confidence !== 'number' || !Number.isFinite(rawAns.confidence)) {
@@ -1063,6 +1092,13 @@ function normalizeProviderAnswer(
         provider,
         `Malformed box coordinates for question "${questionKey}": expected finite top/bottom/left/right numbers`,
       );
+    }
+  }
+
+  requireWithin(provider, questionKey, 'box confidence', rawAns.confidence);
+  if (rawBox) {
+    for (const edge of [rawBox.top, rawBox.bottom, rawBox.left, rawBox.right]) {
+      requireWithin(provider, questionKey, 'box coordinate', edge);
     }
   }
 

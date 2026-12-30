@@ -18,7 +18,8 @@ import type { DataContent, FilePart, TextPart } from '@ai-sdk/provider-utils';
 export type TypeSafeDecisionModelKey = 'typesafe:jev-1.16.0' | 'typesafe:jev-1.14.0' | 'typesafe:jev-latest';
 export type GoogleDecisionModelKey = 'google:gemini-decision-1';
 export type OpenAIDecisionModelKey = 'openai:gpt-6-luna';
-export type OpenRouterDecisionModelKey = 'openrouter:openai/gpt-6-luna-decisions';
+export type OpenRouterDecisionModelKey =
+  'openrouter:google/gemini-decision-2' | 'openrouter:openai/gpt-6-luna-decisions';
 
 /**
  * Closed-set System-1 Decision Model identifiers.
@@ -54,9 +55,15 @@ export type AllowedMediaType<M extends DecisionModelKey> = M extends `google:${s
 export type GoogleMediaResolution = 'low' | 'medium' | 'high';
 
 /**
- * Standard text part reusing AI SDK `TextPart`.
+ * Marks a part built by `D.*`. It is the only thing that makes an input array multimodal: an array of plain objects is
+ * the caller's JSON and is sent as it is, whatever its fields look like.
  */
-export type DecisionTextPart = Pick<TextPart, 'type' | 'text'>;
+export const DECISION_PART_BRAND: unique symbol = Symbol.for('@danielwii/libs/decide.part');
+
+/**
+ * Standard text part reusing AI SDK `TextPart`. Build it with `D.text`.
+ */
+export type DecisionTextPart = Pick<TextPart, 'type' | 'text'> & { readonly [DECISION_PART_BRAND]: true };
 
 /**
  * Standard inline file part reusing AI SDK `FilePart` (`DataContent` + `mediaType`).
@@ -65,6 +72,7 @@ export type DecisionInlineFilePart<M extends DecisionModelKey = DecisionModelKey
   Pick<FilePart, 'type' | 'data' | 'mediaType'>,
   'data' | 'mediaType'
 > & {
+  readonly [DECISION_PART_BRAND]: true;
   readonly type: 'file';
   readonly data: DataContent;
   readonly mediaType: AllowedMediaType<M>;
@@ -84,6 +92,7 @@ export type DecisionInlineFilePart<M extends DecisionModelKey = DecisionModelKey
  * Uses `data: URL` from AI SDK `FilePart` so `typesafe:*`, `openai:*` and `openrouter:*` reject it at compile time.
  */
 export type DecisionUriFilePart = Omit<Pick<FilePart, 'type' | 'data' | 'mediaType'>, 'data' | 'mediaType'> & {
+  readonly [DECISION_PART_BRAND]: true;
   readonly type: 'file';
   readonly data: URL;
   readonly fileUri: string;

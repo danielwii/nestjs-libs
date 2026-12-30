@@ -9,6 +9,8 @@
 
 import { Oops } from '@app/nest/exceptions/oops';
 
+import { DECISION_PART_BRAND } from './decide.types';
+
 import type {
   AbstentionBand,
   AbstentionThresholds,
@@ -34,6 +36,8 @@ import type {
   VideoMediaType,
 } from './decide.types';
 import type { DataContent } from '@ai-sdk/provider-utils';
+
+export { DECISION_PART_BRAND };
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. Question Builders
@@ -73,21 +77,9 @@ function box(instructions: string): BoxQuestion {
 // 2. Multimodal Input Builders (AI SDK `TextPart` / `FilePart` Compatible)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/**
- * Non-enumerable brand symbol attached to parts constructed via `D.text`, `D.image`,
- * `D.pdf`, `D.audio`, `D.video`, and `D.fileUri` so `isDecisionInputPartArray`
- * unambiguously distinguishes multimodal parts from domain JSON arrays.
- */
-export const DECISION_PART_BRAND: unique symbol = Symbol.for('@danielwii/libs/decide.part');
-
-function brandDecisionPart<T extends object>(part: T): T {
-  Object.defineProperty(part, DECISION_PART_BRAND, {
-    value: true,
-    enumerable: false,
-    configurable: false,
-    writable: false,
-  });
-  return part;
+/** Enumerable, so a spread copy (`{ ...D.image(x), key }`) is still a part, as its type says. JSON ignores it. */
+function brandDecisionPart<const T extends object>(part: T) {
+  return Object.assign(part, { [DECISION_PART_BRAND]: true as const });
 }
 
 function text(value: string): DecisionTextPart {
