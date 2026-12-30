@@ -39,15 +39,31 @@ describe('parseUtcOffsetMinutes', () => {
 
 const ZERO_OFFSET_NAMES = ['UTC', 'GMT', 'GMT0', 'GMT+0', 'GMT-0', 'UCT', 'Universal', 'Zulu', 'Greenwich'];
 
-/** The offsets a zone has had, from Temporal: the answer that does not come from the code under test. */
-function offsetsSince1800(zone: string): string[] {
-  const offsets = new Set<string>();
-  for (let year = 1800; year <= 2100; year++) {
-    for (const month of ['01', '04', '07', '10']) {
-      offsets.add(Temporal.Instant.from(`${year}-${month}-15T12:00:00Z`).toZonedDateTimeISO(zone).offset);
-    }
-  }
-  return [...offsets];
+/** The whole contract, written out from the IANA names rather than from the pattern. */
+const FIXED_OFFSET_NAMES = [
+  ...ZERO_OFFSET_NAMES,
+  ...ZERO_OFFSET_NAMES.map((name) => `Etc/${name}`),
+  ...Array.from({ length: 12 }, (_, index) => `Etc/GMT+${index + 1}`),
+  ...Array.from({ length: 14 }, (_, index) => `Etc/GMT-${index + 1}`),
+];
+
+/** Strings next to a name, where a loosened pattern lets something in: one character off, or a part repeated. */
+function nearMisses(name: string): string[] {
+  const alphabet = [...new Set(`${FIXED_OFFSET_NAMES.join('')}0123456789x. `)];
+  const oneCharacterOff = Array.from({ length: name.length + 1 }, (_, at) => [
+    name.slice(0, at) + name.slice(at + 1),
+    ...alphabet.flatMap((char) => [
+      name.slice(0, at) + char + name.slice(at),
+      name.slice(0, at) + char + name.slice(at + 1),
+    ]),
+  ]).flat();
+  return [...oneCharacterOff, name + name, name + name.slice(-2), `Etc/${name}`];
+}
+
+/** Whether Temporal reports an offset transition in 1800–2100: the answer that does not come from the code under test. */
+function changesOffset(zone: string): boolean {
+  const next = Temporal.Instant.from('1800-01-01T00:00:00Z').toZonedDateTimeISO(zone).getTimeZoneTransition('next');
+  return next !== null && next.year <= 2100;
 }
 
 function temporalAccepts(zone: string): boolean {
@@ -64,11 +80,12 @@ describe('isFixedOffsetZone', () => {
     '%s is a zero-offset zone',
     (zone) => {
       expect(isFixedOffsetZone(zone)).toBe(true);
-      expect(offsetsSince1800(zone)).toEqual(['+00:00']);
+      expect(Temporal.Instant.fromEpochMilliseconds(0).toZonedDateTimeISO(zone).offset).toBe('+00:00');
+      expect(changesOffset(zone)).toBe(false);
     },
   );
 
-  it('accepts exactly the signed Etc/GMT names Temporal accepts, each with one offset', () => {
+  it('accepts exactly the signed Etc/GMT names Temporal accepts, none of which changes offset', () => {
     const candidates = ['+', '-'].flatMap((sign) =>
       Array.from({ length: 100 }, (_, hours) => [`Etc/GMT${sign}${hours}`, `Etc/GMT${sign}0${hours}`]).flat(),
     );
@@ -77,7 +94,17 @@ describe('isFixedOffsetZone', () => {
     // Etc/GMT+0 and -0, +1..+12, -1..-14
     expect(valid).toHaveLength(28);
     expect(candidates.filter(isFixedOffsetZone)).toEqual(valid);
-    for (const zone of valid) expect(offsetsSince1800(zone)).toHaveLength(1);
+    expect(valid.filter(changesOffset)).toEqual([]);
+  });
+
+  it('accepts no near miss of a fixed-offset name', () => {
+    const known = new Set(FIXED_OFFSET_NAMES.map((name) => name.toLowerCase()));
+    const wronglyAccepted = FIXED_OFFSET_NAMES.flatMap(nearMisses).filter(
+      (text) => isFixedOffsetZone(text) && !known.has(text.trim().toLowerCase()),
+    );
+
+    expect(known.size).toBe(44);
+    expect([...new Set(wronglyAccepted)]).toEqual([]);
   });
 
   it.each(['etc/gmt+0', 'etc/gmt-14', 'zulu', 'ETC/UNIVERSAL', ' UTC ', '\tEtc/GMT+8\n'])(
@@ -92,10 +119,7 @@ describe('isFixedOffsetZone', () => {
     null,
     '',
     ' ',
-    // names with daylight saving, or whose offset has changed
-    'EST',
-    'MST',
-    'HST',
+    // names with daylight saving
     'EST5EDT',
     'CST6CDT',
     'MST7MDT',
@@ -131,12 +155,23 @@ describe('isFixedOffsetZone', () => {
     'Etc/GMT+1x',
     'xEtc/GMT+1',
     'Etc/',
+    // incomplete or repeated parts
+    'GMT+',
+    'GMT-',
+    'Etc/GMT+',
+    'Etc/GMT-',
+    'Etc/GMT1',
+    'Etc/GMT14',
+    'EtcUTC',
+    'EtcGMT',
+    'Etc/Etc/UTC',
   ])('%p is not', (zone) => {
     expect(isFixedOffsetZone(zone)).toBe(false);
   });
 
-  it.each(['MST', 'HST', 'EST'])('%s is left out because its offset has not been constant', (zone) => {
-    expect(offsetsSince1800(zone).length).toBeGreaterThan(1);
+  it.each(['EST', 'MST', 'HST'])('%s is not a fixed-offset zone: its offset has changed', (zone) => {
+    expect(isFixedOffsetZone(zone)).toBe(false);
+    expect(changesOffset(zone)).toBe(true);
   });
 
   it('shares only GMT+0 and GMT-0 with the spelled offsets, where both mean zero', () => {

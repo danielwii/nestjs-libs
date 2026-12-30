@@ -4,7 +4,7 @@
 
 `isFixedOffsetZone` (`@app/utils/utc-offset`) now matches exactly the names whose offset never changes.
 
-- **Now `true`:** the other zero-offset names, with and without `Etc/`: `GMT0`, `GMT+0`, `GMT-0`, `UCT`, `Universal`, `Zulu`, `Greenwich` (`UTC`, `GMT`, `Etc/UTC`, `Etc/GMT` already matched).
+- **Now `true`:** 12 zero-offset names: `GMT0`, `GMT+0`, `GMT-0`, `UCT`, `Universal`, `Zulu`, `Greenwich`, `Etc/GMT0`, `Etc/UCT`, `Etc/Universal`, `Etc/Zulu` and `Etc/Greenwich`. `UTC`, `GMT`, `Etc/UTC`, `Etc/GMT`, `Etc/GMT+0` and `Etc/GMT-0` already matched.
 - **Now `false`:** names outside IANA that used to match, such as `Etc/GMT+13`, `Etc/GMT-15` and `Etc/GMT+08`. `Temporal` rejects them as time zones.
 - **Unchanged:** `EST`, `MST` and `HST` stay `false`; in current tzdata they are links to places whose offsets have changed.
 
