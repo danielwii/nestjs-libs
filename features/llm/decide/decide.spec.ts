@@ -1356,14 +1356,15 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
 
     it.each([
-      ['a box question', { questions: { ok: D.box('find') } }, '0x0403GN08'],
-      ['a fileUri part', { input: [D.fileUri('gs://b/a.png', { mediaType: 'image/png' })] }, '0x0403GN08'],
-    ])('refuses %s before calling out', async (_name, override, code) => {
+      ['a box question', { questions: { ok: D.box('find') } }, 'does not support question type "box"'],
+      ['a fileUri part', { input: [D.fileUri('gs://b/a.png', { mediaType: 'image/png' })] }, 'fileUri parts'],
+    ])('refuses %s before calling out', async (_name, override, detail) => {
       const calls = answerWith({ answers: okAnswer });
 
       const error = (await LLM.safeDecide({ ...ask, ...override } as never))._unsafeUnwrapErr();
 
-      expect(error.getCombinedCode()).toBe(code);
+      expect(error.getCombinedCode()).toBe('0x0403GN08');
+      expect(error.internalDetails).toContain(detail);
       expect(calls).toEqual([]);
     });
 
