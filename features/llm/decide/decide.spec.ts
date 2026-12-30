@@ -1162,9 +1162,9 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     function respondWith(body: unknown, status = 200) {
       const calls: Array<{ url: string; headers: unknown; body: unknown }> = [];
       setDecideFetcherForTest(async (input, init) => {
+        calls.push({ url: String(input), headers: init?.headers, body: JSON.parse(String(init?.body)) });
         const rejected = rejection(init);
         if (rejected) return Response.json({ error: rejected }, { status: rejected.status });
-        calls.push({ url: String(input), headers: init?.headers, body: JSON.parse(String(init?.body)) });
         return Response.json(body, { status });
       });
       return calls;
@@ -1471,32 +1471,40 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     const scoreAnswer = { type: 'score', score: 0.5, probabilities: [0.5, 0.5] };
 
     it.each([
-      ['an answer of another type', response({ ok: { type: 'choice', noul: 0.9 } }), {}],
-      ['an answer without a type', response({ ok: { noul: 0.9 } }), {}],
-      ['a probability above 1', response({ ok: { type: 'noul', noul: 2 } }), {}],
-      ['a probability below 0', response({ ok: { type: 'noul', noul: -0.1 } }), {}],
+      ['an answer of another type', response({ ok: { type: 'choice', noul: 0.9 } }), {}, '"ok"'],
+      ['an answer without a type', response({ ok: { noul: 0.9 } }), {}, '"ok"'],
+      ['a probability above 1', response({ ok: { type: 'noul', noul: 2 } }), {}, '"ok"'],
+      ['a probability below 0', response({ ok: { type: 'noul', noul: -0.1 } }), {}, '"ok"'],
       [
         'an option probability above 1',
         response({ ok: { ...choiceAnswer, probabilities: { a: 2, b: 0 } } }),
         { questions: choiceQuestions },
+        '"ok"',
       ],
-      ['a score above its scale', response({ ok: { ...scoreAnswer, score: 2 } }), { questions: scoreQuestions }],
+      [
+        'a score above its scale',
+        response({ ok: { ...scoreAnswer, score: 2 } }),
+        { questions: scoreQuestions },
+        '"ok"',
+      ],
       [
         'a level probability above 1',
         response({ ok: { ...scoreAnswer, probabilities: [2, 0] } }),
         { questions: scoreQuestions },
+        '"ok"',
       ],
-      ['a numeric model name', { ...response(okAnswer), model: 42 }, {}],
-      ['a token count that is not a number', response(okAnswer, { input_tokens: 'bad' }), {}],
-      ['a negative token count', response(okAnswer, { output_tokens: -1 }), {}],
-      ['no answer for a question', response({}), {}],
-    ])('fails on %s', async (_name, body, override) => {
+      ['a numeric model name', { ...response(okAnswer), model: 42 }, {}, 'model:'],
+      ['a token count that is not a number', response(okAnswer, { input_tokens: 'bad' }), {}, 'usage.input_tokens:'],
+      ['a negative token count', response(okAnswer, { output_tokens: -1 }), {}, 'usage.output_tokens:'],
+      ['no answer for a question', response({}), {}, '"ok"'],
+    ])('fails on %s', async (_name, body, override, named) => {
       respondWith(body);
 
       const error = (await decideUnchecked({ ...ask, ...override }))._unsafeUnwrapErr();
 
       expect(error).toBeInstanceOf(Oops.Panic);
       expect(error.getCombinedCode()).toBe('0x0305GN10');
+      expect(error.internalDetails).toContain(named);
     });
 
     it.each([
