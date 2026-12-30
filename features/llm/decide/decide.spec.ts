@@ -1400,8 +1400,8 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       [0.00042, { cost: 0.00042, costSource: 'reported' as const }, 'cost=$0.000420(reported)', respondWith],
       [0, { cost: 0, costSource: 'reported' as const }, 'cost=$0.000000(reported)', respondWith],
       [undefined, {}, undefined, respondWith],
-      [-1, {}, undefined, replyWith],
-      ['0.5', {}, undefined, replyWith],
+      [-1, {}, undefined, (body: unknown) => serve(body, 200, ['ok'])],
+      ['0.5', {}, undefined, (body: unknown) => serve(body, 200, ['ok'])],
     ])('takes only a reported cost (%p) and never estimates one', async (cost, expected, logged, reply) => {
       reply(
         response(okAnswer, {
