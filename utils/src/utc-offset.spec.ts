@@ -108,6 +108,7 @@ describe('isFixedOffsetZone', () => {
     '-05:00',
     // not IANA names
     'Etc/GMT+13',
+    'Etc/GMT+123',
     'Etc/GMT-15',
     'Etc/GMT+08',
     'Etc/GMT+8:00',
