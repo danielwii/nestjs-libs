@@ -6,6 +6,7 @@
  * here directly — single source of truth, no drift risk.
  */
 
+import { isolatedPwd } from './env/src/testing/isolated-pwd';
 import {
   bindOtelFlush,
   flushOtel,
@@ -16,6 +17,8 @@ import {
 } from './instrument-helpers';
 
 import { describe, expect, it } from 'bun:test';
+
+const childPwd = isolatedPwd();
 
 describe('isFullStackExtraScope', () => {
   it('matches the gRPC instrumentation scope', () => {
@@ -184,6 +187,7 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
       cwd: import.meta.dir,
       env: {
         ...process.env,
+        PWD: childPwd,
         SENTRY_DSN: 'https://public@sentry.example.com/1',
         AI_OPENROUTER_API_KEY: 'sk-or-test-key',
         OTEL_LOG_LEVEL: 'NONE',
@@ -281,6 +285,7 @@ describe('instrument.ts preload with SENTRY_DSN enabled (Sentry error-only & mul
       cwd: import.meta.dir,
       env: {
         ...process.env,
+        PWD: childPwd,
         SENTRY_DSN: 'https://public@sentry.example.com/1',
         OTEL_LOG_LEVEL: 'NONE',
       },
@@ -354,6 +359,7 @@ describe('instrument.ts preload with LANGFUSE_ENABLED=true (@langfuse/otel v6 wi
         cwd: import.meta.dir,
         env: {
           ...process.env,
+          PWD: childPwd,
           LANGFUSE_ENABLED: 'true',
           LANGFUSE_BASE_URL: `http://127.0.0.1:${server.port}`,
           LANGFUSE_PUBLIC_KEY: 'pk-lf-test',

@@ -2,6 +2,8 @@
  * Local demo smoke for bootstrap requiredEnvs (subprocess).
  * Tracked under scripts/ because example/ is gitignored in this repo.
  */
+import { isolatedPwd } from '../../env/src/testing/isolated-pwd';
+
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -10,11 +12,12 @@ import { afterAll, describe, expect, it } from 'bun:test';
 const root = path.resolve(import.meta.dir, '../..');
 const okScript = path.join(import.meta.dir, 'ok.ts');
 const missingScript = path.join(import.meta.dir, 'missing.ts');
+const childPwd = isolatedPwd();
 
 function runDemo(script: string, env: NodeJS.ProcessEnv) {
   return spawnSync('bun', [script], {
     cwd: root,
-    env: { ...process.env, ...env },
+    env: { ...process.env, PWD: childPwd, ...env },
     encoding: 'utf8',
   });
 }

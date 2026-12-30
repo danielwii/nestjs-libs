@@ -1,6 +1,8 @@
 import { flushSentry } from '@app/nest/sentry/sentry-runtime';
 import { startSentryTestReceiver } from '@app/nest/sentry/sentry-test-receiver.fixture';
 
+import { isolatedPwd } from '../../../env/src/testing/isolated-pwd';
+
 import path from 'node:path';
 
 import * as Sentry from '@sentry/bun';
@@ -8,6 +10,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const PRELOAD_PATH = path.join(REPO_ROOT, 'instrument.ts');
+const childPwd = isolatedPwd();
 
 /** The event list a child script prints on exit; the whole output when it printed none, so a failure shows why. */
 function orderOf(stdout: string): unknown {
@@ -126,6 +129,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
       cwd: REPO_ROOT,
       env: {
         ...process.env,
+        PWD: childPwd,
         SENTRY_ENVIRONMENT: '',
         APP_ENV: '',
         SENTRY_REQUIRED: '',
@@ -359,7 +363,7 @@ describe('lifecycle.ts Sentry process error & exit flush integration (LIBS-SPEC-
          client.flush = () => new Promise(() => undefined);
          void exitWithSentryFlush(42, 180);`,
       ],
-      { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
+      { cwd: REPO_ROOT, env: { ...process.env, PWD: childPwd }, stdout: 'pipe', stderr: 'pipe' },
     );
     const idleExitCode = await idleProc.exited;
     const idleElapsedMs = Date.now() - idleStartMs;

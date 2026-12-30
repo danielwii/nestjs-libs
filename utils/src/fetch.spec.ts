@@ -1,6 +1,9 @@
+import { isolatedPwd } from '../../env/src/testing/isolated-pwd';
 import { urlForLog } from './fetch';
 
 import { describe, expect, it } from 'bun:test';
+
+const childPwd = isolatedPwd();
 
 describe('urlForLog', () => {
   it('keeps origin and path and drops query, fragment and user info', () => {
@@ -45,7 +48,7 @@ describe('ApiFetcher.fetch never prints credentials', () => {
       console.log('RESULT', response.status);`;
     const child = Bun.spawn([process.execPath, '-e', script], {
       cwd: `${import.meta.dir}/../..`,
-      env: { ...process.env, APP_PROXY_ENABLED: 'false', LOG_LEVEL: 'debug', NO_COLOR: '1', ...how.env },
+      env: { ...process.env, PWD: childPwd, APP_PROXY_ENABLED: 'false', LOG_LEVEL: 'debug', NO_COLOR: '1', ...how.env },
       stdout: 'pipe',
       stderr: 'pipe',
     });
