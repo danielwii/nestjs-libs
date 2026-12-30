@@ -2,7 +2,7 @@
  * Unified Error Classification for `LLM.decide` / `LLM.safeDecide`
  *
  * Maps HTTP statuses, provider error payloads, safety blocks, and refusals from
- * TypeSafe (`/v1/systemone`), Google (`/v1beta/decisions`), and OpenAI (`/v1/decisions`)
+ * TypeSafe (`/v1/systemone`), Google (`/v1beta/decisions`), OpenAI (`/v1/decisions`), and OpenRouter (`/api/v1/decisions`)
  * into canonical `OopsError` instances (`[ARC-02]`, `Dual-Boundary Defense`).
  */
 
@@ -94,6 +94,7 @@ export function resolveDecisionProvider(modelKey: DecisionModelKey): DecisionPro
   if (modelKey.startsWith('typesafe:')) return 'typesafe';
   if (modelKey.startsWith('google:')) return 'google';
   if (modelKey.startsWith('openai:')) return 'openai';
+  if (modelKey.startsWith('openrouter:')) return 'openrouter';
   throw Oops.Panic.Invariant(`Unsupported decision model key: "${modelKey}"`);
 }
 

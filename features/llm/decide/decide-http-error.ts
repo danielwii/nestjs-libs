@@ -1,7 +1,7 @@
 import type { DecisionModelKey, DecisionProvider } from './decide.types';
 
 /**
- * Leaf HTTP transport error for Decision API adapters (`TypeSafe`, `Google`, `OpenAI`).
+ * Leaf HTTP transport error for Decision API adapters (`TypeSafe`, `Google`, `OpenAI`, `OpenRouter`).
  * Kept in a runtime-dependency-free leaf module so `error-diagnostics.ts` can extract
  * allowlisted metadata without creating a circular dependency with `decide.errors.ts`.
  */

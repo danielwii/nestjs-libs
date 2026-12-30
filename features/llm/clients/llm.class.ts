@@ -3145,14 +3145,14 @@ export class LLM {
   }
 
   /**
-   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*`) — Safe `ResultAsync` entry
+   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*` | `openrouter:*`) — Safe `ResultAsync` entry
    *
    * Compiles `D.noul`, `D.choice`, `D.score`, `D.box` and multimodal inputs (`D.text`, `D.image`,
    * `D.pdf`, `D.audio`, `D.video`, `D.fileUri`) into provider-native wire calls with zero output tokens.
    */
   static safeDecide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
     params: DecideParams<M, Q>,
-  ): ResultAsync<DecideResult<Q>, OopsError> {
+  ): ResultAsync<DecideResult<Q, M>, OopsError> {
     return ResultAsync.fromPromise(
       (async () => {
         const { id, model: modelKey, timeout, abortSignal } = params;
@@ -3180,11 +3180,11 @@ export class LLM {
   }
 
   /**
-   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*`)
+   * Polymorphic System-1 Decision Models (`typesafe:*` | `google:*` | `openai:*` | `openrouter:*`)
    */
   static async decide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
     params: DecideParams<M, Q>,
-  ): Promise<DecideResult<Q>> {
+  ): Promise<DecideResult<Q, M>> {
     return (await LLM.safeDecide(params)).match(
       (value) => value,
       (error) => {

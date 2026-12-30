@@ -5,14 +5,16 @@
  * - TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`)
  * - Google Gemini Decision 1 (`POST https://generativelanguage.googleapis.com/v1beta/decisions`)
  * - OpenAI Decisions API (`POST https://api.openai.com/v1/decisions`)
+ * - OpenRouter Decisions (`POST https://openrouter.ai/api/v1/decisions`)
  *
- * Normalizes responses into isomorphic `DecideResult<Q>` with `TokenUsage` and USD `cost`.
+ * Normalizes responses into isomorphic `DecideResult<Q, M>` with `TokenUsage` and USD `cost`.
  */
 
 import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 import { getAppLogger } from '@app/utils/app-logger';
 import { ApiFetcher } from '@app/utils/fetch';
+import { applyOpenRouterDeny } from '@app/utils/openrouter-deny';
 
 import { getTypeSafeApiKey } from '../../typesafe/api-key';
 import { getCostFromUsage } from '../utils/cost-calculator';
@@ -39,6 +41,8 @@ import type {
   NoulAnswer,
   NoulQuestion,
   OpenAIDecisionProviderOptions,
+  OpenRouterDecisionProviderOptions,
+  RefusalAnswer,
   ScoreAnswer,
   TypeSafeProviderOptions,
 } from './decide.types';
@@ -48,6 +52,7 @@ const DEFAULT_TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_GOOGLE_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const decideLogger = getAppLogger('features', 'LLM', 'decide');
 const DEFAULT_OPENAI_URL = 'https://api.openai.com/v1/decisions';
+const DEFAULT_OPENROUTER_URL = 'https://openrouter.ai/api/v1/decisions';
 
 export type DecideFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -309,8 +314,18 @@ function buildTokenUsage(modelKey: DecisionModelKey, inputTokens: number, cached
   };
 }
 
+function toRefusalAnswer(
+  params: { readonly id: string; readonly model: DecisionModelKey },
+  questionKey: string,
+  ...reasons: unknown[]
+): RefusalAnswer {
+  const reason = reasons.find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+  decideLogger.warning`[LLM:refusal] id=${params.id}, model=${params.model}, question=${questionKey}, reason=${reason ?? '-'}`;
+  return { type: 'refusal', ...(reason ? { reason } : {}) };
+}
+
 async function postDecisionRequest<TResponse>(
-  provider: 'typesafe' | 'google' | 'openai',
+  provider: DecisionProvider,
   modelKey: DecisionModelKey,
   url: string,
   headers: Record<string, string>,
@@ -368,7 +383,7 @@ interface TypeSafeWireResponse {
 async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const tsOptions = (params.providerOptions as { typesafe?: TypeSafeProviderOptions } | undefined)?.typesafe;
   const explicitKey = tsOptions?.apiKey?.trim();
   const apiKey = explicitKey && explicitKey.length > 0 ? explicitKey : getTypeSafeApiKey();
@@ -482,7 +497,7 @@ async function executeTypeSafeDecide<M extends DecisionModelKey, Q extends Decis
   const inputTokens = raw.usage?.input_tokens ?? 0;
 
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: normalizedAnswers as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, 0),
     model: raw.model ?? modelId,
   };
@@ -529,7 +544,7 @@ function resolveGoogleDecisionApiKey(explicitKey?: string): string {
 async function executeGoogleDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const googleOpts = (params.providerOptions as { google?: GoogleDecisionProviderOptions } | undefined)?.google;
   const apiKey = resolveGoogleDecisionApiKey(googleOpts?.apiKey);
   const url = googleOpts?.baseUrl ?? DEFAULT_GOOGLE_URL;
@@ -615,7 +630,7 @@ async function executeGoogleDecide<M extends DecisionModelKey, Q extends Decisio
     0;
 
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: normalizedAnswers as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, cachedTokens),
     model: raw.model ?? modelId,
   };
@@ -663,7 +678,7 @@ function resolveOpenAIDecisionApiKey(explicitKey?: string): string {
 async function executeOpenAIDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const openaiOpts = (params.providerOptions as { openai?: OpenAIDecisionProviderOptions } | undefined)?.openai;
   const apiKey = resolveOpenAIDecisionApiKey(openaiOpts?.apiKey);
   const url = openaiOpts?.baseUrl ?? DEFAULT_OPENAI_URL;
@@ -742,12 +757,6 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
   const answerByName = new Map<string, OpenAIWireAnswer>();
   for (const item of answerItems) {
     if (typeof item.name === 'string') {
-      if (item.type === 'refusal') {
-        throw createDecisionSafetyBlockError(
-          params.model,
-          `Refused question "${item.name}": ${item.reason ?? item.message ?? 'Model safety refusal'}`,
-        );
-      }
       answerByName.set(item.name, item);
     }
   }
@@ -758,6 +767,10 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
     if (!rawAns) {
       throw Oops.Panic.ExternalService('openai', `Missing answer for question "${name}" in OpenAI Decisions response`);
     }
+    if (rawAns.type === 'refusal') {
+      normalizedAnswers[name] = toRefusalAnswer(params, name, rawAns.reason, rawAns.message);
+      continue;
+    }
     normalizedAnswers[name] = normalizeProviderAnswer('openai', name, q, rawAns as unknown as Record<string, unknown>);
   }
 
@@ -765,8 +778,144 @@ async function executeOpenAIDecide<M extends DecisionModelKey, Q extends Decisio
   const cachedTokens = raw.usage?.input_tokens_details?.cached_tokens ?? 0;
 
   return {
-    answers: normalizedAnswers as DecideAnswers<Q>,
+    answers: normalizedAnswers as DecideAnswers<Q, M>,
     usage: buildTokenUsage(params.model, inputTokens, cachedTokens),
+    model: raw.model ?? modelId,
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4. OpenRouter Decisions Adapter (`/api/v1/decisions`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+interface OpenRouterWireResponse {
+  model?: string;
+  answers?: Record<string, Record<string, unknown>>;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    input_tokens_details?: {
+      cached_tokens?: number;
+    };
+    cost?: number;
+  };
+}
+
+function resolveOpenRouterDecisionApiKey(explicitKey?: string): string {
+  const candidates = [explicitKey, SysEnv.AI_OPENROUTER_API_KEY, process.env.AI_OPENROUTER_API_KEY];
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  throw Oops.Panic.Config('AI_OPENROUTER_API_KEY is not configured');
+}
+
+/** Only the cost OpenRouter reports is used; there is no local price for these models, so nothing is estimated. */
+function buildReportedUsage(usage: OpenRouterWireResponse['usage']): TokenUsage {
+  const inputTokens = Math.max(0, usage?.input_tokens ?? 0);
+  const outputTokens = Math.max(0, usage?.output_tokens ?? 0);
+  const cacheReadTokens = Math.min(Math.max(0, usage?.input_tokens_details?.cached_tokens ?? 0), inputTokens);
+  const cost = usage?.cost;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    inputTokenDetails: {
+      noCacheTokens: Math.max(0, inputTokens - cacheReadTokens),
+      cacheReadTokens,
+      cacheWriteTokens: 0,
+    },
+    ...(typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? { cost, costSource: 'reported' } : {}),
+  };
+}
+
+async function executeOpenRouterDecide<M extends DecisionModelKey, Q extends DecisionQuestions<M>>(
+  params: DecideParams<M, Q>,
+  signal?: AbortSignal,
+): Promise<DecideResult<Q, M>> {
+  const openrouterOpts = (params.providerOptions as { openrouter?: OpenRouterDecisionProviderOptions } | undefined)
+    ?.openrouter;
+  const apiKey = resolveOpenRouterDecisionApiKey(openrouterOpts?.apiKey);
+  const url = openrouterOpts?.baseUrl ?? DEFAULT_OPENROUTER_URL;
+  const modelId = params.model.slice('openrouter:'.length);
+
+  let state: unknown;
+  if (isDecisionInputPartArray(params.input)) {
+    // In a `state` array OpenRouter takes text as a bare string, not as a `{ type: 'text' }` object.
+    state = params.input.map((part) => {
+      if (part.type === 'text') return part.text;
+      if ('fileUri' in part) {
+        throw Oops.Panic.Invariant('OpenRouter Decisions API does not support fileUri parts; use D.image()');
+      }
+      return { type: 'image_url', image_url: { url: toDataUrl(part.data, part.mediaType) } };
+    });
+  } else {
+    state = params.input;
+  }
+
+  const wireQuestions: Record<string, unknown> = {};
+  for (const [key, q] of Object.entries(params.questions)) {
+    if (q.type === 'noul') {
+      wireQuestions[key] = {
+        type: 'noul',
+        instructions: q.instructions,
+        ...(q.criteria ? { criteria: { true: q.criteria.yes ?? null, false: q.criteria.no ?? null } } : {}),
+      };
+    } else if (q.type === 'choice') {
+      const wireCriteria: Record<string, string | null> = {};
+      for (const [choiceKey, val] of Object.entries(q.criteria)) {
+        // Rich criteria are flattened: the OpenAI backend behind this route rejects nested objects.
+        wireCriteria[choiceKey] = val === null || val === undefined ? null : compileChoiceCriterionString(val);
+      }
+      wireQuestions[key] = { type: 'choice', instructions: q.instructions, criteria: wireCriteria };
+    } else if (q.type === 'score') {
+      wireQuestions[key] = { type: 'score', instructions: q.instructions, criteria: [...q.criteria] };
+    } else {
+      throw Oops.Panic.Invariant(`OpenRouter Decisions API does not support question type "${q.type}"`);
+    }
+  }
+
+  // Data policy, with no switch for the caller:
+  // - `zdr: true` routes only to endpoints on OpenRouter's zero-data-retention list.
+  // - `data_collection: 'deny'` excludes providers that may train on the request.
+  // This is not "nothing is kept": `/api/v1/endpoints/zdr` lists `openai/gpt-6-luna-decisions` (tag `openai`) with
+  // `safety_retention: true`, so the upstream may still retain some content for abuse and safety monitoring.
+  const wireBody = applyOpenRouterDeny({
+    model: modelId,
+    state,
+    questions: wireQuestions,
+    provider: { zdr: true },
+  });
+
+  const raw = await postDecisionRequest<OpenRouterWireResponse>(
+    'openrouter',
+    params.model,
+    url,
+    { Authorization: `Bearer ${apiKey}` },
+    wireBody,
+    signal,
+  );
+
+  const rawAnswers = raw.answers ?? {};
+  const normalizedAnswers: Record<string, DecisionAnswer> = {};
+
+  for (const [key, q] of Object.entries(params.questions)) {
+    const rawAns = rawAnswers[key];
+    if (!rawAns) {
+      throw Oops.Panic.ExternalService(
+        'openrouter',
+        `Missing answer for question "${key}" in OpenRouter Decisions response`,
+      );
+    }
+    normalizedAnswers[key] =
+      rawAns.type === 'refusal'
+        ? toRefusalAnswer(params, key, rawAns.reason)
+        : normalizeProviderAnswer('openrouter', key, q, rawAns);
+  }
+
+  return {
+    answers: normalizedAnswers as DecideAnswers<Q, M>,
+    usage: buildReportedUsage(raw.usage),
     model: raw.model ?? modelId,
   };
 }
@@ -939,7 +1088,7 @@ function normalizeProviderAnswer(
 export async function executeDecide<const M extends DecisionModelKey, const Q extends DecisionQuestions<M>>(
   params: DecideParams<M, Q>,
   signal?: AbortSignal,
-): Promise<DecideResult<Q>> {
+): Promise<DecideResult<Q, M>> {
   const questionKeys = Object.keys(params.questions);
   if (questionKeys.length === 0) {
     throw Oops.Panic.Invariant('LLM.decide requires at least one question in `questions`');
@@ -953,5 +1102,7 @@ export async function executeDecide<const M extends DecisionModelKey, const Q ex
       return executeGoogleDecide(params, signal);
     case 'openai':
       return executeOpenAIDecide(params, signal);
+    case 'openrouter':
+      return executeOpenRouterDecide(params, signal);
   }
 }

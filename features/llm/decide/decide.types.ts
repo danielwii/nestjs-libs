@@ -2,7 +2,7 @@
  * Polymorphic System-1 Decision Models (`LLM.decide` / `LLM.safeDecide`) Types
  *
  * Unifies TypeSafe Jev (`typesafe:*`), Google Gemini Decision 1 (`google:*`),
- * and OpenAI Decisions API (`openai:*`) behind a compile-time capability-locked
+ * OpenAI Decisions API (`openai:*`), and OpenRouter Decisions (`openrouter:*`) behind a compile-time capability-locked
  * deep module that reuses AI SDK v7 (`@ai-sdk/provider`, `@ai-sdk/provider-utils`)
  * and `@app/features/llm` (`TokenUsage`) primitives.
  */
@@ -18,18 +18,20 @@ import type { DataContent, FilePart, TextPart } from '@ai-sdk/provider-utils';
 export type TypeSafeDecisionModelKey = 'typesafe:jev-1.16.0' | 'typesafe:jev-1.14.0' | 'typesafe:jev-latest';
 export type GoogleDecisionModelKey = 'google:gemini-decision-1';
 export type OpenAIDecisionModelKey = 'openai:gpt-6-luna';
+export type OpenRouterDecisionModelKey = 'openrouter:openai/gpt-6-luna-decisions';
 
 /**
  * Closed-set System-1 Decision Model identifiers.
  *
  * Uses the same `<provider>:<modelId>` prefix convention as `LLMModelKey`
- * (`google:*`, `openai:*`, `typesafe:*`), while remaining physically separated
+ * (`google:*`, `openai:*`, `openrouter:*`, `typesafe:*`), while remaining physically separated
  * from generative `LLMModelKey` so decision models cannot be passed to
  * `LLM.generateText` or `LLM.streamText`.
  */
-export type DecisionModelKey = TypeSafeDecisionModelKey | GoogleDecisionModelKey | OpenAIDecisionModelKey;
+export type DecisionModelKey =
+  TypeSafeDecisionModelKey | GoogleDecisionModelKey | OpenAIDecisionModelKey | OpenRouterDecisionModelKey;
 
-export type DecisionProvider = 'typesafe' | 'google' | 'openai';
+export type DecisionProvider = 'typesafe' | 'google' | 'openai' | 'openrouter';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 2. Multimodal & JSON Input Types (Reusing AI SDK v7 Primitives)
@@ -43,7 +45,7 @@ export type VideoMediaType = 'video/mp4' | 'video/mpeg' | 'video/webm' | 'video/
 /**
  * Compile-time media-type gate per decision model family:
  * - `google:*`: supports `image/*`, `application/pdf`, `audio/*`, `video/*`
- * - `typesafe:*` & `openai:*`: supports `image/*` only
+ * - `typesafe:*`, `openai:*` & `openrouter:*`: supports `image/*` only
  */
 export type AllowedMediaType<M extends DecisionModelKey> = M extends `google:${string}`
   ? ImageMediaType | PdfMediaType | AudioMediaType | VideoMediaType
@@ -79,7 +81,7 @@ export type DecisionInlineFilePart<M extends DecisionModelKey = DecisionModelKey
 
 /**
  * Google Decision URI file part (`uri`), supported only on `google:*`.
- * Uses `data: URL` from AI SDK `FilePart` so `typesafe:*` and `openai:*` reject it at compile time.
+ * Uses `data: URL` from AI SDK `FilePart` so `typesafe:*`, `openai:*` and `openrouter:*` reject it at compile time.
  */
 export type DecisionUriFilePart = Omit<Pick<FilePart, 'type' | 'data' | 'mediaType'>, 'data' | 'mediaType'> & {
   readonly type: 'file';
@@ -153,7 +155,7 @@ export interface BoxQuestion {
 /**
  * Compile-time question-type gate per decision model family:
  * - `typesafe:*`: `noul` | `choice` | `score` | `box`
- * - `google:*` & `openai:*`: `noul` | `choice` | `score`
+ * - `google:*`, `openai:*` & `openrouter:*`: `noul` | `choice` | `score`
  */
 export type DecisionQuestionFor<M extends DecisionModelKey> = M extends `typesafe:${string}`
   ? NoulQuestion | AnyChoiceQuestion | ScoreQuestion | BoxQuestion
@@ -210,9 +212,22 @@ export interface BoxAnswer {
   readonly confidence: number;
 }
 
-export type DecisionAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer;
+/** The model declined to answer one question; the other questions of the same call are still answered. */
+export interface RefusalAnswer {
+  readonly type: 'refusal';
+  /** The provider's explanation, when it sends one. */
+  readonly reason?: string;
+}
 
-export type MapQuestionToAnswer<Q> = Q extends NoulQuestion
+export type DecisionAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer | RefusalAnswer;
+
+/** Whether a model family can refuse a single question (`openai:*`, `openrouter:*`). */
+export type DecisionModelSupportsRefusal<M extends DecisionModelKey> = M extends
+  `openai:${string}` | `openrouter:${string}`
+  ? true
+  : false;
+
+type MapQuestionToBaseAnswer<Q> = Q extends NoulQuestion
   ? NoulAnswer
   : Q extends ChoiceQuestion<infer K>
     ? ChoiceAnswer<K>
@@ -224,8 +239,17 @@ export type MapQuestionToAnswer<Q> = Q extends NoulQuestion
           ? BoxAnswer
           : never;
 
-export type DecideAnswers<Q extends Readonly<Record<string, unknown>>> = {
-  readonly [P in keyof Q]: MapQuestionToAnswer<Q[P]>;
+/** The answer type of question `Q` from model `M`; includes `RefusalAnswer` when any model in `M` can refuse. */
+export type MapQuestionToAnswer<Q, M extends DecisionModelKey = DecisionModelKey> =
+  true extends DecisionModelSupportsRefusal<M>
+    ? MapQuestionToBaseAnswer<Q> | RefusalAnswer
+    : MapQuestionToBaseAnswer<Q>;
+
+export type DecideAnswers<
+  Q extends Readonly<Record<string, unknown>>,
+  M extends DecisionModelKey = DecisionModelKey,
+> = {
+  readonly [P in keyof Q]: MapQuestionToAnswer<Q[P], M>;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -255,13 +279,22 @@ export interface OpenAIDecisionProviderOptions {
   readonly baseUrl?: string;
 }
 
+export interface OpenRouterDecisionProviderOptions {
+  /** Override API key (defaults to `AI_OPENROUTER_API_KEY`). */
+  readonly apiKey?: string;
+  /** Override endpoint URL. */
+  readonly baseUrl?: string;
+}
+
 export type DecisionProviderOptions<M extends DecisionModelKey> = M extends `typesafe:${string}`
   ? { readonly typesafe?: TypeSafeProviderOptions }
   : M extends `google:${string}`
     ? { readonly google?: GoogleDecisionProviderOptions }
     : M extends `openai:${string}`
       ? { readonly openai?: OpenAIDecisionProviderOptions }
-      : never;
+      : M extends `openrouter:${string}`
+        ? { readonly openrouter?: OpenRouterDecisionProviderOptions }
+        : never;
 
 export interface DecideParams<
   M extends DecisionModelKey = DecisionModelKey,
@@ -269,7 +302,7 @@ export interface DecideParams<
 > {
   /** Business trace/call identifier (aligned with `BaseParams.id`). */
   readonly id: string;
-  /** Target decision model (`typesafe:*` | `google:*` | `openai:*`). */
+  /** Target decision model (`typesafe:*` | `google:*` | `openai:*` | `openrouter:*`). */
   readonly model: M;
   /** Input context (string, JSON object/array, or multimodal `D.*` parts). */
   readonly input: DecisionInput<M>;
@@ -288,9 +321,12 @@ export interface DecideParams<
   readonly providerOptions?: DecisionProviderOptions<M>;
 }
 
-export interface DecideResult<Q extends Readonly<Record<string, unknown>>> {
+export interface DecideResult<
+  Q extends Readonly<Record<string, unknown>>,
+  M extends DecisionModelKey = DecisionModelKey,
+> {
   /** Strongly-typed answer dictionary mirroring `questions` keys. */
-  readonly answers: DecideAnswers<Q>;
+  readonly answers: DecideAnswers<Q, M>;
   /** Unified token usage & USD cost (aligned with `GenerateObjectResult.usage`). */
   readonly usage: TokenUsage;
   /** Underlying provider model identifier returned by the API. */

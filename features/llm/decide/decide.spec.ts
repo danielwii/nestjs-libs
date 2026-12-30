@@ -12,17 +12,30 @@ import { classifyDecideError, DecideHttpError } from './decide.errors';
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
-import type { DecideParams, ScoreAnswer } from './decide.types';
+import type {
+  DecideParams,
+  DecisionModelKey,
+  GoogleDecisionModelKey,
+  MapQuestionToAnswer,
+  NoulQuestion,
+  OpenAIDecisionModelKey,
+  OpenRouterDecisionModelKey,
+  RefusalAnswer,
+  ScoreAnswer,
+  TypeSafeDecisionModelKey,
+} from './decide.types';
 
 describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => {
   const prevTypeSafeKey = SysEnv.AI_TYPESAFE_API_KEY;
   const prevGoogleKey = SysEnv.AI_GOOGLE_API_KEY;
   const prevOpenAIKey = SysEnv.AI_OPENAI_API_KEY;
+  const prevOpenRouterKey = SysEnv.AI_OPENROUTER_API_KEY;
 
   beforeEach(() => {
     SysEnv.AI_TYPESAFE_API_KEY = 'ts-test-key';
     SysEnv.AI_GOOGLE_API_KEY = 'google-test-key';
     SysEnv.AI_OPENAI_API_KEY = 'openai-test-key';
+    SysEnv.AI_OPENROUTER_API_KEY = 'openrouter-test-key';
   });
 
   afterEach(() => {
@@ -30,6 +43,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     SysEnv.AI_TYPESAFE_API_KEY = prevTypeSafeKey;
     SysEnv.AI_GOOGLE_API_KEY = prevGoogleKey;
     SysEnv.AI_OPENAI_API_KEY = prevOpenAIKey;
+    SysEnv.AI_OPENROUTER_API_KEY = prevOpenRouterKey;
   });
 
   it('marks the locally priced decision cost as estimated on the usage and in the end-of-call log', async () => {
@@ -532,7 +546,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     );
   });
 
-  it('classifies HTTP 402/429 as RateLimited, Google/OpenAI HTTP 400 safety blocks as AI03 Block, non-safety HTTP 400/422 as AI01 Panic with sanitized cause, and OpenAI refusal as AI03 Block via safeDecide', async () => {
+  it("classifies HTTP 402/429 as RateLimited, Google/OpenAI HTTP 400 safety blocks as AI03 Block, non-safety HTTP 400/422 as AI01 Panic with sanitized cause, and returns an OpenAI refusal as that question's answer", async () => {
     // 1. TypeSafe HTTP 402 quota exhausted -> AIModelRateLimited (AI02)
     setDecideFetcherForTest(
       async () =>
@@ -779,36 +793,32 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       errorType: 'unprocessable_schema',
     });
 
-    // 4. OpenAI refusal item -> AI03 Block (and LLM.decide throws it)
-    setDecideFetcherForTest(
-      async () =>
-        new Response(
-          JSON.stringify({
-            model: 'gpt-6-luna',
-            answers: [{ type: 'refusal', name: 'q', reason: 'Policy violation' }],
-            usage: { input_tokens: 10 },
-          }),
-          { status: 200 },
-        ),
+    // 4. OpenAI refusal item -> that question's answer; the other questions are still answered
+    setDecideFetcherForTest(async () =>
+      Response.json({
+        model: 'gpt-6-luna',
+        answers: [
+          { type: 'refusal', name: 'withReason', reason: 'Policy violation' },
+          { type: 'refusal', name: 'withMessage', reason: '  ', message: 'Declined' },
+          { type: 'refusal', name: 'bare' },
+          { type: 'predicate', name: 'ok', probability: 0.9 },
+        ],
+        usage: { input_tokens: 10 },
+      }),
     );
 
-    const refusalRes = await LLM.safeDecide({
+    const refusalRes = await LLM.decide({
       id: 'err-openai-refusal',
       model: 'openai:gpt-6-luna',
       input: 'test',
-      questions: { q: D.noul('test') },
+      questions: { withReason: D.noul('a'), withMessage: D.noul('b'), bare: D.noul('c'), ok: D.noul('d') },
     });
-    expect(refusalRes.isErr()).toBe(true);
-    expect(refusalRes._unsafeUnwrapErr().oopsCode).toBe('AI03');
-
-    await expect(
-      LLM.decide({
-        id: 'err-openai-refusal-throw',
-        model: 'openai:gpt-6-luna',
-        input: 'test',
-        questions: { q: D.noul('test') },
-      }),
-    ).rejects.toMatchObject({ oopsCode: 'AI03' });
+    expect(refusalRes.answers).toStrictEqual({
+      withReason: { type: 'refusal', reason: 'Policy violation' },
+      withMessage: { type: 'refusal', reason: 'Declined' },
+      bare: { type: 'refusal' },
+      ok: { type: 'noul', probability: 0.9 },
+    });
   });
 
   it('fails fast with Oops.Panic.ExternalService (GN10) when upstream decision answers are malformed or missing probability fields (F3)', async () => {
@@ -1115,5 +1125,300 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(badBinaryRes.isErr()).toBe(true);
     expect(badBinaryRes._unsafeUnwrapErr()).toBeInstanceOf(Oops.Panic);
     expect(badBinaryRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
+  });
+
+  describe('openrouter:openai/gpt-6-luna-decisions', () => {
+    const model = 'openrouter:openai/gpt-6-luna-decisions';
+    const policy = { zdr: true, data_collection: 'deny' };
+
+    function answerWith(response: unknown, status = 200) {
+      const calls: Array<{ url: string; headers: unknown; body: unknown }> = [];
+      setDecideFetcherForTest(async (input, init) => {
+        calls.push({ url: String(input), headers: init?.headers, body: JSON.parse(String(init?.body)) });
+        return Response.json(response, { status });
+      });
+      return calls;
+    }
+
+    const ask = { id: 'openrouter-test', model, input: 'text', questions: { ok: D.noul('Is it ok?') } } as const;
+    const okAnswer = { ok: { type: 'noul', noul: 0.9 } };
+
+    it('compiles multimodal input and noul/choice/score questions, and normalizes the answers', async () => {
+      const calls = answerWith({
+        model: 'openai/gpt-6-luna-decisions',
+        answers: {
+          ok: { type: 'noul', noul: 0.9, confidence: 0.9 },
+          route: { type: 'choice', choice: 'billing', probabilities: { billing: 0.7, tech: 0.2, other: 0.1 } },
+          urgency: { type: 'score', score: 1.5, probabilities: { '0': 0, '1': 0.5, '2': 0.5 } },
+        },
+      });
+
+      const result = await LLM.decide({
+        id: 'openrouter-wire',
+        model,
+        input: [D.text('Look at this:'), D.image('aGVsbG8=', { mediaType: 'image/jpeg' })],
+        questions: {
+          ok: D.noul('Is it ok?', { yes: 'fine' }),
+          route: D.choice('Where?', {
+            billing: { description: 'Money', notFor: 'bugs', examples: ['refund'] },
+            tech: 'Bugs',
+            other: null,
+          }),
+          urgency: D.score('How urgent?', ['low', 'mid', 'high']),
+        },
+      });
+
+      expect(calls).toEqual([
+        {
+          url: 'https://openrouter.ai/api/v1/decisions',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer openrouter-test-key' },
+          body: {
+            model: 'openai/gpt-6-luna-decisions',
+            state: ['Look at this:', { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,aGVsbG8=' } }],
+            questions: {
+              ok: { type: 'noul', instructions: 'Is it ok?', criteria: { true: 'fine', false: null } },
+              route: {
+                type: 'choice',
+                instructions: 'Where?',
+                criteria: { billing: 'Money | Not for: bugs | Examples: refund', tech: 'Bugs', other: null },
+              },
+              urgency: { type: 'score', instructions: 'How urgent?', criteria: ['low', 'mid', 'high'] },
+            },
+            provider: policy,
+          },
+        },
+      ]);
+      expect(result.answers).toStrictEqual({
+        ok: { type: 'noul', probability: 0.9 },
+        route: {
+          type: 'choice',
+          choice: 'billing',
+          probabilities: { billing: 0.7, tech: 0.2, other: 0.1 },
+          topProbability: 0.7,
+          margin: 0.5,
+        },
+        urgency: { type: 'score', score: 1.5, normalizedScore: 0.75, probabilities: [0, 0.5, 0.5] },
+      });
+      expect(result.model).toBe('openai/gpt-6-luna-decisions');
+    });
+
+    it.each([['plain text'], [{ ticket: 7, tags: ['a'] }], [['a', 'b']]])(
+      'sends %p as state unchanged, with the data policy, to an overridden endpoint too',
+      async (input) => {
+        const calls = answerWith({ answers: okAnswer });
+
+        await LLM.decide({
+          ...ask,
+          input,
+          providerOptions: { openrouter: { apiKey: 'other-key', baseUrl: 'https://proxy.test/decisions' } },
+        });
+
+        expect(calls).toEqual([
+          {
+            url: 'https://proxy.test/decisions',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-key' },
+            body: {
+              model: 'openai/gpt-6-luna-decisions',
+              state: input,
+              questions: { ok: { type: 'noul', instructions: 'Is it ok?' } },
+              provider: policy,
+            },
+          },
+        ]);
+      },
+    );
+
+    it.each([
+      [0.00042, { cost: 0.00042, costSource: 'reported' as const }, 'cost=$0.000420(reported)'],
+      [0, { cost: 0, costSource: 'reported' as const }, 'cost=$0.000000(reported)'],
+      [undefined, {}, undefined],
+      [-1, {}, undefined],
+      ['0.5', {}, undefined],
+    ])('takes only a reported cost (%p) and never estimates one', async (cost, expected, logged) => {
+      answerWith({
+        answers: okAnswer,
+        usage: { input_tokens: 100, output_tokens: 7, input_tokens_details: { cached_tokens: 40 }, cost },
+      });
+      const lines: string[] = [];
+      await configure({
+        reset: true,
+        sinks: { memory: (record) => void lines.push(record.message.join('')) },
+        loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+      });
+
+      try {
+        const result = await LLM.decide(ask);
+
+        expect(result.usage).toStrictEqual({
+          inputTokens: 100,
+          outputTokens: 7,
+          totalTokens: 107,
+          inputTokenDetails: { noCacheTokens: 60, cacheReadTokens: 40, cacheWriteTokens: 0 },
+          ...expected,
+        });
+        const end = lines.find((line) => line.includes('[LLM:end]'));
+        expect(end).toBeDefined();
+        expect(end?.match(/cost=[^,]*/)?.[0]).toBe(logged);
+      } finally {
+        await resetLogTape();
+      }
+    });
+
+    it('keeps token counts non-negative and cached tokens within the input', async () => {
+      answerWith({
+        answers: okAnswer,
+        usage: { input_tokens: 10, output_tokens: -1, input_tokens_details: { cached_tokens: 99 } },
+      });
+      const over = (await LLM.decide(ask)).usage;
+      answerWith({
+        answers: okAnswer,
+        usage: { input_tokens: -5, output_tokens: 3, input_tokens_details: { cached_tokens: -2 } },
+      });
+      const under = (await LLM.decide(ask)).usage;
+
+      expect(over).toStrictEqual({
+        inputTokens: 10,
+        outputTokens: 0,
+        totalTokens: 10,
+        inputTokenDetails: { noCacheTokens: 0, cacheReadTokens: 10, cacheWriteTokens: 0 },
+      });
+      expect(under).toStrictEqual({
+        inputTokens: 0,
+        outputTokens: 3,
+        totalTokens: 3,
+        inputTokenDetails: { noCacheTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      });
+    });
+
+    it('returns a refused question as its answer beside the others, and the bands abstain on it', async () => {
+      answerWith({
+        answers: {
+          ok: { type: 'noul', noul: 0.9 },
+          no: { type: 'refusal' },
+          why: { type: 'refusal', reason: 'Declined' },
+          blank: { type: 'refusal', reason: ' ' },
+        },
+      });
+
+      const { answers } = await LLM.decide({
+        ...ask,
+        questions: { ok: D.noul('a'), no: D.noul('b'), why: D.noul('c'), blank: D.noul('d') },
+      });
+
+      expect(answers).toStrictEqual({
+        ok: { type: 'noul', probability: 0.9 },
+        no: { type: 'refusal' },
+        why: { type: 'refusal', reason: 'Declined' },
+        blank: { type: 'refusal' },
+      });
+      const refusal = { type: 'refusal' } as const;
+      expect(D.band(refusal, { low: 0.2, high: 0.8 })).toBe('abstain');
+      expect(D.choiceBand(refusal, { minProbability: 0 })).toBe('abstain');
+      expect(() => D.band(refusal, { low: 0.8, high: 0.2 })).toThrow('Invalid abstention band thresholds');
+      expect(() => D.choiceBand(refusal, { minProbability: 2 })).toThrow('Invalid choiceBand thresholds');
+    });
+
+    it('fails with Panic.Config, without calling out, when no API key is configured', async () => {
+      const prevEnvKey = process.env.AI_OPENROUTER_API_KEY;
+      delete process.env.AI_OPENROUTER_API_KEY;
+      SysEnv.AI_OPENROUTER_API_KEY = '';
+      const calls = answerWith({ answers: okAnswer });
+
+      try {
+        const error = (await LLM.safeDecide(ask))._unsafeUnwrapErr();
+        expect(error.getCombinedCode()).toBe('0x0402GN11');
+        expect(error.internalDetails).toContain('AI_OPENROUTER_API_KEY');
+        expect(calls).toEqual([]);
+      } finally {
+        if (prevEnvKey !== undefined) process.env.AI_OPENROUTER_API_KEY = prevEnvKey;
+      }
+    });
+
+    it.each([
+      [401, Oops.Panic, '0x0402GN11'],
+      [403, Oops.Panic, '0x0402GN11'],
+      [402, Oops.Block, undefined],
+      [429, Oops.Block, undefined],
+      [400, Oops.Panic, '0x0305AI01'],
+      [422, Oops.Panic, '0x0305AI01'],
+    ] as const)('classifies HTTP %i', async (status, type, code) => {
+      answerWith({ error: { code: status, message: 'upstream said no' } }, status);
+
+      const error = (await LLM.safeDecide(ask))._unsafeUnwrapErr();
+
+      expect(error).toBeInstanceOf(type);
+      if (code) expect(error.getCombinedCode()).toBe(code);
+      else expect(error.httpStatus).toBe(429);
+      expect(extractSanitizedApiErrorDiagnostics(error)).toMatchObject({
+        statusCode: status,
+        providerName: 'OpenRouter',
+      });
+    });
+
+    it.each([
+      ['a box question', { questions: { ok: D.box('find') } }, '0x0403GN08'],
+      ['a fileUri part', { input: [D.fileUri('gs://b/a.png', { mediaType: 'image/png' })] }, '0x0403GN08'],
+    ])('refuses %s before calling out', async (_name, override, code) => {
+      const calls = answerWith({ answers: okAnswer });
+
+      const error = (await LLM.safeDecide({ ...ask, ...override } as never))._unsafeUnwrapErr();
+
+      expect(error.getCombinedCode()).toBe(code);
+      expect(calls).toEqual([]);
+    });
+
+    it('fails when a question has no answer in the response', async () => {
+      answerWith({ answers: {} });
+
+      const error = (await LLM.safeDecide(ask))._unsafeUnwrapErr();
+
+      expect(error).toBeInstanceOf(Oops.Panic);
+      expect(error.internalDetails).toContain('Missing answer for question "ok" in OpenRouter');
+    });
+
+    it('lets only openai, openrouter and unnarrowed models answer with a refusal', () => {
+      type CanRefuse<M extends DecisionModelKey> =
+        Extract<MapQuestionToAnswer<NoulQuestion, M>, RefusalAnswer> extends never ? false : true;
+      const canRefuse: [
+        CanRefuse<TypeSafeDecisionModelKey>,
+        CanRefuse<GoogleDecisionModelKey>,
+        CanRefuse<OpenAIDecisionModelKey>,
+        CanRefuse<OpenRouterDecisionModelKey>,
+        CanRefuse<DecisionModelKey>,
+      ] = [false, false, true, true, true];
+
+      // Never run: the compiler checks the types `LLM.decide` infers from the model.
+      const inferred = async () => {
+        const typesafe = await LLM.decide({ ...ask, model: 'typesafe:jev-1.14.0' });
+        const openrouter = await LLM.decide(ask);
+        // @ts-expect-error an answer that may be a refusal has no probability until narrowed
+        return [typesafe.answers.ok.probability, openrouter.answers.ok.probability];
+      };
+
+      expect(canRefuse).toHaveLength(5);
+      expect(inferred).toBeFunction();
+    });
+
+    it('rejects media, question types and options it does not support at compile time', () => {
+      const base = { id: 'compile-openrouter', model, questions: { ok: D.noul('is valid?') } } as const;
+      const invalid: Array<DecideParams<typeof model>> = [
+        // @ts-expect-error D.box is only supported on typesafe:* models
+        { ...base, input: 'x', questions: { ok: D.box('find') } },
+        // @ts-expect-error D.pdf is only supported on google:* models
+        { ...base, input: [D.pdf('x')] },
+        // @ts-expect-error D.audio is only supported on google:* models
+        { ...base, input: [D.audio('x', { mediaType: 'audio/mp3' })] },
+        // @ts-expect-error D.video is only supported on google:* models
+        { ...base, input: [D.video('x')] },
+        // @ts-expect-error D.fileUri is only supported on google:* models
+        { ...base, input: [D.fileUri('gs://b/a.png', { mediaType: 'image/png' })] },
+        // @ts-expect-error the zero-data-retention rule has no switch
+        { ...base, input: 'x', providerOptions: { openrouter: { zdr: false } } },
+        // @ts-expect-error provider routing cannot be overridden
+        { ...base, input: 'x', providerOptions: { openrouter: { provider: {} } } },
+      ];
+
+      expect(invalid).toHaveLength(7);
+    });
   });
 });

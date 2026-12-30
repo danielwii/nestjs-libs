@@ -85,9 +85,13 @@ describe('LLM.decide Live 3-Provider Probe (TypeSafe / Google / OpenAI)', () => 
 
     expect(res.isOk()).toBe(true);
     const data = res._unsafeUnwrap();
-    expect(data.answers.isBillingIssue.probability).toBeGreaterThan(0.7);
-    expect(data.answers.department.choice).toBe('billing');
-    expect(data.answers.urgency.probabilities.length).toBe(3);
+    const { isBillingIssue, department, urgency } = data.answers;
+    if (isBillingIssue.type === 'refusal' || department.type === 'refusal' || urgency.type === 'refusal') {
+      throw new Error(`OpenAI refused a probe question: ${JSON.stringify(data.answers)}`);
+    }
+    expect(isBillingIssue.probability).toBeGreaterThan(0.7);
+    expect(department.choice).toBe('billing');
+    expect(urgency.probabilities.length).toBe(3);
     expect(data.usage.inputTokens).toBeGreaterThan(0);
     expect(data.usage.cost).toBeGreaterThan(0);
   }, 30_000);
