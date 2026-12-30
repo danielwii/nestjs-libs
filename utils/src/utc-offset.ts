@@ -21,8 +21,15 @@
  */
 
 const SPELLED_OFFSET = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
-const ZERO_OFFSET_ZONE = /^(?:Etc\/)?(?:UTC|UCT|GMT(?:[+-]?0)?|Universal|Zulu|Greenwich)$/i;
-const SIGNED_OFFSET_ZONE = /^Etc\/GMT(?:\+(?:[1-9]|1[0-2])|-(?:[1-9]|1[0-4]))$/i;
+
+const ZERO_OFFSET_NAMES = ['utc', 'gmt', 'gmt0', 'gmt+0', 'gmt-0', 'uct', 'universal', 'zulu', 'greenwich'];
+
+/** Every IANA zone name with a constant offset, lower-cased. A closed list, so there is no pattern to loosen. */
+const FIXED_OFFSET_ZONES: ReadonlySet<string> = new Set([
+  ...ZERO_OFFSET_NAMES.flatMap((name) => [name, `etc/${name}`]),
+  ...Array.from({ length: 12 }, (_, index) => `etc/gmt+${index + 1}`),
+  ...Array.from({ length: 14 }, (_, index) => `etc/gmt-${index + 1}`),
+]);
 
 /** Minutes east of UTC for a spelled offset — `UTC+8`, `GMT-05:30`, `UTC+0530`, `+08:00`. Null when the text is not one. */
 export function parseUtcOffsetMinutes(value: string | null | undefined): number | null {
@@ -43,6 +50,5 @@ export function parseUtcOffsetMinutes(value: string | null | undefined): number 
  * links them to those places, whose offsets have changed (local mean time, daylight saving, a new standard time).
  */
 export function isFixedOffsetZone(zone: string | null | undefined): boolean {
-  const name = zone?.trim() ?? '';
-  return ZERO_OFFSET_ZONE.test(name) || SIGNED_OFFSET_ZONE.test(name);
+  return FIXED_OFFSET_ZONES.has(zone?.trim().toLowerCase() ?? '');
 }
