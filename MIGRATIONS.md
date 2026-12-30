@@ -1,5 +1,17 @@
 # Migrations
 
+## `isFixedOffsetZone` matches the IANA fixed-offset names only
+
+`isFixedOffsetZone` (`@app/utils/utc-offset`) now matches exactly the names whose offset never changes.
+
+- **Now `true`:** the other zero-offset names, with and without `Etc/`: `GMT0`, `GMT+0`, `GMT-0`, `UCT`, `Universal`, `Zulu`, `Greenwich` (`UTC`, `GMT`, `Etc/UTC`, `Etc/GMT` already matched).
+- **Now `false`:** names outside IANA that used to match, such as `Etc/GMT+13`, `Etc/GMT-15` and `Etc/GMT+08`. `Temporal` rejects them as time zones.
+- **Unchanged:** `EST`, `MST` and `HST` stay `false`; in current tzdata they are links to places whose offsets have changed.
+
+### Migrating
+
+- Nothing to change unless a caller relied on an out-of-range or zero-padded `Etc/GMT±N` name returning `true`.
+
 ## `@SchemaGqlType()` is now required on `createSchemaInputType()` / `createSchemaArgsType()` subclasses, and `@nestjs/graphql` requires `^14.3.0`
 
 Subclasses of `createSchemaInputType()` and `createSchemaArgsType()` no longer auto-promote through `@nestjs/graphql`'s private storage (`GqlLazyMetadataStorageHost` / `TypeMetadataStorage`). Instead, annotate every concrete subclass explicitly with `@SchemaGqlType()` from `@app/nest/contract` (or `@app/nest/contract/schema-gql`).
