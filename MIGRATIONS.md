@@ -10,7 +10,7 @@
 ### Migrating
 
 - Callers that read `probability`, `choice` or `score` from an `openai:*` answer must first check `type !== 'refusal'`.
-- Callers that relied on an `AI03` error to stop on a refusal must handle the refusal answer; `AI03` is still raised for HTTP safety blocks.
+- Callers that relied on an `AI03` error to stop on a refusal must handle the refusal answer; `AI03` is still raised when a whole request is blocked.
 
 ## `isFixedOffsetZone` matches the IANA fixed-offset names only
 
