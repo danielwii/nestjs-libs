@@ -10,11 +10,13 @@ import { D } from './d';
 import { setDecideFetcherForTest } from './decide.client';
 import { classifyDecideError, DecideHttpError } from './decide.errors';
 
+import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Result } from 'neverthrow';
+import { z } from 'zod';
 
 import type {
   DecideParams,
@@ -28,7 +30,6 @@ import type {
   ScoreAnswer,
   TypeSafeDecisionModelKey,
 } from './decide.types';
-import type { OopsError } from '@app/nest/exceptions/oops-error';
 
 describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => {
   const prevTypeSafeKey = SysEnv.AI_TYPESAFE_API_KEY;
@@ -1136,42 +1137,89 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     const model = 'openrouter:openai/gpt-6-luna-decisions';
     const servedModel = 'openai/gpt-6-luna-decisions-20261006';
     const policy = { only: ['openai'], zdr: true, data_collection: 'deny' };
-    /** A minimal JFIF file: `FF D8 FF E0 … FF D9`. */
-    const jpeg = Uint8Array.of(
-      ...[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01],
-      ...[0x00, 0x01, 0x00, 0x00, 0xff, 0xd9],
-    );
-    const jpegUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==';
+    // 1×1 pictures that real decoders accept.
+    const jpegBase64 =
+      '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAHCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADoDFU3/2Q==';
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQMAAAAl21bKAAAAA1BMVEX/AAAZ4gk3AAAACklEQVQI12NgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==';
+    const jpeg = Buffer.from(jpegBase64, 'base64');
+    const png = Buffer.from(pngBase64, 'base64');
     const childPwd = isolatedPwd();
 
-    /** Why the service would turn the request down, from its contract: `POST`, JSON, a bearer key, a real image. */
-    function rejection(init: RequestInit | undefined): { status: number; message: string } | undefined {
+    const wireRequest = z.object({
+      model: z.string().min(1),
+      state: z.union([z.string(), z.array(z.unknown()), z.record(z.string(), z.unknown())]),
+      questions: z
+        .record(z.string(), z.object({ type: z.enum(['noul', 'choice', 'score']), instructions: z.string() }))
+        .refine((questions) => Object.keys(questions).length > 0),
+    });
+    const imagePart = z.object({ type: z.literal('image_url'), image_url: z.object({ url: z.string() }) });
+
+    /** Whether a data URL holds a complete picture of the type it declares. */
+    async function isWholeImage(url: string): Promise<boolean> {
+      const [, format, data] = /^data:image\/(jpeg|png);base64,(.+)$/.exec(url) ?? [];
+      if (!format || !data) return false;
+      const bytes = Buffer.from(data, 'base64');
+      // The decoder accepts a JPEG that lost its last bytes, so the end marker is checked too.
+      const trailer = format === 'png' ? '49454e44ae426082' : 'ffd9';
+      if (!bytes.toString('hex').endsWith(trailer)) return false;
+      try {
+        const image = new Bun.Image(bytes);
+        const declared = (await image.metadata()).format === format;
+        await image.png().bytes();
+        return declared;
+      } catch {
+        return false;
+      }
+    }
+
+    /** Why the service would turn the request down, from its contract. */
+    async function rejection(
+      init: RequestInit | undefined,
+      answerKeys: readonly string[] | undefined,
+    ): Promise<{ status: number; message: string } | undefined> {
       const headers = new Headers(init?.headers);
       if (init?.method !== 'POST') return { status: 405, message: 'method not allowed' };
       if (headers.get('content-type') !== 'application/json') return { status: 415, message: 'expected JSON' };
       if (!headers.get('authorization')?.startsWith('Bearer ')) return { status: 401, message: 'missing bearer key' };
-      const body = JSON.parse(String(init.body)) as { state: unknown };
-      const images = JSON.stringify(body.state).match(/data:image\/jpeg;base64,[^"]*/g) ?? [];
-      if (images.some((url) => !url.startsWith('data:image/jpeg;base64,/9j/'))) {
-        return { status: 400, message: 'image bytes do not match the declared type' };
+      const request = wireRequest.safeParse(JSON.parse(String(init.body)));
+      if (!request.success) return { status: 400, message: 'not a DecisionsV1Request' };
+      for (const item of Array.isArray(request.data.state) ? request.data.state : []) {
+        const part = imagePart.safeParse(item);
+        if (part.success && !(await isWholeImage(part.data.image_url.url))) {
+          return { status: 400, message: 'not a whole image of the declared type' };
+        }
+      }
+      const asked = Object.keys(request.data.questions).sort().join();
+      if (answerKeys && asked !== [...answerKeys].sort().join()) {
+        return { status: 400, message: 'the canned answers are not for these questions' };
       }
       return undefined;
     }
 
-    /** Serves `body` to a request the service would accept; used directly only for error and malformed responses. */
-    function respondWith(body: unknown, status = 200) {
+    function serve(body: unknown, status: number, answerKeys?: readonly string[]) {
       const calls: Array<{ url: string; headers: unknown; body: unknown }> = [];
       setDecideFetcherForTest(async (input, init) => {
         calls.push({ url: String(input), headers: init?.headers, body: JSON.parse(String(init?.body)) });
-        const rejected = rejection(init);
+        const rejected = await rejection(init, answerKeys);
         if (rejected) return Response.json({ error: rejected }, { status: rejected.status });
         return Response.json(body, { status });
       });
       return calls;
     }
 
+    /** The service: it turns down what the contract does not allow and answers the questions it was asked. */
+    function respondWith(body: ReturnType<typeof response>) {
+      return serve(body, 200, Object.keys(body.answers));
+    }
+
+    /** An error reply, or one the contract does not allow. The request is still checked. */
+    function replyWith(body: unknown, status = 200) {
+      return serve(body, status);
+    }
+
     /** A `DecisionsV1Response` with every field the OpenAPI document requires. */
-    function response(answers: unknown, usage: Record<string, unknown> = {}) {
+    function response(answers: Record<string, unknown>, usage: Record<string, unknown> = {}) {
       return {
         id: 'gen-decision-1',
         model: servedModel,
@@ -1217,7 +1265,11 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       const result = await LLM.decide({
         id: 'openrouter-wire',
         model,
-        input: [D.text('Look at this:'), D.image(jpeg, { mediaType: 'image/jpeg' })],
+        input: [
+          D.text('Look at this:'),
+          D.image(jpeg, { mediaType: 'image/jpeg' }),
+          D.image(png, { mediaType: 'image/png' }),
+        ],
         questions: {
           ok: D.noul('Is it ok?', { yes: 'fine' }),
           both: D.noul('Is it urgent?', { yes: 'blocks work', no: 'can wait' }),
@@ -1236,7 +1288,11 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer openrouter-test-key' },
           body: {
             model: 'openai/gpt-6-luna-decisions',
-            state: ['Look at this:', { type: 'image_url', image_url: { url: jpegUrl } }],
+            state: [
+              'Look at this:',
+              { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${jpegBase64}` } },
+              { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBase64}` } },
+            ],
             questions: {
               ok: { type: 'noul', instructions: 'Is it ok?', criteria: { true: 'fine', false: null } },
               both: {
@@ -1268,6 +1324,19 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         urgency: { type: 'score', score: 1.5, normalizedScore: 0.75, probabilities: [0, 0.5, 0.5] },
       });
       expect(result.model).toBe(servedModel);
+    });
+
+    it.each([
+      ['a JPEG with no picture in it', Buffer.concat([jpeg.subarray(0, 20), jpeg.subarray(-2)]), 'image/jpeg'],
+      ['a JPEG cut off before its end', jpeg.subarray(0, -6), 'image/jpeg'],
+      ['a PNG cut off before its end', png.subarray(0, -12), 'image/png'],
+      ['a PNG declared as a JPEG', png, 'image/jpeg'],
+    ] as const)('has the service double turn down %s', async (_name, bytes, mediaType) => {
+      respondWith(response(okAnswer));
+
+      const error = (await LLM.safeDecide({ ...ask, input: [D.image(bytes, { mediaType })] }))._unsafeUnwrapErr();
+
+      expect(extractSanitizedApiErrorDiagnostics(error)).toMatchObject({ statusCode: 400 });
     });
 
     it('pins google/gemini-decision-2 to Vertex, and takes its answer and reported cost', async () => {
@@ -1391,7 +1460,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
           loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
         });
         setDecideFetcherForTest(async () =>
-          Response.json({ answers: { ok: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 1000 } }),
+          Response.json(${JSON.stringify(response(okAnswer, { input_tokens: 1000, cost: undefined }))}),
         );
         await LLM.decide({ id: 'child', model, input: 'x', questions: { ok: D.noul('ok?') } });
         console.log(JSON.stringify({
@@ -1408,7 +1477,8 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       });
 
       expect(child.stderr.toString()).toBe('');
-      const out = JSON.parse(child.stdout.toString().trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
+      const printed: unknown = JSON.parse(child.stdout.toString().trim().split('\n').at(-1) ?? '{}');
+      const out = z.object({ priceable: z.boolean(), end: z.string() }).parse(printed);
       expect(out.priceable).toBe(true);
       expect(out.end).toContain('tokens=1000');
       expect(out.end).not.toContain('cost=');
@@ -1460,45 +1530,70 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         () => D.choiceBand(refusal, { minProbability: 2 }),
       ]) {
         const error = Result.fromThrowable(run, (thrown) => thrown)()._unsafeUnwrapErr();
-        expect(error).toBeInstanceOf(Oops.Panic);
-        expect((error as OopsError).getCombinedCode()).toBe('0x0403GN08');
+        assert(error instanceof Oops.Panic);
+        expect(error.getCombinedCode()).toBe('0x0403GN08');
       }
     });
 
     const choiceQuestions = { ok: D.choice('Which?', ['a', 'b']) };
     const scoreQuestions = { ok: D.score('How much?', ['low', 'high']) };
     const choiceAnswer = { type: 'choice', choice: 'a', probabilities: { a: 0.6, b: 0.4 } };
-    const scoreAnswer = { type: 'score', score: 0.5, probabilities: [0.5, 0.5] };
+    const scoreAnswer = { type: 'score', score: 0.5, probabilities: { '0': 0.5, '1': 0.5 } };
+    const choiceCase = (answer: object) => [response({ ok: answer }), { questions: choiceQuestions }] as const;
+    const scoreCase = (answer: object) => [response({ ok: answer }), { questions: scoreQuestions }] as const;
 
     it.each([
-      ['an answer of another type', response({ ok: { type: 'choice', noul: 0.9 } }), {}, '"ok"'],
-      ['an answer without a type', response({ ok: { noul: 0.9 } }), {}, '"ok"'],
-      ['a probability above 1', response({ ok: { type: 'noul', noul: 2 } }), {}, '"ok"'],
-      ['a probability below 0', response({ ok: { type: 'noul', noul: -0.1 } }), {}, '"ok"'],
+      ['an answer of another type', response({ ok: choiceAnswer }), {}, '"ok"'],
+      ['an answer without a type', response({ ok: { noul: 0.9 } }), {}, 'answers.ok.type:'],
+      ['another provider’s type', response({ ok: { type: 'predicate', probability: 0.9 } }), {}, 'answers.ok.type:'],
+      [
+        'a noul above 1 beside a usable probability',
+        response({ ok: { type: 'noul', noul: 2, probability: 0.7 } }),
+        {},
+        'answers.ok.noul:',
+      ],
+      ['a probability below 0', response({ ok: { type: 'noul', noul: -0.1 } }), {}, 'answers.ok.noul:'],
       [
         'an option probability above 1',
-        response({ ok: { ...choiceAnswer, probabilities: { a: 2, b: 0 } } }),
-        { questions: choiceQuestions },
-        '"ok"',
+        ...choiceCase({ ...choiceAnswer, probabilities: { a: 2, b: 0 } }),
+        'answers.ok.probabilities.a:',
       ],
       [
-        'a score above its scale',
-        response({ ok: { ...scoreAnswer, score: 2 } }),
-        { questions: scoreQuestions },
-        '"ok"',
+        'an undeclared option above 1',
+        ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, extra: 1.5 } }),
+        'answers.ok.probabilities.extra:',
       ],
+      ['a choice without probabilities', ...choiceCase({ type: 'choice', choice: 'a' }), 'answers.ok.probabilities:'],
+      ['a choice missing an option', ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6 } }), 'option "b"'],
+      ['a winner that is not an option', ...choiceCase({ ...choiceAnswer, choice: 'z' }), 'winning choice'],
+      ['a score above its scale', ...scoreCase({ ...scoreAnswer, score: 2 }), 'answers.ok.score:'],
       [
         'a level probability above 1',
-        response({ ok: { ...scoreAnswer, probabilities: [2, 0] } }),
-        { questions: scoreQuestions },
-        '"ok"',
+        ...scoreCase({ ...scoreAnswer, probabilities: { '0': 2, '1': 0 } }),
+        'answers.ok.probabilities.0:',
       ],
+      [
+        'an undeclared level above 1',
+        ...scoreCase({ ...scoreAnswer, probabilities: { '0': 0.5, '1': 0.5, extra: 1.5 } }),
+        'answers.ok.probabilities.extra:',
+      ],
+      ['no model name', { ...response(okAnswer), model: undefined }, {}, 'model:'],
       ['a numeric model name', { ...response(okAnswer), model: 42 }, {}, 'model:'],
+      ['no usage', { ...response(okAnswer), usage: undefined }, {}, 'usage:'],
+      ['no output token count', response(okAnswer, { output_tokens: undefined }), {}, 'usage.output_tokens:'],
+      ['a fractional token count', response(okAnswer, { input_tokens: 10.5 }), {}, 'usage.input_tokens:'],
       ['a token count that is not a number', response(okAnswer, { input_tokens: 'bad' }), {}, 'usage.input_tokens:'],
       ['a negative token count', response(okAnswer, { output_tokens: -1 }), {}, 'usage.output_tokens:'],
+      [
+        'a negative cached token count',
+        response(okAnswer, { input_tokens_details: { cached_tokens: -1 } }),
+        {},
+        'usage.input_tokens_details.cached_tokens:',
+      ],
+      ['no answers', { ...response(okAnswer), answers: undefined }, {}, 'answers:'],
       ['no answer for a question', response({}), {}, '"ok"'],
     ])('fails on %s', async (_name, body, override, named) => {
-      respondWith(body);
+      replyWith(body);
 
       const error = (await decideUnchecked({ ...ask, ...override }))._unsafeUnwrapErr();
 
@@ -1507,22 +1602,82 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       expect(error.internalDetails).toContain(named);
     });
 
+    const typesafe = 'typesafe:jev-1.14.0';
+    const answered = (ok: object) => ({ answers: { ok } });
+    const levelEntries = [
+      { value: 0, probability: 0.5 },
+      { value: 1, probability: 0.5 },
+      { value: 7, probability: 1.5 },
+    ];
+
     it.each([
       [
         'a TypeSafe box confidence above 1',
-        'typesafe:jev-1.14.0',
-        { type: 'box', box: null, confidence: 2 },
+        typesafe,
+        answered({ type: 'box', box: null, confidence: 2 }),
         D.box('where'),
+        'answers.ok.confidence:',
       ],
       [
         'a TypeSafe box edge above 1',
-        'typesafe:jev-1.14.0',
-        { type: 'box', box: { top: 0, bottom: 2, left: 0, right: 1 }, confidence: 0.5 },
+        typesafe,
+        answered({ type: 'box', box: { top: 0, bottom: 2, left: 0, right: 1 }, confidence: 0.5 }),
         D.box('where'),
+        'answers.ok.box.1:',
       ],
-      ['a refusal from Google, which has none', 'google:gemini-decision-1', { type: 'refusal' }, D.noul('ok?')],
-    ])('fails on %s', async (_name, otherModel, answer, question) => {
-      setDecideFetcherForTest(async () => Response.json({ answers: { ok: answer } }));
+      ['a TypeSafe noul above 1', typesafe, answered({ noul: 2 }), D.noul('ok?'), 'answers.ok.probability:'],
+      [
+        'an undeclared TypeSafe option above 1',
+        typesafe,
+        answered({ choice: 'a', probabilities: { a: 0.6, b: 0.4, extra: 1.5 } }),
+        choiceQuestions.ok,
+        'answers.ok.probabilities.extra:',
+      ],
+      [
+        'an undeclared TypeSafe level above 1',
+        typesafe,
+        answered({ score: 0.5, probabilities: { '0': 0.5, '1': 0.5, extra: 1.5 } }),
+        scoreQuestions.ok,
+        'answers.ok.probabilities.extra:',
+      ],
+      [
+        'a TypeSafe level entry above 1',
+        typesafe,
+        answered({ score: 0.5, probabilities: levelEntries }),
+        scoreQuestions.ok,
+        'answers.ok.probabilities.2:',
+      ],
+      [
+        'a TypeSafe score above its scale',
+        typesafe,
+        answered({ score: 2, probabilities: [0.5, 0.5] }),
+        scoreQuestions.ok,
+        'answers.ok.score:',
+      ],
+      [
+        'a TypeSafe score below 0',
+        typesafe,
+        answered({ score: -1, probabilities: [0.5, 0.5] }),
+        scoreQuestions.ok,
+        'answers.ok.score:',
+      ],
+      ['a numeric TypeSafe model name', typesafe, { ...answered({ noul: 0.9 }), model: 42 }, D.noul('ok?'), 'model:'],
+      [
+        'a negative TypeSafe token count',
+        typesafe,
+        { ...answered({ noul: 0.9 }), usage: { input_tokens: -1 } },
+        D.noul('ok?'),
+        'usage.input_tokens:',
+      ],
+      [
+        'a refusal from Google, which has none',
+        'google:gemini-decision-1',
+        answered({ type: 'refusal', probability: 0.9 }),
+        D.noul('ok?'),
+        'answers.ok.type:',
+      ],
+    ])('fails on %s', async (_name, otherModel, body, question, named) => {
+      setDecideFetcherForTest(async () => Response.json(body));
 
       const error = (
         await decideUnchecked({ ...ask, model: otherModel, questions: { ok: question } })
@@ -1530,6 +1685,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
 
       expect(error).toBeInstanceOf(Oops.Panic);
       expect(error.getCombinedCode()).toBe('0x0305GN10');
+      expect(error.internalDetails).toContain(named);
     });
 
     it.each([
@@ -1542,17 +1698,21 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         [{ type: 'text', text: 'invoice' }],
         [{ type: 'file', data: 'abc', mediaType: 'image/png' }],
       ]) {
-        let body: Record<string, unknown> = {};
-        setDecideFetcherForTest(async (_url, init) => {
-          body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-          return Response.json({
-            answers: target.startsWith('openai:')
-              ? [{ type: 'predicate', name: 'ok', probability: 0.9 }]
-              : { ok: { type: 'noul', noul: 0.9 } },
+        let sent: unknown;
+        const openrouterCalls = target === model ? respondWith(response(okAnswer)) : undefined;
+        if (!openrouterCalls) {
+          setDecideFetcherForTest(async (_url, init) => {
+            sent = JSON.parse(String(init?.body));
+            return Response.json({
+              answers: target.startsWith('openai:')
+                ? [{ type: 'predicate', name: 'ok', probability: 0.9 }]
+                : { ok: { type: 'noul', noul: 0.9 } },
+            });
           });
-        });
+        }
 
         expect((await decideUnchecked({ ...ask, model: target, input })).isOk()).toBe(true);
+        const body = z.record(z.string(), z.unknown()).parse(openrouterCalls ? openrouterCalls[0]?.body : sent);
         expect(body[field]).toEqual(stringified ? JSON.stringify(input) : input);
         expect(isDecisionInputPartArray(input)).toBe(false);
       }
@@ -1586,7 +1746,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       [400, Oops.Panic, '0x0305AI01'],
       [422, Oops.Panic, '0x0305AI01'],
     ] as const)('classifies HTTP %i', async (status, type, code) => {
-      respondWith({ error: { code: status, message: 'upstream said no' } }, status);
+      replyWith({ error: { code: status, message: 'upstream said no' } }, status);
 
       const error = (await LLM.safeDecide(ask))._unsafeUnwrapErr();
 
