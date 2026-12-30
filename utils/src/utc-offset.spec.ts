@@ -109,6 +109,7 @@ describe('isFixedOffsetZone', () => {
     'America/Los_Angeles',
     'Pacific/Honolulu',
     'America/Phoenix',
+    'America/Panama',
     'Europe/London',
     'Japan',
     'GB',

@@ -38,6 +38,9 @@ export function parseUtcOffsetMinutes(value: string | null | undefined): number 
 /**
  * True for the IANA zone names whose UTC offset never changes: a zero-offset name such as `UTC`, `Etc/GMT` or `Zulu`,
  * or `Etc/GMT+1`..`+12` / `-1`..`-14` (no leading zero). Case and surrounding blanks are ignored.
+ *
+ * `EST`, `MST` and `HST` are false, like `America/Panama`, `America/Phoenix` and `Pacific/Honolulu`: current tzdata
+ * links them to those places, whose offsets have changed (local mean time, daylight saving, a new standard time).
  */
 export function isFixedOffsetZone(zone: string | null | undefined): boolean {
   const name = zone?.trim() ?? '';
