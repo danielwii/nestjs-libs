@@ -1,4 +1,7 @@
+import { isolatedPwd } from '../../../env/src/testing/isolated-pwd';
+
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'bun:test';
@@ -21,9 +24,13 @@ interface CaptureSpan {
   attributes: Record<string, unknown>;
 }
 
+const childPwd = isolatedPwd();
+const parentPwdWithDotEnv = isolatedPwd();
+
 function runFixture(file: string, args: string[] = []) {
   const result = spawnSync(process.execPath, [join(import.meta.dir, file), ...args], {
     cwd: join(import.meta.dir, '../../..'),
+    env: { ...process.env, PWD: childPwd },
     encoding: 'utf8',
   });
   expect(result.status).toBe(0);
@@ -90,12 +97,26 @@ describe('AI SDK OTel integration', () => {
     expect(optIn).toContain('output-probe-case-opt-in');
   });
 
+  it("does not let a child load the .env files of the parent's PWD", () => {
+    writeFileSync(join(parentPwdWithDotEnv, '.env.test'), 'LIBS_PARENT_PWD_PROBE=1\n');
+    const originalPwd = process.env.PWD;
+    process.env.PWD = parentPwdWithDotEnv;
+    try {
+      // runFixture asserts an empty stderr, where dotenvx reports every file it loads
+      runFixture('llm-telemetry-capture.integration.fixture.ts');
+    } finally {
+      if (originalPwd === undefined) delete process.env.PWD;
+      else process.env.PWD = originalPwd;
+    }
+  });
+
   it.each(['ai', '@ai-sdk/otel'] as const)(
     'loads the boot helper when optional package %s is absent',
     (packageName) => {
       const fixture = join(import.meta.dir, 'ai-sdk-otel.missing.fixture.ts');
       const result = spawnSync(process.execPath, [fixture, packageName], {
         cwd: join(import.meta.dir, '../../..'),
+        env: { ...process.env, PWD: childPwd },
         encoding: 'utf8',
       });
 

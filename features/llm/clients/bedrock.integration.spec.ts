@@ -12,6 +12,7 @@ import 'reflect-metadata';
 import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
+import { isolatedPwd } from '../../../env/src/testing/isolated-pwd';
 import { registerModel } from '../types/model.types';
 import { statelessInstructions } from './index';
 import { LLM } from './llm.class';
@@ -124,6 +125,8 @@ function firstJsonBody(): Record<string, unknown> {
 
 const SIMPLE_MESSAGE = [{ role: 'user' as const, content: 'test' }];
 const TEST_INSTRUCTIONS = statelessInstructions({ id: 'bedrock-integration', text: 'You are a test assistant.' });
+
+const childPwd = isolatedPwd();
 
 describe('bedrock client', () => {
   it('M5: LLM.model() routes bedrock keys to the bedrock provider', () => {
@@ -484,6 +487,7 @@ describe('bedrock client', () => {
       cwd: rootDir,
       env: {
         ...process.env,
+        PWD: childPwd,
         AI_BEDROCK_API_KEY: '',
         AWS_BEARER_TOKEN_BEDROCK: '',
         AWS_ACCESS_KEY_ID: '',
@@ -706,8 +710,10 @@ describe('bedrock client', () => {
       }
     `;
     const proc = Bun.spawn([process.execPath, '-e', script], {
+      cwd: resolve(import.meta.dir, '../../..'),
       env: {
         ...process.env,
+        PWD: childPwd,
         AI_BEDROCK_API_KEY: '',
         AWS_BEARER_TOKEN_BEDROCK: '',
         AWS_ACCESS_KEY_ID: '',
@@ -759,8 +765,10 @@ describe('bedrock client', () => {
       }
     `;
     const proc = Bun.spawn([process.execPath, '-e', script], {
+      cwd: resolve(import.meta.dir, '../../..'),
       env: {
         ...process.env,
+        PWD: childPwd,
         AI_BEDROCK_API_KEY: '',
         AWS_BEARER_TOKEN_BEDROCK: '',
         AWS_ACCESS_KEY_ID: '',
@@ -815,8 +823,10 @@ describe('bedrock client', () => {
       console.log(JSON.stringify(capturedInit));
     `;
     const proc = Bun.spawn([process.execPath, '-e', script], {
+      cwd: resolve(import.meta.dir, '../../..'),
       env: {
         ...process.env,
+        PWD: childPwd,
         AI_BEDROCK_API_KEY: '',
         AWS_BEARER_TOKEN_BEDROCK: '',
         AWS_ACCESS_KEY_ID: '',

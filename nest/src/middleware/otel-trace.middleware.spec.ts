@@ -9,6 +9,7 @@
  * 4. Sentry 模式（SENTRY_DSN 已配置）：不自建 span，读取 active span（Sentry 建的）后写 header
  * 5. span 名与请求内日志的 spanName 用路由模板，不带原始 URL 里的 token / 查询串（真实 Nest app，子进程跑）
  */
+import { isolatedPwd } from '../../../env/src/testing/isolated-pwd';
 import { otelTraceMiddleware } from './otel-trace.middleware';
 
 import { spawnSync } from 'node:child_process';
@@ -44,6 +45,8 @@ function createMockReq(url: string, headers: Record<string, string> = {}): Reque
     headers,
   } as unknown as Request;
 }
+
+const childPwd = isolatedPwd();
 
 describe('otelTraceMiddleware', () => {
   // 所有测试默认在非 Sentry 模式下运行。Sentry 模式有单独的 describe block。
@@ -199,7 +202,7 @@ describe('otelTraceMiddleware span name (real Nest app, real tracer provider)', 
   const result = spawnSync(
     process.execPath,
     [join(import.meta.dir, 'otel-trace.middleware.fixture.ts'), PATH_TOKEN, QUERY_TOKEN],
-    { cwd: join(import.meta.dir, '../../..'), encoding: 'utf8' },
+    { cwd: join(import.meta.dir, '../../..'), env: { ...process.env, PWD: childPwd }, encoding: 'utf8' },
   );
   const output = (): FixtureOutput => {
     expect(result.status).toBe(0);
