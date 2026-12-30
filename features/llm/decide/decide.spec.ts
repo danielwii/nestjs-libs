@@ -834,7 +834,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         new Response(
           JSON.stringify({
             model: 'jev-1.14.0',
-            answers: { q: {} },
+            answers: { q: { type: 'noul' } },
             usage: { input_tokens: 10 },
           }),
           { status: 200 },
@@ -849,6 +849,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
     expect(missingNoulRes.isErr()).toBe(true);
     expect(missingNoulRes._unsafeUnwrapErr().oopsCode).toBe('GN10');
+    expect(missingNoulRes._unsafeUnwrapErr().internalDetails).toContain('answers.q.noul:');
 
     // 2. Missing probabilities map on choice answer
     setDecideFetcherForTest(
@@ -856,7 +857,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         new Response(
           JSON.stringify({
             model: 'jev-1.14.0',
-            answers: { c: { choice: 'a' } },
+            answers: { c: { type: 'choice', choice: 'a' } },
             usage: { input_tokens: 10 },
           }),
           { status: 200 },
@@ -871,6 +872,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
     expect(missingChoiceProbsRes.isErr()).toBe(true);
     expect(missingChoiceProbsRes._unsafeUnwrapErr().oopsCode).toBe('GN10');
+    expect(missingChoiceProbsRes._unsafeUnwrapErr().internalDetails).toContain('answers.c.probabilities:');
 
     // 3. Missing score level in probabilities map on score answer
     setDecideFetcherForTest(
@@ -878,7 +880,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         new Response(
           JSON.stringify({
             model: 'jev-1.14.0',
-            answers: { s: { score: 1, probabilities: { '0': 0.5 } } },
+            answers: { s: { type: 'score', score: 1, probabilities: { '0': 0.5 } } },
             usage: { input_tokens: 10 },
           }),
           { status: 200 },
@@ -893,6 +895,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
     expect(missingScoreLevelRes.isErr()).toBe(true);
     expect(missingScoreLevelRes._unsafeUnwrapErr().oopsCode).toBe('GN10');
+    expect(missingScoreLevelRes._unsafeUnwrapErr().internalDetails).toContain('answers.s.probabilities.1:');
   });
 
   it('distinguishes ordinary JSON records from decision parts through the public LLM export', () => {
@@ -902,16 +905,15 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
 
   it('disambiguates domain JSON arrays with type="text" or type="file" from branded D.* multimodal parts (F4 / #4549863171)', async () => {
     let capturedBody: Record<string, unknown> | undefined;
-    setDecideFetcherForTest(async (_url, init) => {
-      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return new Response(
-        JSON.stringify({
-          model: 'gemini-decision-1',
-          answers: { ok: { probability: 0.9 } },
-          usage_metadata: { prompt_token_count: 12 },
-        }),
-        { status: 200 },
-      );
+    const answerWith = (body: object) =>
+      setDecideFetcherForTest(async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json(body);
+      });
+    answerWith({
+      model: 'gemini-decision-1',
+      answers: { ok: { type: 'noul', noul: 0.9 } },
+      usage_metadata: { prompt_token_count: 12 },
     });
 
     // 1. Domain JSON array starting with { type: 'file', id: 'doc_1' } on Google must be JSON-serialized as input string
@@ -929,6 +931,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       { type: 'text', text: 'x' },
       { type: 'event', value: 1 },
     ];
+    answerWith({ model: 'jev-1.14.0', answers: { ok: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 12 } });
     await LLM.decide({
       id: 'f4-mixed-domain-array',
       model: 'typesafe:jev-1.14.0',
@@ -1133,6 +1136,21 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(badBinaryRes._unsafeUnwrapErr().getCombinedCode()).toBe('0x0403GN08');
   });
 
+  const choiceQuestions = { ok: D.choice('Which?', ['a', 'b']) };
+  const scoreQuestions = { ok: D.score('How much?', ['low', 'high']) };
+  const choiceAnswer = { type: 'choice', choice: 'a', probabilities: { a: 0.6, b: 0.4 } };
+  const scoreAnswer = { type: 'score', score: 0.5, probabilities: { '0': 0.5, '1': 0.5 } };
+  /** Fields a provider may add that say nothing about the answer. */
+  const extras = { evidence: [], provider: 'Google', id: 'req-1', truncated: false };
+  const answeredChoice = {
+    type: 'choice',
+    choice: 'a',
+    probabilities: { a: 0.6, b: 0.4 },
+    topProbability: 0.6,
+    margin: 0.2,
+  } as const;
+  const answeredScore = { type: 'score', score: 0.5, normalizedScore: 0.5, probabilities: [0.5, 0.5] } as const;
+
   describe('openrouter:openai/gpt-6-luna-decisions', () => {
     const model = 'openrouter:openai/gpt-6-luna-decisions';
     const servedModel = 'openai/gpt-6-luna-decisions-20261006';
@@ -1148,48 +1166,22 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
 
     const wireRequest = z.object({
       model: z.string().min(1),
-      state: z.union([z.string(), z.array(z.unknown()), z.record(z.string(), z.unknown())]),
+      state: z.union([z.string().min(1), z.array(z.unknown()).min(1), z.record(z.string(), z.unknown())]),
       questions: z
         .record(z.string(), z.object({ type: z.enum(['noul', 'choice', 'score']), instructions: z.string() }))
         .refine((questions) => Object.keys(questions).length > 0),
     });
-    const imagePart = z.object({ type: z.literal('image_url'), image_url: z.object({ url: z.string() }) });
-
-    /** Whether a data URL holds a complete picture of the type it declares. */
-    async function isWholeImage(url: string): Promise<boolean> {
-      const [, format, data] = /^data:image\/(jpeg|png);base64,(.+)$/.exec(url) ?? [];
-      if (!format || !data) return false;
-      const bytes = Buffer.from(data, 'base64');
-      // The decoder accepts a JPEG that lost its last bytes, so the end marker is checked too.
-      const trailer = format === 'png' ? '49454e44ae426082' : 'ffd9';
-      if (!bytes.toString('hex').endsWith(trailer)) return false;
-      try {
-        const image = new Bun.Image(bytes);
-        const declared = (await image.metadata()).format === format;
-        await image.png().bytes();
-        return declared;
-      } catch {
-        return false;
-      }
-    }
-
     /** Why the service would turn the request down, from its contract. */
-    async function rejection(
+    function rejection(
       init: RequestInit | undefined,
       answerKeys: readonly string[] | undefined,
-    ): Promise<{ status: number; message: string } | undefined> {
+    ): { status: number; message: string } | undefined {
       const headers = new Headers(init?.headers);
       if (init?.method !== 'POST') return { status: 405, message: 'method not allowed' };
       if (headers.get('content-type') !== 'application/json') return { status: 415, message: 'expected JSON' };
       if (!headers.get('authorization')?.startsWith('Bearer ')) return { status: 401, message: 'missing bearer key' };
       const request = wireRequest.safeParse(JSON.parse(String(init.body)));
       if (!request.success) return { status: 400, message: 'not a DecisionsV1Request' };
-      for (const item of Array.isArray(request.data.state) ? request.data.state : []) {
-        const part = imagePart.safeParse(item);
-        if (part.success && !(await isWholeImage(part.data.image_url.url))) {
-          return { status: 400, message: 'not a whole image of the declared type' };
-        }
-      }
       const asked = Object.keys(request.data.questions).sort().join();
       if (answerKeys && asked !== [...answerKeys].sort().join()) {
         return { status: 400, message: 'the canned answers are not for these questions' };
@@ -1201,7 +1193,7 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       const calls: Array<{ url: string; headers: unknown; body: unknown }> = [];
       setDecideFetcherForTest(async (input, init) => {
         calls.push({ url: String(input), headers: init?.headers, body: JSON.parse(String(init?.body)) });
-        const rejected = await rejection(init, answerKeys);
+        const rejected = rejection(init, answerKeys);
         if (rejected) return Response.json({ error: rejected }, { status: rejected.status });
         return Response.json(body, { status });
       });
@@ -1253,6 +1245,15 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     }
 
     it('compiles multimodal input and noul/choice/score questions, and normalizes the answers', async () => {
+      // The data URLs expected below carry whole pictures: a real decoder reads both fixtures.
+      for (const [bytes, format] of [
+        [jpeg, 'jpeg'],
+        [png, 'png'],
+      ] as const) {
+        const picture = new Bun.Image(bytes);
+        expect((await picture.metadata()).format).toBe(format);
+        await picture.png().bytes();
+      }
       const calls = respondWith(
         response({
           ok: { type: 'noul', noul: 0.9, confidence: 0.9 },
@@ -1326,19 +1327,6 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       expect(result.model).toBe(servedModel);
     });
 
-    it.each([
-      ['a JPEG with no picture in it', Buffer.concat([jpeg.subarray(0, 20), jpeg.subarray(-2)]), 'image/jpeg'],
-      ['a JPEG cut off before its end', jpeg.subarray(0, -6), 'image/jpeg'],
-      ['a PNG cut off before its end', png.subarray(0, -12), 'image/png'],
-      ['a PNG declared as a JPEG', png, 'image/jpeg'],
-    ] as const)('has the service double turn down %s', async (_name, bytes, mediaType) => {
-      respondWith(response(okAnswer));
-
-      const error = (await LLM.safeDecide({ ...ask, input: [D.image(bytes, { mediaType })] }))._unsafeUnwrapErr();
-
-      expect(extractSanitizedApiErrorDiagnostics(error)).toMatchObject({ statusCode: 400 });
-    });
-
     it('pins google/gemini-decision-2 to Vertex, and takes its answer and reported cost', async () => {
       const served = 'google/gemini-decision-2-20261215';
       const calls = respondWith({
@@ -1409,13 +1397,13 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     });
 
     it.each([
-      [0.00042, { cost: 0.00042, costSource: 'reported' as const }, 'cost=$0.000420(reported)'],
-      [0, { cost: 0, costSource: 'reported' as const }, 'cost=$0.000000(reported)'],
-      [undefined, {}, undefined],
-      [-1, {}, undefined],
-      ['0.5', {}, undefined],
-    ])('takes only a reported cost (%p) and never estimates one', async (cost, expected, logged) => {
-      respondWith(
+      [0.00042, { cost: 0.00042, costSource: 'reported' as const }, 'cost=$0.000420(reported)', respondWith],
+      [0, { cost: 0, costSource: 'reported' as const }, 'cost=$0.000000(reported)', respondWith],
+      [undefined, {}, undefined, respondWith],
+      [-1, {}, undefined, replyWith],
+      ['0.5', {}, undefined, replyWith],
+    ])('takes only a reported cost (%p) and never estimates one', async (cost, expected, logged, reply) => {
+      reply(
         response(okAnswer, {
           input_tokens: 100,
           output_tokens: 7,
@@ -1459,13 +1447,16 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
           sinks: { memory: (record) => void lines.push(record.message.join('')) },
           loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
         });
-        setDecideFetcherForTest(async () =>
-          Response.json(${JSON.stringify(response(okAnswer, { input_tokens: 1000, cost: undefined }))}),
-        );
+        let request;
+        setDecideFetcherForTest(async (_url, init) => {
+          request = { method: init.method, headers: init.headers, body: init.body };
+          return Response.json(${JSON.stringify(response(okAnswer, { input_tokens: 1000, cost: undefined }))});
+        });
         await LLM.decide({ id: 'child', model, input: 'x', questions: { ok: D.noul('ok?') } });
         console.log(JSON.stringify({
           priceable: getCostFromUsage({ inputTokens: 1000 }, model) > 0,
           end: lines.find((line) => line.includes('[LLM:end]')),
+          request,
         }));
       `;
 
@@ -1478,7 +1469,9 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
 
       expect(child.stderr.toString()).toBe('');
       const printed: unknown = JSON.parse(child.stdout.toString().trim().split('\n').at(-1) ?? '{}');
-      const out = z.object({ priceable: z.boolean(), end: z.string() }).parse(printed);
+      const request = z.object({ method: z.string(), headers: z.record(z.string(), z.string()), body: z.string() });
+      const out = z.object({ priceable: z.boolean(), end: z.string(), request }).parse(printed);
+      expect(rejection(out.request, ['ok'])).toBeUndefined();
       expect(out.priceable).toBe(true);
       expect(out.end).toContain('tokens=1000');
       expect(out.end).not.toContain('cost=');
@@ -1535,17 +1528,37 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
       }
     });
 
-    const choiceQuestions = { ok: D.choice('Which?', ['a', 'b']) };
-    const scoreQuestions = { ok: D.score('How much?', ['low', 'high']) };
-    const choiceAnswer = { type: 'choice', choice: 'a', probabilities: { a: 0.6, b: 0.4 } };
-    const scoreAnswer = { type: 'score', score: 0.5, probabilities: { '0': 0.5, '1': 0.5 } };
+    it('drops fields that say nothing about the answer', async () => {
+      respondWith({
+        ...response({
+          ok: { type: 'noul', noul: 0.9, ...extras },
+          route: { ...choiceAnswer, ...extras },
+          urgency: { ...scoreAnswer, legend: { '0': 'low', '1': ['high', { why: 'x' }] }, ...extras },
+          no: { type: 'refusal', ...extras },
+        }),
+        ...extras,
+      });
+
+      const result = await LLM.decide({
+        ...ask,
+        questions: { ...ask.questions, route: choiceQuestions.ok, urgency: scoreQuestions.ok, no: D.noul('b') },
+      });
+
+      expect(result.answers).toStrictEqual({
+        ok: { type: 'noul', probability: 0.9 },
+        route: answeredChoice,
+        urgency: answeredScore,
+        no: { type: 'refusal' },
+      });
+    });
+
     const choiceCase = (answer: object) => [response({ ok: answer }), { questions: choiceQuestions }] as const;
     const scoreCase = (answer: object) => [response({ ok: answer }), { questions: scoreQuestions }] as const;
 
     it.each([
-      ['an answer of another type', response({ ok: choiceAnswer }), {}, '"ok"'],
+      ['an answer of another type', response({ ok: choiceAnswer }), {}, 'answers.ok.type:'],
       ['an answer without a type', response({ ok: { noul: 0.9 } }), {}, 'answers.ok.type:'],
-      ['another provider’s type', response({ ok: { type: 'predicate', probability: 0.9 } }), {}, 'answers.ok.type:'],
+      ['another provider’s type', response({ ok: { type: 'predicate', noul: 0.9 } }), {}, 'answers.ok.type:'],
       [
         'a noul above 1 beside a usable probability',
         response({ ok: { type: 'noul', noul: 2, probability: 0.7 } }),
@@ -1559,13 +1572,22 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         'answers.ok.probabilities.a:',
       ],
       [
-        'an undeclared option above 1',
-        ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, extra: 1.5 } }),
-        'answers.ok.probabilities.extra:',
+        'an undeclared option',
+        ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, extra: 0 } }),
+        'answers.ok.probabilities:',
       ],
       ['a choice without probabilities', ...choiceCase({ type: 'choice', choice: 'a' }), 'answers.ok.probabilities:'],
-      ['a choice missing an option', ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6 } }), 'option "b"'],
-      ['a winner that is not an option', ...choiceCase({ ...choiceAnswer, choice: 'z' }), 'winning choice'],
+      [
+        'a choice missing an option',
+        ...choiceCase({ ...choiceAnswer, probabilities: { a: 0.6 } }),
+        'answers.ok.probabilities.b:',
+      ],
+      ['a winner that is not an option', ...choiceCase({ ...choiceAnswer, choice: 'z' }), 'answers.ok.choice:'],
+      [
+        'a winner named like an object member',
+        ...choiceCase({ ...choiceAnswer, choice: 'constructor' }),
+        'answers.ok.choice:',
+      ],
       ['a score above its scale', ...scoreCase({ ...scoreAnswer, score: 2 }), 'answers.ok.score:'],
       [
         'a level probability above 1',
@@ -1573,10 +1595,19 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         'answers.ok.probabilities.0:',
       ],
       [
-        'an undeclared level above 1',
-        ...scoreCase({ ...scoreAnswer, probabilities: { '0': 0.5, '1': 0.5, extra: 1.5 } }),
-        'answers.ok.probabilities.extra:',
+        'an undeclared level',
+        ...scoreCase({ ...scoreAnswer, probabilities: { '0': 0.5, '1': 0.5, '2': 0 } }),
+        'answers.ok.probabilities:',
       ],
+      ['level probabilities as a list', ...scoreCase({ ...scoreAnswer, probabilities: [0.5, 0.5] }), 'probabilities:'],
+      [
+        'a legend level the question does not have',
+        ...scoreCase({ ...scoreAnswer, legend: { '0': 'low', '1': 'high', '9': 'Z' } }),
+        'answers.ok.legend:',
+      ],
+      ['a refusal with a confidence', response({ ok: { type: 'refusal', confidence: 2 } }), {}, 'confidence:'],
+      ['a refusal that also answers', response({ ok: { type: 'refusal', noul: 0.9 } }), {}, 'answers.ok.noul:'],
+      ['a `__proto__` answer', response({ ...okAnswer, ['__proto__']: 2 }), {}, 'answers:'],
       ['no model name', { ...response(okAnswer), model: undefined }, {}, 'model:'],
       ['a numeric model name', { ...response(okAnswer), model: 42 }, {}, 'model:'],
       ['no usage', { ...response(okAnswer), usage: undefined }, {}, 'usage:'],
@@ -1591,97 +1622,11 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
         'usage.input_tokens_details.cached_tokens:',
       ],
       ['no answers', { ...response(okAnswer), answers: undefined }, {}, 'answers:'],
-      ['no answer for a question', response({}), {}, '"ok"'],
+      ['no answer for a question', response({}), {}, 'answers.ok:'],
     ])('fails on %s', async (_name, body, override, named) => {
       replyWith(body);
 
       const error = (await decideUnchecked({ ...ask, ...override }))._unsafeUnwrapErr();
-
-      expect(error).toBeInstanceOf(Oops.Panic);
-      expect(error.getCombinedCode()).toBe('0x0305GN10');
-      expect(error.internalDetails).toContain(named);
-    });
-
-    const typesafe = 'typesafe:jev-1.14.0';
-    const answered = (ok: object) => ({ answers: { ok } });
-    const levelEntries = [
-      { value: 0, probability: 0.5 },
-      { value: 1, probability: 0.5 },
-      { value: 7, probability: 1.5 },
-    ];
-
-    it.each([
-      [
-        'a TypeSafe box confidence above 1',
-        typesafe,
-        answered({ type: 'box', box: null, confidence: 2 }),
-        D.box('where'),
-        'answers.ok.confidence:',
-      ],
-      [
-        'a TypeSafe box edge above 1',
-        typesafe,
-        answered({ type: 'box', box: { top: 0, bottom: 2, left: 0, right: 1 }, confidence: 0.5 }),
-        D.box('where'),
-        'answers.ok.box.1:',
-      ],
-      ['a TypeSafe noul above 1', typesafe, answered({ noul: 2 }), D.noul('ok?'), 'answers.ok.probability:'],
-      [
-        'an undeclared TypeSafe option above 1',
-        typesafe,
-        answered({ choice: 'a', probabilities: { a: 0.6, b: 0.4, extra: 1.5 } }),
-        choiceQuestions.ok,
-        'answers.ok.probabilities.extra:',
-      ],
-      [
-        'an undeclared TypeSafe level above 1',
-        typesafe,
-        answered({ score: 0.5, probabilities: { '0': 0.5, '1': 0.5, extra: 1.5 } }),
-        scoreQuestions.ok,
-        'answers.ok.probabilities.extra:',
-      ],
-      [
-        'a TypeSafe level entry above 1',
-        typesafe,
-        answered({ score: 0.5, probabilities: levelEntries }),
-        scoreQuestions.ok,
-        'answers.ok.probabilities.2:',
-      ],
-      [
-        'a TypeSafe score above its scale',
-        typesafe,
-        answered({ score: 2, probabilities: [0.5, 0.5] }),
-        scoreQuestions.ok,
-        'answers.ok.score:',
-      ],
-      [
-        'a TypeSafe score below 0',
-        typesafe,
-        answered({ score: -1, probabilities: [0.5, 0.5] }),
-        scoreQuestions.ok,
-        'answers.ok.score:',
-      ],
-      ['a numeric TypeSafe model name', typesafe, { ...answered({ noul: 0.9 }), model: 42 }, D.noul('ok?'), 'model:'],
-      [
-        'a negative TypeSafe token count',
-        typesafe,
-        { ...answered({ noul: 0.9 }), usage: { input_tokens: -1 } },
-        D.noul('ok?'),
-        'usage.input_tokens:',
-      ],
-      [
-        'a refusal from Google, which has none',
-        'google:gemini-decision-1',
-        answered({ type: 'refusal', probability: 0.9 }),
-        D.noul('ok?'),
-        'answers.ok.type:',
-      ],
-    ])('fails on %s', async (_name, otherModel, body, question, named) => {
-      setDecideFetcherForTest(async () => Response.json(body));
-
-      const error = (
-        await decideUnchecked({ ...ask, model: otherModel, questions: { ok: question } })
-      )._unsafeUnwrapErr();
 
       expect(error).toBeInstanceOf(Oops.Panic);
       expect(error.getCombinedCode()).toBe('0x0305GN10');
@@ -1843,6 +1788,359 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
 
       void invalid;
       void invalidOnGemini;
+    });
+  });
+
+  describe('response decoding of TypeSafe, Google and OpenAI', () => {
+    const typesafe = 'typesafe:jev-1.14.0';
+    const google = 'google:gemini-decision-1';
+    const openai = 'openai:gpt-6-luna';
+
+    /** A reply that keys answers by question name (TypeSafe, Google). */
+    const keyed = (ok: unknown) => ({ answers: { ok } });
+    /** A reply that lists answers, each naming its question (OpenAI). */
+    const listed = (...answers: object[]) => ({ answers: answers.map((answer) => ({ name: 'ok', ...answer })) });
+
+    const noul = D.noul('ok?');
+    const choice = choiceQuestions.ok;
+    const score = scoreQuestions.ok;
+    const box = D.box('where');
+    const noulAnswer = { type: 'noul', noul: 0.9 };
+    const boxAnswer = { type: 'box', box: null, confidence: 0.5 };
+    const predicate = { type: 'predicate', probability: 0.9 };
+    const option = (value: string, probability: number) => ({ value, probability });
+    const level = (value: number, probability: number, label = String(value)) => ({ value, label, probability });
+    const listedChoice = { ...choiceAnswer, probabilities: [option('a', 0.6), option('b', 0.4)] };
+    const listedScore = { ...scoreAnswer, probabilities: [level(0, 0.5), level(1, 0.5)] };
+    const legend = { '0': 'low', '1': 'high' };
+
+    it.each([
+      [
+        typesafe,
+        'a noul above 1 beside a usable probability',
+        keyed({ type: 'noul', noul: 2, probability: 0.7 }),
+        noul,
+        'noul:',
+      ],
+      [
+        typesafe,
+        'a noul that also has a probability',
+        keyed({ ...noulAnswer, probability: 0.7 }),
+        noul,
+        'probability:',
+      ],
+      [typesafe, 'a choice that also has a noul', keyed({ ...choiceAnswer, noul: 0.9 }), choice, 'noul:'],
+      [typesafe, 'a score that also has a choice', keyed({ ...scoreAnswer, choice: 'a' }), score, 'choice:'],
+      [typesafe, 'a box that also has a noul', keyed({ ...boxAnswer, noul: 0.9 }), box, 'noul:'],
+      [typesafe, 'a noul that also has a distribution', keyed({ ...noulAnswer, probabilities: {} }), noul, 'ities:'],
+      [typesafe, 'a noul that also has a box', keyed({ ...noulAnswer, box: null }), noul, 'answers.ok.box:'],
+      [typesafe, 'a choice that also has a legend', keyed({ ...choiceAnswer, legend }), choice, 'answers.ok.legend:'],
+      [typesafe, 'a choice typed `score`', keyed({ ...choiceAnswer, type: 'score' }), choice, 'answers.ok.type:'],
+      [typesafe, 'a score typed `choice`', keyed({ ...scoreAnswer, type: 'choice' }), score, 'answers.ok.type:'],
+      [typesafe, 'a box typed `noul`', keyed({ ...boxAnswer, type: 'noul' }), box, 'answers.ok.type:'],
+      [typesafe, 'a box with no confidence field', keyed({ type: 'box', box: null }), box, 'answers.ok.confidence:'],
+      [typesafe, 'a noul confidence above 1', keyed({ ...noulAnswer, confidence: 2 }), noul, 'confidence:'],
+      [typesafe, 'a choice confidence above 1', keyed({ ...choiceAnswer, confidence: 2 }), choice, 'confidence:'],
+      [typesafe, 'a score confidence above 1', keyed({ ...scoreAnswer, confidence: 2 }), score, 'confidence:'],
+      [typesafe, 'a box confidence above 1', keyed({ ...boxAnswer, confidence: 2 }), box, 'answers.ok.confidence:'],
+      [typesafe, 'a box without a confidence', keyed({ ...boxAnswer, confidence: null }), box, 'confidence:'],
+      [typesafe, 'a box answer without `box`', keyed({ type: 'box', confidence: 0.5 }), box, 'answers.ok.box:'],
+      ...(['top', 'bottom', 'left', 'right'] as const).map(
+        (edge) =>
+          [
+            typesafe,
+            `a box ${edge} edge above 1`,
+            keyed({ ...boxAnswer, box: { top: 0, bottom: 1, left: 0, right: 1, [edge]: 2 } }),
+            box,
+            `answers.ok.box.${edge}:`,
+          ] as const,
+      ),
+      [typesafe, 'a noul above 1', keyed({ type: 'noul', noul: 2 }), noul, 'answers.ok.noul:'],
+      [
+        typesafe,
+        'an undeclared option',
+        keyed({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, extra: 0 } }),
+        choice,
+        'answers.ok.probabilities:',
+      ],
+      [
+        typesafe,
+        'an undeclared level',
+        keyed({ ...scoreAnswer, probabilities: { '0': 0.5, '1': 0.5, '2': 0 } }),
+        score,
+        'answers.ok.probabilities:',
+      ],
+      [
+        typesafe,
+        'level probabilities as a list',
+        keyed({ ...scoreAnswer, probabilities: [0.5, 0.5] }),
+        score,
+        'answers.ok.probabilities:',
+      ],
+      [typesafe, 'a score above its scale', keyed({ ...scoreAnswer, score: 2 }), score, 'answers.ok.score:'],
+      [typesafe, 'a score below 0', keyed({ ...scoreAnswer, score: -1 }), score, 'answers.ok.score:'],
+      [
+        typesafe,
+        'a legend level the question does not have',
+        keyed({ ...scoreAnswer, legend: { ...legend, '9': 'Z' } }),
+        score,
+        'answers.ok.legend:',
+      ],
+      [
+        typesafe,
+        'a legend missing a level',
+        keyed({ ...scoreAnswer, legend: { '0': 'low' } }),
+        score,
+        'answers.ok.legend.1:',
+      ],
+      [
+        typesafe,
+        'a legend description that is a number',
+        keyed({ ...scoreAnswer, legend: { ...legend, '0': 7 } }),
+        score,
+        'answers.ok.legend.0:',
+      ],
+      [typesafe, 'a `__proto__` answer', { answers: { ok: noulAnswer, ['__proto__']: 2 } }, noul, 'answers:'],
+      [
+        typesafe,
+        'a `__proto__` option',
+        keyed({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, ['__proto__']: 2 } }),
+        choice,
+        'answers.ok.probabilities:',
+      ],
+      [
+        typesafe,
+        'a `__proto__` level',
+        keyed({ ...scoreAnswer, probabilities: { '0': 0.5, '1': 0.5, ['__proto__']: 2 } }),
+        score,
+        'answers.ok.probabilities:',
+      ],
+      [
+        typesafe,
+        'a `__proto__` legend level',
+        keyed({ ...scoreAnswer, legend: { ...legend, ['__proto__']: 'X' } }),
+        score,
+        'answers.ok.legend:',
+      ],
+      [typesafe, 'answers as a list', { answers: [] }, noul, 'answers:'],
+      [
+        typesafe,
+        'an option named like an object member and left out',
+        keyed({ type: 'choice', choice: 'b', probabilities: { b: 1 } }),
+        D.choice('Which?', ['constructor', 'b']),
+        'answers.ok.probabilities.constructor:',
+      ],
+      [
+        typesafe,
+        'a winner named like an object member',
+        keyed({ ...choiceAnswer, choice: 'constructor' }),
+        choice,
+        'answers.ok.choice:',
+      ],
+      [typesafe, 'a numeric model name', { ...keyed(noulAnswer), model: 42 }, noul, 'model:'],
+      [
+        typesafe,
+        'a negative token count',
+        { ...keyed(noulAnswer), usage: { input_tokens: -1 } },
+        noul,
+        'usage.input_tokens:',
+      ],
+      [google, 'an OpenAI `predicate`', keyed(predicate), noul, 'answers.ok.type:'],
+      [google, 'an answer without a type', keyed({ noul: 0.9 }), noul, 'answers.ok.type:'],
+      [google, 'a refusal, which it has none of', keyed({ type: 'refusal', noul: 0.9 }), noul, 'answers.ok.type:'],
+      [
+        google,
+        'a level list of the wrong length',
+        keyed({ ...scoreAnswer, probabilities: [0.5, 0.3, 0.2] }),
+        score,
+        'answers.ok.probabilities:',
+      ],
+      [
+        google,
+        'a listed level above 1',
+        keyed({ ...scoreAnswer, probabilities: [2, 0] }),
+        score,
+        'answers.ok.probabilities.0:',
+      ],
+      [google, 'a `__proto__` answer', { answers: { ok: noulAnswer, ['__proto__']: 2 } }, noul, 'answers:'],
+      [
+        google,
+        'a winner named like an object member',
+        keyed({ ...choiceAnswer, choice: 'toString' }),
+        choice,
+        'answers.ok.choice:',
+      ],
+      [openai, 'one question answered twice', listed(predicate, predicate), noul, 'answers.1:'],
+      [openai, 'an answer to a question not asked', listed(predicate, { ...predicate, name: 'x' }), noul, 'answers.1:'],
+      [openai, 'no answer for a question', listed(), noul, 'answers.ok:'],
+      [openai, 'answers under `decisions`', { decisions: listed(predicate).answers }, noul, 'answers:'],
+      [openai, 'a predicate above 1', listed({ ...predicate, probability: 2 }), noul, 'answers.ok.probability:'],
+      [openai, 'a `noul` type', listed({ type: 'noul', probability: 0.9 }), noul, 'answers.ok.type:'],
+      [openai, 'a predicate that also has a noul', listed({ ...predicate, noul: 0.9 }), noul, 'answers.ok.noul:'],
+      [openai, 'a choice that also has a score', listed({ ...listedChoice, score: 1 }), choice, 'answers.ok.score:'],
+      [openai, 'a score with a legend', listed({ ...listedScore, legend }), score, 'answers.ok.legend:'],
+      [openai, 'a predicate confidence above 1', listed({ ...predicate, confidence: 2 }), noul, 'confidence:'],
+      [
+        openai,
+        'an option listed twice, first above 1',
+        listed({ ...listedChoice, probabilities: [option('a', 2), option('a', 0.7), option('b', 0.3)] }),
+        choice,
+        'answers.ok.probabilities.0.probability:',
+      ],
+      [
+        openai,
+        'an option listed twice',
+        listed({ ...listedChoice, probabilities: [option('a', 0.5), option('a', 0.5), option('b', 0)] }),
+        choice,
+        'answers.ok.probabilities.1:',
+      ],
+      [
+        openai,
+        'another option in place of one asked for',
+        listed({ ...listedChoice, probabilities: [option('a', 0.3), option('c', 0.7)] }),
+        choice,
+        'answers.ok.probabilities.1:',
+      ],
+      [
+        openai,
+        'a choice missing an option',
+        listed({ ...listedChoice, probabilities: [option('a', 0.6)] }),
+        choice,
+        'answers.ok.probabilities.b:',
+      ],
+      [
+        openai,
+        'a winner named like an object member',
+        listed({ ...listedChoice, choice: 'constructor' }),
+        choice,
+        'answers.ok.choice:',
+      ],
+      [
+        openai,
+        'a level label that does not name the level',
+        listed({ ...listedScore, probabilities: [level(0, 0.5, '1'), level(1, 0.5)] }),
+        score,
+        'answers.ok.probabilities.0.label:',
+      ],
+      [
+        openai,
+        'a level the question does not have',
+        listed({ ...listedScore, probabilities: [level(0, 0.5), level(1, 0.5), level(2, 0)] }),
+        score,
+        'answers.ok.probabilities.2:',
+      ],
+      [
+        openai,
+        'a listed level above 1',
+        listed({ ...listedScore, probabilities: [level(0, 2), level(1, 0)] }),
+        score,
+        'answers.ok.probabilities.0.probability:',
+      ],
+      [openai, 'a refusal with a confidence', listed({ type: 'refusal', confidence: 2 }), noul, 'confidence:'],
+      [openai, 'a refusal that also answers', listed({ type: 'refusal', probability: 0.9 }), noul, 'probability:'],
+    ] as const)('%s: fails on %s', async (target, _name, body, question, named) => {
+      setDecideFetcherForTest(async () => Response.json(body));
+
+      const result = await LLM.safeDecide({ id: 'bad-reply', model: target, input: 'x', questions: { ok: question } });
+      const error = result._unsafeUnwrapErr();
+
+      expect(error).toBeInstanceOf(Oops.Panic);
+      expect(error.getCombinedCode()).toBe('0x0305GN10');
+      expect(error.internalDetails).toContain(named);
+    });
+
+    it.each([
+      [typesafe, 'a question', { answers: { ok: noulAnswer, madeUpName: noulAnswer } }, noul],
+      [typesafe, 'an option', keyed({ ...choiceAnswer, probabilities: { a: 0.6, b: 0.4, madeUpName: 0 } }), choice],
+      [openai, 'a question', listed(predicate, { ...predicate, name: 'madeUpName' }), noul],
+    ] as const)('%s: does not repeat %s the provider made up', async (target, _name, body, question) => {
+      setDecideFetcherForTest(async () => Response.json(body));
+
+      const result = await LLM.safeDecide({ id: 'made-up', model: target, input: 'x', questions: { ok: question } });
+      const error = result._unsafeUnwrapErr();
+
+      expect(error.getCombinedCode()).toBe('0x0305GN10');
+      expect(error.internalDetails).not.toContain('madeUpName');
+    });
+
+    it('keeps what the provider sent, or the schema failure, on the cause', async () => {
+      const causeOf = async (ok: object) => {
+        setDecideFetcherForTest(async () => Response.json(keyed(ok)));
+        const result = await LLM.safeDecide({ id: 'cause', model: typesafe, input: 'x', questions: { ok: choice } });
+        return result._unsafeUnwrapErr().cause;
+      };
+
+      expect(String(await causeOf({ ...choiceAnswer, choice: 'refunds' }))).toContain('refunds');
+      expect(await causeOf({ ...choiceAnswer, confidence: 2 })).toBeInstanceOf(z.ZodError);
+    });
+
+    it('Google: a blocked request is the block, whether or not it also answers', async () => {
+      setDecideFetcherForTest(async () => Response.json({ promptFeedback: { blockReason: 'SAFETY' } }));
+
+      const result = await LLM.safeDecide({ id: 'blocked', model: google, input: 'x', questions: { ok: noul } });
+
+      expect(result._unsafeUnwrapErr().oopsCode).toBe('AI03');
+    });
+
+    const questions = { ok: D.noul('a'), route: choiceQuestions.ok, urgency: scoreQuestions.ok };
+    const answers = { ok: { type: 'noul', probability: 0.9 }, route: answeredChoice, urgency: answeredScore } as const;
+    const extended = {
+      ok: { ...noulAnswer, ...extras },
+      route: { ...choiceAnswer, confidence: 0.6, ...extras },
+      urgency: { ...scoreAnswer, legend: { '0': { en: 'low' }, '1': ['high', { why: 'x' }] }, ...extras },
+    };
+
+    it('TypeSafe: drops fields that say nothing about the answer, and takes a null box and token count', async () => {
+      setDecideFetcherForTest(async () =>
+        Response.json({
+          answers: { ...extended, where: { ...boxAnswer, ...extras } },
+          usage: { input_tokens: null, output_tokens: null },
+          ...extras,
+        }),
+      );
+
+      const result = await LLM.decide({
+        id: 'extras',
+        model: typesafe,
+        input: 'x',
+        questions: { ...questions, where: box },
+      });
+
+      expect(result.answers).toStrictEqual({ ...answers, where: { type: 'box', box: null, confidence: 0.5 } });
+      expect(result.usage.inputTokens).toBe(0);
+    });
+
+    it('Google: drops fields that say nothing about the answer', async () => {
+      setDecideFetcherForTest(async () => Response.json({ answers: extended, ...extras }));
+
+      const result = await LLM.decide({ id: 'extras', model: google, input: 'x', questions });
+
+      expect(result.answers).toStrictEqual(answers);
+    });
+
+    it('OpenAI: pairs answers and options by name in any order, and drops fields it has no use for', async () => {
+      setDecideFetcherForTest(async () =>
+        Response.json({
+          answers: [
+            {
+              ...listedScore,
+              name: 'urgency',
+              probabilities: [level(1, 0.3), { ...level(0, 0.7), ...extras }],
+              ...extras,
+            },
+            { ...listedChoice, name: 'route', probabilities: [option('b', 0.4), option('a', 0.6)], ...extras },
+            { ...predicate, name: 'ok', ...extras },
+          ],
+          ...extras,
+        }),
+      );
+
+      const result = await LLM.decide({ id: 'extras', model: openai, input: 'x', questions });
+
+      expect(result.answers).toStrictEqual({
+        ...answers,
+        urgency: { type: 'score', score: 0.5, normalizedScore: 0.5, probabilities: [0.7, 0.3] },
+      });
     });
   });
 });

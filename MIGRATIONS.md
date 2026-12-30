@@ -7,7 +7,11 @@
 - **`D.band` / `D.choiceBand`** accept a `RefusalAnswer` and return `'abstain'`.
 - **Types:** answers from `openai:*`, `openrouter:*`, and a model typed as the whole `DecisionModelKey` include `RefusalAnswer`. `typesafe:*` and `google:*` are unchanged.
 - **Multimodal parts must be built with `D.*`.** An array of plain `{ type: 'text' | 'file' }` objects is no longer guessed to be parts; it is sent as your JSON.
-- **Responses are checked:** a provider answer of the wrong type, a value outside its range, or a malformed `model` or token count now fails with `Oops.Panic.ExternalService`.
+- **Responses are checked**, for all four providers, against that provider's own answer shape. A reply now fails with `Oops.Panic.ExternalService` when:
+  - the answers, the choice options or the score levels are not exactly the ones asked for: one is missing, extra or listed twice. Extra ones used to be ignored.
+  - an answer lacks its `type`, has another one, or carries another type's value field; a refusal carries a value or a `confidence`.
+  - a probability, `confidence`, score or box edge is out of range, a score `legend` does not match the levels, or `model` or a token count is malformed. An optional field that is sent has to be valid; `null` is not the same as leaving it out, except for TypeSafe's `box` and `usage.input_tokens`.
+  - it uses one of these forms, which were accepted before: TypeSafe level probabilities as a list, or a box answer without `box`; a Google noul as `probability` instead of `noul`; OpenAI's `decisions` list, a `noul` type, or a score level without both `value` and a matching `label`.
 
 ### Migrating
 

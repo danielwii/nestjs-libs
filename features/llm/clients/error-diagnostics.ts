@@ -145,7 +145,7 @@ export interface LlmSentryDiagnosticsProjection {
   readonly context: Record<string, string | number | boolean>;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
