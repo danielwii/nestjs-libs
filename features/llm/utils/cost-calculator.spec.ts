@@ -365,6 +365,20 @@ describe('getCostFromUsage Google service tier', () => {
     expect(getCostFromUsage(cachedOnly, key)).toBeCloseTo(cacheReadPrice, 10);
   });
 
+  it.each([
+    'openrouter:gemini-3.6-flash',
+    'openrouter:gemini-3.7-flash',
+    'openrouter:gemini-3.8-flash',
+    'google:gemini-3.6-flash',
+    'vertex:gemini-3.7-flash',
+    'google:gemini-3.8-flash',
+    'openrouter:gemini-helium',
+    'google:gemini-helium',
+  ] as const)('prices input and output of %s separately', (key) => {
+    expect(getCostFromUsage({ inputTokens: 1_000_000, outputTokens: 0 }, key)).toBeCloseTo(1.5, 10);
+    expect(getCostFromUsage({ inputTokens: 0, outputTokens: 1_000_000 }, key)).toBeCloseTo(7.5, 10);
+  });
+
   it('ignores the Google tier on other providers', () => {
     expect(getCostFromUsage(usage, 'openrouter:gemini-3.8-flash', { googleServiceTier: 'flex' })).toBeCloseTo(9);
     expect(getCostFromUsage(usage, 'vertex:gemini-3.8-flash', { googleServiceTier: 'priority' })).toBeCloseTo(9);

@@ -988,6 +988,24 @@ describe('bedrock model keys', () => {
     expect(parseModelSpec(spec).google).toBeUndefined();
   });
 
+  it.each([
+    ['openrouter:gemini-3.8-flash?google.serviceTier=flex', 'google.serviceTier requested for non-google provider='],
+    ['google:gemini-3.8-flash?google.serviceTier=turbo', 'Invalid google.serviceTier "'],
+  ] as const)('warns about the ignored value in %p', async (spec, warning) => {
+    const lines: string[] = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'warning' }],
+    });
+    try {
+      parseModelSpec(spec);
+    } finally {
+      await resetLogTape();
+    }
+    expect(lines.filter((line) => line.includes(warning))).toHaveLength(1);
+  });
+
   it('M4: should ignore invalid bedrock.serviceTier value with warning', () => {
     const spec = 'bedrock:claude-haiku-4.5?bedrock.serviceTier=turbo' as LLMModelSpec;
     const result = parseModelSpec(spec);

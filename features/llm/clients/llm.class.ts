@@ -53,7 +53,6 @@ import {
   getProvider,
   getRegisteredModels,
   isGoogleServiceTier,
-  isModelRegistered,
   parseModelSpec,
   resolveThinkingForModel,
   supportsForcedToolChoice,
@@ -724,6 +723,42 @@ export function withProvenanceTelemetry<RUNTIME_CONTEXT extends Context, TOOLS e
   };
 }
 
+/** 一步实际用哪个模型、请求了哪个档位：费用与日志按步取这里，不按整次调用取一个值。 */
+interface ExecutedStepSelection {
+  readonly modelKey: LLMModelKey;
+  readonly googleServiceTier?: GoogleServiceTier;
+  readonly bedrockServiceTier?: BedrockServiceTier;
+}
+
+/** 档位只保留给它所属的 provider。 */
+function executedStepSelection(
+  modelKey: LLMModelKey,
+  bedrock: BedrockModelOptions | undefined,
+  google: GoogleModelOptions | undefined,
+): ExecutedStepSelection {
+  const provider = getProvider(modelKey);
+  return {
+    modelKey,
+    bedrockServiceTier: provider === 'bedrock' ? bedrock?.serviceTier : undefined,
+    googleServiceTier: provider === 'google' ? google?.serviceTier : undefined,
+  };
+}
+
+/** 收集一次 attempt 内 prepareStep 对各步的选择。 */
+function createStepTracker() {
+  const selections = new Map<number, ExecutedStepSelection>();
+  let last: ExecutedStepSelection | undefined;
+  return {
+    selections,
+    lastModelKey: (): LLMModelKey | undefined => last?.modelKey,
+    select(stepNumber: number, selection: ExecutedStepSelection | undefined): void {
+      if (selection) selections.set(stepNumber, selection);
+      else selections.delete(stepNumber);
+      last = selection;
+    },
+  };
+}
+
 interface ResolveAIOptionsContext {
   id: string;
   method: string;
@@ -737,8 +772,8 @@ interface ResolveAIOptionsContext {
   defaultProviderOptions?: ProviderOptionsSurface;
   extractJson?: boolean;
   initialInstructions: CompiledInstructions;
-  /** Reports each step's selected key; undefined means the SDK uses this attempt's default model. `named`: the step named it itself. */
-  onModelSelected?: (model: LLMModelKey | undefined, named: boolean) => void;
+  /** Reports each step's selection; undefined means the SDK uses this attempt's default. `named`: the step named the model itself. */
+  onStepSelected?: (stepNumber: number, selection: ExecutedStepSelection | undefined, named: boolean) => void;
 }
 
 function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>(
@@ -753,7 +788,7 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     if (options.stepNumber === 0) {
       activePerTurnNow = isPerTurnNowInstructions(context.initialInstructions);
     }
-    context.onModelSelected?.(undefined, false);
+    context.onStepSelected?.(options.stepNumber, undefined, false);
     const result = await prepareStep(options);
     if (!result) {
       if (activePerTurnNow && !messagesContainNowTag(options.messages)) {
@@ -802,8 +837,6 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     const targetModelIdSuffix = llmOptions.modelIdSuffix ?? (llmOptions.model ? undefined : context.modelIdSuffix);
     const stepThinking = llmOptions.thinking ?? (llmOptions.model ? 'none' : context.thinking);
     const stepSpec = resolveSpec(targetModelSpec, stepThinking, undefined, undefined);
-    context.onModelSelected?.(stepSpec.key, llmOptions.model !== undefined);
-
     if (stepSpec.fallbackModels.length > 0) {
       aiLogger.warning`[prepareStep] id=${context.id}, method=${context.method}: step-level fallback models are ignored because AI SDK PrepareStepResult can only return one model`;
     }
@@ -819,6 +852,11 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
     );
     const stepBedrock = llmOptions.model ? stepSpec.bedrock : (context.bedrock ?? stepSpec.bedrock);
     const stepGoogle = llmOptions.model ? stepSpec.google : (context.google ?? stepSpec.google);
+    context.onStepSelected?.(
+      options.stepNumber,
+      executedStepSelection(stepSpec.key, stepBedrock, stepGoogle),
+      llmOptions.model !== undefined,
+    );
     return {
       ...safe,
       model: createLanguageModelForCall(stepSpec.key, targetModelIdSuffix, {
@@ -1006,6 +1044,77 @@ export function extractProviderUsageMetadata(steps: readonly StepProviderMetadat
     }
   }
   return undefined;
+}
+
+/** SDK 的一步执行结果（`result.steps` / `event.steps`）里算费与核对档位要用的部分。 */
+interface StepExecutionRecord extends StepProviderMetadataCarrier {
+  readonly stepNumber?: number;
+  readonly usage?: TokenUsage;
+}
+
+interface StepExecution {
+  readonly steps?: readonly StepExecutionRecord[];
+  /** prepareStep 没有另选的步骤用这个。 */
+  readonly defaultSelection: ExecutedStepSelection;
+  readonly stepSelections?: ReadonlyMap<number, ExecutedStepSelection>;
+}
+
+/** 按步配对「选了什么」和「回报了什么」，算出整次调用的费用、要印的档位与未兑现的请求。 */
+function resolveStepsBillingAndTiers(
+  usage: TokenUsage,
+  { steps = [], defaultSelection, stepSelections }: StepExecution,
+) {
+  const resolve = (step: StepExecutionRecord | undefined, selection: ExecutedStepSelection) => {
+    const isGoogle = getProvider(selection.modelKey) === 'google';
+    // 没有逐步记录时（streamObjectViaTool），回报档位已在整体 usage 上。
+    const actualRaw = isGoogle ? (step ? extractProviderServiceTier([step]) : usage.serviceTier) : undefined;
+    const lower = actualRaw?.toLowerCase();
+    const actual = lower !== undefined && isGoogleServiceTier(lower) ? lower : undefined;
+    return {
+      step,
+      modelKey: selection.modelKey,
+      requested: selection.googleServiceTier,
+      bedrockServiceTier: selection.bedrockServiceTier,
+      actualRaw,
+      costContext: {
+        bedrockServiceTier: selection.bedrockServiceTier,
+        googleServiceTier: actual ?? selection.googleServiceTier,
+      },
+    };
+  };
+  const executed = steps.map((step, index) =>
+    resolve(step, stepSelections?.get(step.stepNumber ?? index) ?? defaultSelection),
+  );
+  const last = executed.at(-1) ?? resolve(undefined, defaultSelection);
+  const records = executed.length > 0 ? executed : [last];
+
+  const totalCost = (): number | null => {
+    if (usage.cost !== undefined || !executed.every((record) => record.step?.usage)) {
+      return getCostFromUsage(usage, last.modelKey, last.costContext);
+    }
+    let total = 0;
+    for (const { step, modelKey, costContext } of executed) {
+      const cost =
+        sumProviderReportedCost(step ? [step] : []) ?? getCostFromUsage(step?.usage ?? {}, modelKey, costContext);
+      if (cost === null) return null;
+      total += cost;
+    }
+    return total;
+  };
+  const distinct = (values: Array<string | undefined>): string =>
+    [...new Set(values.filter((value) => value !== undefined))].join(',');
+
+  return {
+    cost: executed.length > 0 ? totalCost() : getCostFromUsage(usage, last.modelKey, last.costContext),
+    requestedGoogleTier: distinct(records.map((record) => record.requested)),
+    actualGoogleTier: distinct(records.map((record) => record.actualRaw)),
+    bedrockServiceTier: distinct(records.map((record) => record.bedrockServiceTier)),
+    notHonored: records.flatMap(({ modelKey, requested, actualRaw }) =>
+      requested && actualRaw && actualRaw.toLowerCase() !== requested
+        ? [{ modelKey, requested, actual: actualRaw }]
+        : [],
+    ),
+  };
 }
 
 /**
@@ -1539,30 +1648,16 @@ export class LLM {
     fb?: FallbackAttempt,
     tier?: VertexTier,
     vertexRequestType?: VertexRequestType,
-    bedrockServiceTier?: BedrockServiceTier,
-    googleServiceTier?: GoogleServiceTier,
+    execution?: StepExecution,
   ): void {
     const duration = Date.now() - startTime;
     const inputTokens = usage.inputTokens ?? usage.promptTokens ?? 0;
     const outputTokens = usage.outputTokens ?? usage.completionTokens ?? 0;
     const totalTokens = inputTokens + outputTokens;
-    // prepareStep 可以切 provider，请求档位和回报档位只对实际落在 google 的模型成立。
-    const isGoogleModel = isModelRegistered(modelKey) && getProvider(modelKey) === 'google';
-    const requestedGoogleTier = isGoogleModel ? googleServiceTier : undefined;
-    const actualGoogleTierRaw = isGoogleModel ? usage.serviceTier : undefined;
-    const actualGoogleTierLower = actualGoogleTierRaw?.toLowerCase();
-    const actualGoogleTier =
-      actualGoogleTierLower !== undefined && isGoogleServiceTier(actualGoogleTierLower)
-        ? actualGoogleTierLower
-        : undefined;
     // decide 适配器自己决定 cost（实报或价表估算）；没给就是没有，这里不再按价表补算。
+    const billing = execution && resolveStepsBillingAndTiers(usage, execution);
     const cost =
-      method === 'decide'
-        ? (usage.cost ?? null)
-        : getCostFromUsage(usage, modelKey, {
-            bedrockServiceTier,
-            googleServiceTier: actualGoogleTier ?? requestedGoogleTier,
-          });
+      method === 'decide' ? (usage.cost ?? null) : billing ? billing.cost : getCostFromUsage(usage, modelKey);
     // 标注来源：reported=provider 实际扣费额，est=MODEL_PRICING 标价估算（可能过期/档位不符）
     const costSource = usage.costSource === 'estimated' || usage.cost === undefined ? 'est' : 'reported';
     const costStr = cost !== null ? `, cost=$${cost.toFixed(6)}(${costSource})` : '';
@@ -1575,9 +1670,9 @@ export class LLM {
     const trafficType = extractTrafficType(usage);
     const trafficPart = trafficType ? `, trafficType=${trafficType}` : '';
     const tierPart = formatTierLogPart(tier, vertexRequestType);
-    const serviceTierPart = bedrockServiceTier ? `, bedrockServiceTier=${bedrockServiceTier}` : '';
-    const googleTierPart = requestedGoogleTier ? `, googleServiceTier=${requestedGoogleTier}` : '';
-    const actualTierPart = actualGoogleTierRaw ? `, actualServiceTier=${actualGoogleTierRaw}` : '';
+    const serviceTierPart = billing?.bedrockServiceTier ? `, bedrockServiceTier=${billing.bedrockServiceTier}` : '';
+    const googleTierPart = billing?.requestedGoogleTier ? `, googleServiceTier=${billing.requestedGoogleTier}` : '';
+    const actualTierPart = billing?.actualGoogleTier ? `, actualServiceTier=${billing.actualGoogleTier}` : '';
     LLM.logger
       .info`[LLM:end] id=${id}, method=${method}, model=${modelKey}${tierPart}${serviceTierPart}${googleTierPart}${actualTierPart}, duration=${duration}ms, tokens=${totalTokens || '-'} (in=${inputTokens}, out=${outputTokens})${cachePart}${costStr}${fbPart}${trafficPart}`;
 
@@ -1590,9 +1685,9 @@ export class LLM {
           .warning`[LLM:tier-not-honored] id=${id}, model=${modelKey}, requested=${tier}, expected=${expected}, actual=${trafficType}`;
       }
     }
-    if (requestedGoogleTier && actualGoogleTierRaw && actualGoogleTierLower !== requestedGoogleTier) {
+    for (const miss of billing?.notHonored ?? []) {
       LLM.logger
-        .warning`[LLM:tier-not-honored] id=${id}, model=${modelKey}, requested=${requestedGoogleTier}, actual=${actualGoogleTierRaw}`;
+        .warning`[LLM:tier-not-honored] id=${id}, model=${miss.modelKey}, requested=${miss.requested}, actual=${miss.actual}`;
     }
   }
 
@@ -1713,6 +1808,7 @@ export class LLM {
     let nothingDone = true;
     const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
       let actualModel = modelKey;
+      const tracker = createStepTracker();
       const startTime = Date.now();
       // Per-key policy from original intent (not primary's already-fallback'd thinking)
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
@@ -1736,8 +1832,9 @@ export class LLM {
           id,
           method: 'generateObject',
           modelSpec: modelKey,
-          onModelSelected: (selected, named) => {
-            actualModel = selected ?? modelKey;
+          onStepSelected: (stepNumber, selection, named) => {
+            tracker.select(stepNumber, selection);
+            actualModel = selection?.modelKey ?? modelKey;
             if (named) nothingDone = false;
           },
           thinking: effectiveThinking,
@@ -1806,8 +1903,11 @@ export class LLM {
           fb,
           spec.vertex?.tier,
           spec.vertex?.requestType,
-          spec.bedrock?.serviceTier,
-          spec.google?.serviceTier,
+          {
+            steps: result.steps,
+            defaultSelection: executedStepSelection(modelKey, spec.bedrock, spec.google),
+            stepSelections: tracker.selections,
+          },
         );
 
         return {
@@ -2010,6 +2110,7 @@ export class LLM {
     let nothingDone = true;
     const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
       let actualModel = modelKey;
+      const tracker = createStepTracker();
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(id, 'generateText', modelKey, effectiveThinking, fb, spec.vertex?.tier, spec.vertex?.requestType);
@@ -2030,8 +2131,9 @@ export class LLM {
           id,
           method: 'generateText',
           modelSpec: modelKey,
-          onModelSelected: (selected, named) => {
-            actualModel = selected ?? modelKey;
+          onStepSelected: (stepNumber, selection, named) => {
+            tracker.select(stepNumber, selection);
+            actualModel = selection?.modelKey ?? modelKey;
             if (named) nothingDone = false;
           },
           modelIdSuffix,
@@ -2105,8 +2207,11 @@ export class LLM {
           fb,
           spec.vertex?.tier,
           spec.vertex?.requestType,
-          spec.bedrock?.serviceTier,
-          spec.google?.serviceTier,
+          {
+            steps: result.steps,
+            defaultSelection: executedStepSelection(modelKey, spec.bedrock, spec.google),
+            stepSelections: tracker.selections,
+          },
         );
 
         return {
@@ -2186,10 +2291,14 @@ export class LLM {
       spec.bedrock,
       provider === 'google' ? spec.google : undefined,
     );
+    const tracker = createStepTracker();
     const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(ai, {
       id,
       method: 'streamObject',
       modelSpec: modelKey,
+      onStepSelected: (stepNumber, selection) => {
+        tracker.select(stepNumber, selection);
+      },
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,
@@ -2244,6 +2353,8 @@ export class LLM {
       ...restAiOptions
     } = aiOptions ?? {};
 
+    const resolveActualModelKey = () => tracker.lastModelKey() ?? streamSetup.getActiveModelKey();
+
     const lifecycle = createStreamLifecycle<
       StreamOnErrorEvent,
       StreamOnEndEvent,
@@ -2263,7 +2374,7 @@ export class LLM {
           LLM.logErrorEvent(
             id,
             'streamObject',
-            streamSetup.getActiveModelKey(),
+            resolveActualModelKey(),
             event.error,
             result,
             aiOptions?.streamRetries,
@@ -2274,22 +2385,25 @@ export class LLM {
           LLM.logEnd(
             id,
             'streamObject',
-            streamSetup.getActiveModelKey(),
+            resolveActualModelKey(),
             startTime,
             withProviderUsage(event.usage, event.steps),
             streamSetup.getAttempt(),
             spec.vertex?.tier,
             spec.vertex?.requestType,
-            spec.bedrock?.serviceTier,
-            spec.google?.serviceTier,
+            {
+              steps: event.steps,
+              defaultSelection: executedStepSelection(streamSetup.getActiveModelKey(), spec.bedrock, spec.google),
+              stepSelections: tracker.selections,
+            },
           );
         },
         logAbort: () => {
           LLM.logger
-            .info`[LLM:abort] id=${id}, method=streamObject, model=${streamSetup.getActiveModelKey()}, duration=${Date.now() - startTime}ms`;
+            .info`[LLM:abort] id=${id}, method=streamObject, model=${resolveActualModelKey()}, duration=${Date.now() - startTime}ms`;
         },
         logFailure: (error, lastErrorDiagnostics) => {
-          LLM.logError(id, 'streamObject', streamSetup.getActiveModelKey(), error, lastErrorDiagnostics);
+          LLM.logError(id, 'streamObject', resolveActualModelKey(), error, lastErrorDiagnostics);
         },
       },
     );
@@ -2389,6 +2503,7 @@ export class LLM {
       spec.bedrock,
       provider === 'google' ? spec.google : undefined,
     );
+    const tracker = createStepTracker();
     const aiOptions = resolveLLMAIOptions<
       TOOLS,
       RUNTIME_CONTEXT,
@@ -2397,6 +2512,9 @@ export class LLM {
       id,
       method: 'streamText',
       modelSpec: modelKey,
+      onStepSelected: (stepNumber, selection) => {
+        tracker.select(stepNumber, selection);
+      },
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,
@@ -2450,6 +2568,8 @@ export class LLM {
       ...restAiOptions
     } = aiOptions ?? {};
 
+    const resolveActualModelKey = () => tracker.lastModelKey() ?? streamSetup.getActiveModelKey();
+
     const lifecycle = createStreamLifecycle<
       StreamOnErrorEvent,
       StreamOnEndEvent,
@@ -2469,7 +2589,7 @@ export class LLM {
           LLM.logErrorEvent(
             id,
             'streamText',
-            streamSetup.getActiveModelKey(),
+            resolveActualModelKey(),
             event.error,
             result,
             aiOptions?.streamRetries,
@@ -2480,22 +2600,25 @@ export class LLM {
           LLM.logEnd(
             id,
             'streamText',
-            streamSetup.getActiveModelKey(),
+            resolveActualModelKey(),
             startTime,
             withProviderUsage(event.usage, event.steps),
             streamSetup.getAttempt(),
             spec.vertex?.tier,
             spec.vertex?.requestType,
-            spec.bedrock?.serviceTier,
-            spec.google?.serviceTier,
+            {
+              steps: event.steps,
+              defaultSelection: executedStepSelection(streamSetup.getActiveModelKey(), spec.bedrock, spec.google),
+              stepSelections: tracker.selections,
+            },
           );
         },
         logAbort: () => {
           LLM.logger
-            .info`[LLM:abort] id=${id}, method=streamText, model=${streamSetup.getActiveModelKey()}, duration=${Date.now() - startTime}ms`;
+            .info`[LLM:abort] id=${id}, method=streamText, model=${resolveActualModelKey()}, duration=${Date.now() - startTime}ms`;
         },
         logFailure: (error, lastErrorDiagnostics) => {
-          LLM.logError(id, 'streamText', streamSetup.getActiveModelKey(), error, lastErrorDiagnostics);
+          LLM.logError(id, 'streamText', resolveActualModelKey(), error, lastErrorDiagnostics);
         },
       },
     );
@@ -2674,8 +2797,10 @@ export class LLM {
           fb,
           spec.vertex?.tier,
           spec.vertex?.requestType,
-          spec.bedrock?.serviceTier,
-          spec.google?.serviceTier,
+          {
+            steps: result.steps,
+            defaultSelection: executedStepSelection(modelKey, spec.bedrock, spec.google),
+          },
         );
 
         // 从 toolCalls 中提取结果（只取第一个，忽略可能的重复 tool call）
@@ -2893,8 +3018,7 @@ export class LLM {
             streamSetup.getAttempt(),
             spec.vertex?.tier,
             spec.vertex?.requestType,
-            spec.bedrock?.serviceTier,
-            spec.google?.serviceTier,
+            { defaultSelection: executedStepSelection(streamSetup.getActiveModelKey(), spec.bedrock, spec.google) },
           );
         },
         logAbort: () => {

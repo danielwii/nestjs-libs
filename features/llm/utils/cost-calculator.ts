@@ -26,7 +26,6 @@ const BEDROCK_SERVICE_TIER_MULTIPLIER: Record<Exclude<BedrockServiceTier, 'reser
   priority: 1.75,
 };
 
-/** getCostFromUsage 的可选上下文 */
 /**
  * Google AI Studio 档位相对 standard 价的系数（输入、输出、缓存读取同乘）。
  * 2027-01-01 核对：https://ai.google.dev/gemini-api/docs/pricing 与
@@ -38,6 +37,7 @@ const GOOGLE_SERVICE_TIER_MULTIPLIER: Record<GoogleServiceTier, number> = {
   priority: 1.8,
 };
 
+/** getCostFromUsage 的可选上下文 */
 export interface CostContext {
   /** Bedrock service tier（来自 model spec 的 `bedrock.serviceTier` 参数） */
   bedrockServiceTier?: BedrockServiceTier;

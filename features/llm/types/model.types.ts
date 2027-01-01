@@ -149,9 +149,10 @@ export type BedrockServiceTier = 'default' | 'reserved' | 'priority' | 'flex';
  *
  * @see https://ai.google.dev/gemini-api/docs/pricing
  */
-export type GoogleServiceTier = 'standard' | 'flex' | 'priority';
+export const GOOGLE_SERVICE_TIERS = ['standard', 'flex', 'priority'] as const;
+export type GoogleServiceTier = (typeof GOOGLE_SERVICE_TIERS)[number];
 
-const VALID_GOOGLE_SERVICE_TIERS = new Set<string>(['standard', 'flex', 'priority']);
+const VALID_GOOGLE_SERVICE_TIERS = new Set<string>(GOOGLE_SERVICE_TIERS);
 
 export function isGoogleServiceTier(value: string): value is GoogleServiceTier {
   return VALID_GOOGLE_SERVICE_TIERS.has(value);
@@ -1459,7 +1460,7 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
       google = { serviceTier: googleServiceTierRaw };
     } else {
       ignored.push(() => {
-        logger.warning`[parseModelSpec] Invalid google.serviceTier "${googleServiceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_GOOGLE_SERVICE_TIERS].join(', ')}`;
+        logger.warning`[parseModelSpec] Invalid google.serviceTier "${googleServiceTierRaw}" in "${spec}", ignoring. Valid: ${GOOGLE_SERVICE_TIERS.join(', ')}`;
       });
     }
   }
