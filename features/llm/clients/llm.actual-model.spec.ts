@@ -145,8 +145,8 @@ describe('LLM actual execution model', () => {
         expect(result.model).toBe(FALLBACK);
         expect(requests).toHaveLength(2);
         expect(requests.at(-1)?.model).toBe(getModel(FALLBACK).modelId);
-        // Gemini 3.8 Flash rates: 1000 * $0.75/M + 1000 * $3.75/M.
-        expect(getCostFromUsage(result.usage, result.model)).toBeCloseTo(0.0045, 10);
+        // Gemini 3.8 Flash rates: 1000 * $1.50/M + 1000 * $7.50/M.
+        expect(getCostFromUsage(result.usage, result.model)).toBeCloseTo(0.009, 10);
       }
   });
 

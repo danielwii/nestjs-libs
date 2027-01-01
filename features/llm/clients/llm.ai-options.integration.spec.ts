@@ -11,9 +11,10 @@ import { SysEnv } from '@app/env';
 import { ApiFetcher } from '@app/utils/fetch';
 
 import { statelessInstructions } from './index';
-import { LLM, VERTEX_TIER_HEADER } from './llm.class';
+import { extractProviderServiceTier, LLM, VERTEX_TIER_HEADER } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 
+import { configure, reset as resetLogTape } from '@logtape/logtape';
 import { tool } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
@@ -21,6 +22,7 @@ import { z } from 'zod';
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
+sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
 let savedBedrockApiKey: string | undefined;
 
 interface CapturedRequest {
@@ -722,5 +724,248 @@ describe('LLM ai namespace', () => {
       expect(jsonBody(0)).toHaveProperty('reasoning', { enabled: false, effort: 'none' });
       expect(jsonBody(1)).toHaveProperty('generationConfig.thinkingConfig', { thinkingBudget: 0 });
     });
+  });
+});
+
+describe('google.serviceTier on the wire and in the end-of-call log', () => {
+  const FLEX = 'google:gemini-3.8-flash?google.serviceTier=flex' as const;
+  const schema = z.object({ ok: z.boolean() });
+  const base = { id: 'google-tier', instructions: TEST_INSTRUCTIONS, messages: SIMPLE_MESSAGE, maxRetries: 0 };
+  let lines: string[] = [];
+
+  beforeEach(async () => {
+    lines = [];
+    await configure({
+      reset: true,
+      sinks: { memory: (record) => void lines.push(record.message.join('')) },
+      loggers: [{ category: [], sinks: ['memory'], lowestLevel: 'info' }],
+    });
+  });
+  afterEach(async () => {
+    await resetLogTape();
+  });
+
+  async function drain(stream: AsyncIterable<unknown>): Promise<void> {
+    for await (const _part of stream) {
+      // consume
+    }
+  }
+
+  function geminiBody(serviceTier?: string): string {
+    return JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 1_000_000,
+        candidatesTokenCount: 1_000_000,
+        totalTokenCount: 2_000_000,
+        ...(serviceTier && { serviceTier }),
+      },
+    });
+  }
+
+  function jsonResponse(body: string, headers: Record<string, string> = {}): Response {
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json', ...headers } });
+  }
+
+  const endLine = () => lines.find((line) => line.includes('[LLM:end]')) ?? '';
+  const notHonored = () => lines.filter((line) => line.includes('[LLM:tier-not-honored]'));
+
+  it.each([
+    ['generateText', () => LLM.generateText({ ...base, model: FLEX })],
+    ['generateObject', () => LLM.generateObject({ ...base, model: FLEX, schema })],
+    ['generateObjectViaTool', () => LLM.generateObjectViaTool({ ...base, model: FLEX, schema })],
+    ['streamText', () => drain(LLM.streamText({ ...base, model: FLEX }).textStream)],
+    ['streamObject', () => drain(LLM.streamObject({ ...base, model: FLEX, schema }).textStream)],
+    ['streamObjectViaTool', () => drain(LLM.streamObjectViaTool({ ...base, model: FLEX, schema }))],
+    [
+      'stream fallback chain',
+      () => drain(LLM.streamText({ ...base, model: `${FLEX}&fallback=openrouter:gemini-3.8-flash` }).textStream),
+    ],
+  ] as const)('%s sends the requested tier', async (_name, run: () => Promise<unknown>) => {
+    await callIgnoringError(run);
+
+    expect(firstJsonBody()).toHaveProperty('serviceTier', 'flex');
+  });
+
+  it('keeps the thinking config next to the tier', async () => {
+    await callIgnoringError(() => LLM.generateText({ ...base, model: `${FLEX}&reason=low` }));
+
+    expect(firstJsonBody()).toHaveProperty('serviceTier', 'flex');
+    expect(firstJsonBody()).toHaveProperty('generationConfig.thinkingConfig.thinkingLevel', 'low');
+  });
+
+  const entryPoints: [string, (ai: Parameters<typeof LLM.generateText>[0]['ai']) => Promise<unknown>][] = [
+    ['generateText', (ai) => LLM.generateText({ ...base, model: FLEX, ai })],
+    ['generateObject', (ai) => LLM.generateObject({ ...base, model: FLEX, schema, ai })],
+    ['streamText', (ai) => drain(LLM.streamText({ ...base, model: FLEX, ai }).textStream)],
+    ['streamObject', (ai) => drain(LLM.streamObject({ ...base, model: FLEX, schema, ai }).textStream)],
+  ];
+
+  describe.each(entryPoints)('%s with prepareStep', (_name, run) => {
+    it.each([
+      ['another model with its own tier', { model: 'google:gemini-3.8-flash?google.serviceTier=priority' }, 'priority'],
+      ['only a thinking override', { thinking: 'low' }, 'flex'],
+    ] as const)('naming %s sends that tier', async (_case, llm, expected) => {
+      await callIgnoringError(() => run({ prepareStep: () => ({ llm }) }));
+
+      expect(firstJsonBody()).toHaveProperty('serviceTier', expected);
+    });
+  });
+
+  const answer = { text: '{"ok":true}' };
+  const toolAnswer = { functionCall: { name: 'extract', args: { ok: true } } };
+
+  it.each([
+    ['generateObject', answer, false, () => LLM.generateObject({ ...base, model: FLEX, schema })],
+    ['generateObjectViaTool', toolAnswer, false, () => LLM.generateObjectViaTool({ ...base, model: FLEX, schema })],
+    ['streamText', answer, true, () => drain(LLM.streamText({ ...base, model: FLEX }).textStream)],
+    ['streamObject', answer, true, () => drain(LLM.streamObject({ ...base, model: FLEX, schema }).textStream)],
+    ['streamObjectViaTool', toolAnswer, true, () => drain(LLM.streamObjectViaTool({ ...base, model: FLEX, schema }))],
+  ] as const)(
+    '%s logs the requested and the served tier',
+    async (_name, part, streaming, run: () => Promise<unknown>) => {
+      const body = JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP' }],
+        usageMetadata: {
+          promptTokenCount: 1_000_000,
+          candidatesTokenCount: 1_000_000,
+          totalTokenCount: 2_000_000,
+          serviceTier: 'priority',
+        },
+      });
+      if (streaming) streamResponse = `data: ${body}\n\n`;
+      else scriptedResponses = [jsonResponse(body)];
+
+      await run();
+
+      expect(endLine()).toContain(', googleServiceTier=flex, actualServiceTier=priority');
+      expect(endLine()).toContain('cost=$16.200000(est)');
+    },
+  );
+
+  const openRouterCompletion = JSON.stringify({
+    id: 'or-1',
+    model: 'google/gemini-3.8-flash',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  });
+  const openRouterStream = `data: ${JSON.stringify({
+    id: 'or-1',
+    model: 'google/gemini-3.8-flash',
+    choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  })}\n\ndata: [DONE]\n\n`;
+  const withFallback: Parameters<typeof LLM.generateText>[0] = {
+    ...base,
+    model: `${FLEX}&fallback=openrouter:gemini-3.8-flash`,
+  };
+
+  it.each([
+    [503, 'generateText', openRouterCompletion, () => LLM.generateText(withFallback)],
+    [429, 'generateText', openRouterCompletion, () => LLM.generateText(withFallback)],
+    [503, 'streamText', openRouterStream, () => drain(LLM.streamText(withFallback).textStream)],
+  ] as const)('drops the tier when a %p sends %s to an OpenRouter fallback', async (status, _name, reply, run) => {
+    scriptedResponses = [
+      new Response(JSON.stringify({ error: { code: status, message: 'busy' } }), { status }),
+      jsonResponse(reply, reply === openRouterStream ? { 'content-type': 'text/event-stream' } : {}),
+    ];
+
+    await run();
+
+    expect(capturedRequests).toHaveLength(2);
+    expect(jsonBody(0)).toHaveProperty('serviceTier', 'flex');
+    expect(jsonBody(1)).not.toHaveProperty('serviceTier');
+    expect(jsonBody(1)).not.toHaveProperty('service_tier');
+    expect(endLine()).toContain('model=openrouter:gemini-3.8-flash');
+    expect(endLine()).not.toContain('googleServiceTier');
+    expect(lines.filter((line) => line.includes('options requested for non-'))).toEqual([]);
+  });
+
+  it.each([
+    ['usageMetadata agrees', 'flex', {}, 'flex', 'cost=$4.500000(est)', 0],
+    ['usageMetadata differs', 'standard', {}, 'standard', 'cost=$9.000000(est)', 1],
+    ['the header agrees', undefined, { 'x-gemini-service-tier': 'flex' }, 'flex', 'cost=$4.500000(est)', 0],
+    ['the header differs', undefined, { 'x-gemini-service-tier': 'priority' }, 'priority', 'cost=$16.200000(est)', 1],
+    ['nothing is reported', undefined, {}, undefined, 'cost=$4.500000(est)', 0],
+    ['the report is upper case', 'FLEX', {}, 'FLEX', 'cost=$4.500000(est)', 0],
+  ] as const)('prices by the tier actually served when %s', async (_name, inBody, headers, actual, cost, warnings) => {
+    scriptedResponses = [jsonResponse(geminiBody(inBody), headers)];
+
+    const result = await LLM.generateText({ ...base, model: FLEX });
+
+    expect(result.usage.serviceTier).toBe(actual);
+    expect(endLine()).toContain(', googleServiceTier=flex');
+    expect(endLine()).toContain(cost);
+    if (actual) expect(endLine()).toContain(`, actualServiceTier=${actual}`);
+    else expect(endLine()).not.toContain('actualServiceTier');
+    expect(notHonored()).toHaveLength(warnings);
+    if (warnings) expect(notHonored()[0]).toContain('requested=flex, actual=');
+  });
+
+  it('sends the thinking config when no tier is asked for', async () => {
+    await callIgnoringError(() => LLM.generateText({ ...base, model: 'google:gemini-3.8-flash?reason=low' }));
+
+    expect(firstJsonBody()).toHaveProperty('generationConfig.thinkingConfig.thinkingLevel', 'low');
+    expect(firstJsonBody()).not.toHaveProperty('serviceTier');
+  });
+
+  it('keeps a tier reported by header alone', async () => {
+    const body = JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+    });
+    scriptedResponses = [jsonResponse(body, { 'x-gemini-service-tier': 'flex' })];
+
+    const result = await LLM.generateText({ ...base, model: FLEX });
+
+    expect(result.usage.serviceTier).toBe('flex');
+  });
+
+  it.each([
+    ['generateText', openRouterCompletion, (params: typeof withFallback) => LLM.generateText(params)],
+    [
+      'generateObject',
+      openRouterCompletion.replace('"content":"ok"', '"content":"{\\"ok\\":true}"'),
+      (params: typeof withFallback) => LLM.generateObject({ ...params, schema }),
+    ],
+  ] as const)('%s keeps the primary tier away from a fallback that runs prepareStep', async (_name, reply, run) => {
+    scriptedResponses = [
+      new Response(JSON.stringify({ error: { code: 503, message: 'busy' } }), { status: 503 }),
+      jsonResponse(reply),
+    ];
+
+    await run({ ...withFallback, ai: { prepareStep: () => ({ llm: { thinking: 'low' } }) } });
+
+    expect(jsonBody(1)).not.toHaveProperty('serviceTier');
+    expect(lines.filter((line) => line.includes('options requested for non-'))).toEqual([]);
+  });
+
+  it('reports the served tier of a streamed call', async () => {
+    streamResponse = `data: ${geminiBody('standard')}\n\n`;
+
+    await drain(LLM.streamText({ ...base, model: FLEX }).textStream);
+
+    expect(endLine()).toContain(', googleServiceTier=flex, actualServiceTier=standard');
+    expect(endLine()).toContain('cost=$9.000000(est)');
+    expect(notHonored()).toHaveLength(1);
+  });
+});
+
+describe('extractProviderServiceTier', () => {
+  const step = (google: Record<string, string | null | Record<string, string>>) => ({ providerMetadata: { google } });
+
+  it('takes the last step that reports a tier', () => {
+    expect(extractProviderServiceTier([step({ serviceTier: 'flex' }), step({ serviceTier: 'standard' })])).toBe(
+      'standard',
+    );
+    expect(extractProviderServiceTier([step({ serviceTier: 'flex' }), {}, step({ serviceTier: null })])).toBe('flex');
+  });
+
+  it.each(['serviceTier', 'service_tier'])('falls back to usageMetadata.%s', (key) => {
+    expect(extractProviderServiceTier([step({ serviceTier: null, usageMetadata: { [key]: 'flex' } })])).toBe('flex');
+  });
+
+  it('reports nothing for an empty value or another provider', () => {
+    expect(extractProviderServiceTier([step({ serviceTier: '' })])).toBeUndefined();
+    expect(extractProviderServiceTier([{ providerMetadata: { vertex: { serviceTier: 'flex' } } }])).toBeUndefined();
   });
 });

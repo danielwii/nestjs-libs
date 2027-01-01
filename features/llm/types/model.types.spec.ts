@@ -971,6 +971,23 @@ describe('bedrock model keys', () => {
     expect(result.bedrock).toBeUndefined();
   });
 
+  it.each(['standard', 'flex', 'priority'] as const)('parses google.serviceTier=%s', (serviceTier) => {
+    const result = parseModelSpec(`google:gemini-3.8-flash?google.serviceTier=${serviceTier}`);
+    expect(result.google).toEqual({ serviceTier });
+  });
+
+  it.each([
+    'google:gemini-3.8-flash',
+    'google:gemini-3.8-flash?google.serviceTier=default',
+    'google:gemini-3.8-flash?google.serviceTier=FLEX',
+    'vertex:gemini-3.8-flash?google.serviceTier=flex',
+    'vertex-global:gemini-3.8-flash?google.serviceTier=flex',
+    'openrouter:gemini-3.8-flash?google.serviceTier=flex',
+    'bedrock:claude-haiku-4.5?google.serviceTier=flex',
+  ] as const)('leaves google options unset for %p', (spec) => {
+    expect(parseModelSpec(spec).google).toBeUndefined();
+  });
+
   it('M4: should ignore invalid bedrock.serviceTier value with warning', () => {
     const spec = 'bedrock:claude-haiku-4.5?bedrock.serviceTier=turbo' as LLMModelSpec;
     const result = parseModelSpec(spec);
@@ -1278,6 +1295,7 @@ describe('supportsImageInput', () => {
     `${sees}?reason=none&retry=0&timeout=1000&openrouter.routing=latency`,
     'vertex:gemini-3.8-flash?vertex.tier=flex&vertex.requestType=shared',
     'bedrock:claude-sonnet-4.6?bedrock.serviceTier=flex',
+    'google:gemini-3.8-flash?google.serviceTier=flex',
   ])('accepts %p', (spec) => {
     expect(supportsImageInput(spec)).toBe(true);
   });
@@ -1409,6 +1427,9 @@ describe('image input: what parseModelSpec tolerates is refused', () => {
     `${sees}?vertex.requestType=shared`,
     `${sees}?bedrock.serviceTier=flex`,
     'google:gemini-3.8-flash?openrouter.routing=latency',
+    'google:gemini-3.8-flash?google.serviceTier=bogus',
+    'google:gemini-3.8-flash?google.serviceTier=flex&google.serviceTier=priority',
+    `${sees}?google.serviceTier=flex`,
   ])('refuses %p in both functions', (spec) => {
     // The premise: the spec passes the lenient check, so the refusal comes from the strict one
     expect(isModelSpecValid(spec)).toBe(true);

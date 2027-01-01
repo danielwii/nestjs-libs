@@ -30,7 +30,7 @@
 
 // Explicit low-level provider helpers. Registered-model routing is owned by LLM / LLM.model().
 export { bedrockServiceTierOptions, bedrockThinkingOptions, inferBedrockReasoningFamily } from './bedrock.client';
-export { createGoogleClient, googleOptions } from './google.client';
+export { createGoogleClient, googleOptions, googleServiceTierOptions } from './google.client';
 export { createVertex, vertexOptions } from './vertex.client';
 // 预配置单例
 export {

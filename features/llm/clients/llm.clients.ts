@@ -26,7 +26,7 @@
  * | 模型 | Input | Output | 备注 |
  * |------|-------|--------|------|
  * | gemini-2.5-flash | $0.15/M | $0.60/M | thinking tokens 免费 |
- * | gemini-3.7-flash | $0.375/M | $1.875/M | OpenRouter；reasoning 强制 |
+ * | gemini-3.7-flash | $1.50/M | $7.50/M | OpenRouter；reasoning 强制 |
  * | grok-4.3 | $1.25/M | $2.50/M | 1M ctx；4.1 Fast 已 deprecated |
  * | claude-4-sonnet | $3/M | $15/M | 编码/Agent 能力强 |
  *

@@ -142,6 +142,26 @@ export interface VertexModelOptions {
  */
 export type BedrockServiceTier = 'default' | 'reserved' | 'priority' | 'flex';
 
+/**
+ * Google AI Studio 的推理档位（仅 `google:` 路由）。
+ *
+ * 由 `google.serviceTier` model-spec 参数传入，原样进入 `providerOptions.google.serviceTier`。
+ *
+ * @see https://ai.google.dev/gemini-api/docs/pricing
+ */
+export type GoogleServiceTier = 'standard' | 'flex' | 'priority';
+
+const VALID_GOOGLE_SERVICE_TIERS = new Set<string>(['standard', 'flex', 'priority']);
+
+export function isGoogleServiceTier(value: string): value is GoogleServiceTier {
+  return VALID_GOOGLE_SERVICE_TIERS.has(value);
+}
+
+/** Google-specific options parsed from model specs. */
+export interface GoogleModelOptions {
+  serviceTier?: GoogleServiceTier;
+}
+
 /** Bedrock-specific options parsed from model specs. */
 export interface BedrockModelOptions {
   serviceTier?: BedrockServiceTier;
@@ -559,12 +579,11 @@ export interface LLMModelRegistry {
   /**
    * Gemini 3.6 Flash - GA
    *
-   * OpenRouter 定价（2026-09-05 endpoints 实测，全线较 07-21 降价一半）：
-   * - Standard: Input $0.75/M, Output $3.75/M ← 默认路由走这档
-   * - Flex: Input $0.375/M, Output $1.875/M（需 opt-in，默认不可达）
-   * - Priority: Input $1.35/M, Output $6.75/M（需 opt-in）
+   * OpenRouter google-ai-studio 定价（2027-01-01 实核）：
+   * - Standard: Input $1.50/M, Output $7.50/M ← 默认路由走这档
+   * - Flex: Input $0.75/M, Output $3.75/M（需 opt-in，默认不可达）
+   * - Priority: Input $2.70/M, Output $13.50/M（需 opt-in）
    * - Context 1,048,576；Max output 65,536
-   * 旧记录（2026-07-21）为 Standard $1.50/$7.50 · Flex $0.75/$3.75 · Priority $2.70/$13.50
    *
    * Live 2026-08-15 OpenRouter：disable thinking → 400 mandatory。Vertex Express 另测，见 vertex: key。
    *
@@ -578,12 +597,11 @@ export interface LLMModelRegistry {
    * Google Cloud retirement: 2027-01-28; recommended replacement: Gemini 4 Hydrogen.
    * @see https://docs.cloud.google.com/gemini/platform/models/gemini/3-7-flash.md.txt
    *
-   * OpenRouter 定价（2026-09-05 endpoints 实测）：
-   * - Standard: Input $0.75/M, Output $3.75/M ← 默认路由走这档
-   * - Flex: Input $0.375/M, Output $1.875/M（需 opt-in，默认不可达）
-   * - Priority: Input $1.35/M, Output $6.75/M（需 opt-in）
+   * OpenRouter google-ai-studio 定价（2027-01-01 实核）：
+   * - Standard: Input $1.50/M, Output $7.50/M ← 默认路由走这档
+   * - Flex: Input $0.75/M, Output $3.75/M（需 opt-in，默认不可达）
+   * - Priority: Input $2.70/M, Output $13.50/M（需 opt-in）
    * - Context 1,048,576；Max output 65,536
-   * 注：2026-08-13 曾记为 $0.375/$1.875，那是 flex 档，实测 base slug 调用命中 standard。
    *
    * Live 2026-08-15 OpenRouter：disable thinking → 400 mandatory。未注册 vertex: 路由。
    *
@@ -595,10 +613,10 @@ export interface LLMModelRegistry {
   /**
    * Gemini 3.8 Flash - GA
    *
-   * OpenRouter 定价（2026-09-05 endpoints 实测，三档与 3.7 逐档相同）：
-   * - Standard: Input $0.75/M, Output $3.75/M ← 默认路由走这档
-   * - Flex: Input $0.375/M, Output $1.875/M（需 opt-in，默认不可达）
-   * - Priority: Input $1.35/M, Output $6.75/M（需 opt-in）
+   * OpenRouter google-ai-studio 定价（2027-01-01 实核）：
+   * - Standard: Input $1.50/M, Output $7.50/M ← 默认路由走这档
+   * - Flex: Input $0.75/M, Output $3.75/M（需 opt-in，默认不可达）
+   * - Priority: Input $2.70/M, Output $13.50/M（需 opt-in）
    * - Context 1,048,576；Max output 65,536
    *
    * Live 2026-09-05 OpenRouter：raw `reasoning:{enabled:false}` → 400 mandatory（3 次稳定复现，
@@ -1223,6 +1241,8 @@ export interface ParsedModelSpec {
   openrouter: OpenRouterModelOptions | undefined;
   /** Provider-namespaced Bedrock options. */
   bedrock: BedrockModelOptions | undefined;
+  /** Provider-namespaced Google AI Studio options. */
+  google: GoogleModelOptions | undefined;
 }
 
 const VALID_THINKING_EFFORTS = new Set<string>(['none', 'minimal', 'low', 'medium', 'high']);
@@ -1283,6 +1303,7 @@ export function parseModelSpec(spec: LLMModelSpec): ParsedModelSpec {
       vertex: undefined,
       openrouter: undefined,
       bedrock: undefined,
+      google: undefined,
     };
   }
   const key = spec.slice(0, qIdx) as LLMModelKey;
@@ -1426,6 +1447,23 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
 
   const bedrock = serviceTier !== undefined ? { serviceTier } : undefined;
 
+  // google.serviceTier → Google AI Studio service tier.
+  const googleServiceTierRaw = params.get('google.serviceTier');
+  let google: GoogleModelOptions | undefined;
+  if (googleServiceTierRaw !== null) {
+    if (provider !== 'google') {
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] google.serviceTier requested for non-google provider=${provider} in "${spec}", ignoring`;
+      });
+    } else if (isGoogleServiceTier(googleServiceTierRaw)) {
+      google = { serviceTier: googleServiceTierRaw };
+    } else {
+      ignored.push(() => {
+        logger.warning`[parseModelSpec] Invalid google.serviceTier "${googleServiceTierRaw}" in "${spec}", ignoring. Valid: ${[...VALID_GOOGLE_SERVICE_TIERS].join(', ')}`;
+      });
+    }
+  }
+
   const vertex =
     tier !== undefined || vertexRequestType !== undefined
       ? {
@@ -1434,7 +1472,7 @@ function readModelSpecParams(spec: string, provider: LLMProviderType, params: UR
         }
       : undefined;
 
-  return { thinking, invalidReason, maxRetries, timeout, vertex, openrouter, bedrock, ignored };
+  return { thinking, invalidReason, maxRetries, timeout, vertex, openrouter, bedrock, google, ignored };
 }
 
 /** spec 认得的查询参数。严格读法下每个最多出现一次。 */
@@ -1447,6 +1485,7 @@ const MODEL_SPEC_PARAMS = [
   'vertex.requestType',
   'openrouter.routing',
   'bedrock.serviceTier',
+  'google.serviceTier',
 ] as const;
 
 /** 严格读法：重复的已知参数、未登记的路由名，或任何 `parseModelSpec` 会警告后忽略的值，都算不通过。 */

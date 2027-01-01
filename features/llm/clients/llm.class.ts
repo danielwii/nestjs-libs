@@ -52,6 +52,8 @@ import {
   getModel,
   getProvider,
   getRegisteredModels,
+  isGoogleServiceTier,
+  isModelRegistered,
   parseModelSpec,
   resolveThinkingForModel,
   supportsForcedToolChoice,
@@ -66,6 +68,7 @@ import {
   isModelNotServed,
   projectLlmDiagnosticsForSentry,
 } from './error-diagnostics';
+import { googleServiceTierOptions } from './google.client';
 import { getOpenAI, getOpenRouter } from './llm.clients';
 import { createLanguageModel } from './model-router';
 import { resolveOpenRouterOptions } from './openrouter-request';
@@ -99,6 +102,8 @@ import type { EmbeddingModel, EmbeddingModelKey, EmbeddingProvider, EmbeddingTas
 import type {
   BedrockModelOptions,
   BedrockServiceTier,
+  GoogleModelOptions,
+  GoogleServiceTier,
   LLMModelKey,
   LLMModelSpec,
   LLMProviderType,
@@ -189,6 +194,8 @@ export interface TokenUsage {
    * `raw.trafficType`，例如 `ON_DEMAND_PRIORITY` / `ON_DEMAND_FLEX` / `ON_DEMAND`。
    */
   raw?: unknown;
+  /** 供应商回报的实走 service tier（目前只有 Google AI Studio 回报）。 */
+  serviceTier?: string;
   /**
    * 费用（USD），来源由 `costSource` 区分；未填 `costSource` 时视为供应商实报。
    * 存在时 getCostFromUsage 直接采用，不再按 MODEL_PRICING 重算。
@@ -439,6 +446,7 @@ interface ResolvedSpec {
   openrouter: OpenRouterModelOptions | undefined;
   /** Bedrock provider-namespaced options. */
   bedrock: BedrockModelOptions | undefined;
+  google: GoogleModelOptions | undefined;
 }
 
 const specLogger = getAppLogger('features', 'LLM', 'spec');
@@ -469,6 +477,7 @@ function resolveSpec(
   const vertex = parsed.vertex;
   const openrouter = parsed.openrouter;
   const bedrock = parsed.bedrock;
+  const google = parsed.google;
 
   // 有非默认参数时打印生效值，方便排查
   const hasSpecParams =
@@ -479,6 +488,7 @@ function resolveSpec(
     vertex !== undefined ||
     openrouter !== undefined ||
     bedrock !== undefined ||
+    google !== undefined ||
     paramFallbackApplied;
   if (hasSpecParams) {
     const parts: string[] = [];
@@ -491,6 +501,7 @@ function resolveSpec(
     if (vertex?.requestType !== undefined) parts.push(`vertex.requestType=${vertex.requestType}`);
     if (openrouter?.routing !== undefined) parts.push(`openrouter.routing=${openrouter.routing}`);
     if (bedrock?.serviceTier !== undefined) parts.push(`bedrock.serviceTier=${bedrock.serviceTier}`);
+    if (google?.serviceTier !== undefined) parts.push(`google.serviceTier=${google.serviceTier}`);
     specLogger.info`[resolveSpec] ${parsed.key} → ${parts.join(', ')}`;
   }
 
@@ -504,6 +515,7 @@ function resolveSpec(
     vertex,
     openrouter,
     bedrock,
+    google,
   };
 }
 
@@ -583,6 +595,7 @@ function buildProviderOptions(
   modelKey: LLMModelKey,
   openrouter?: OpenRouterModelOptions,
   bedrock?: BedrockModelOptions,
+  google?: GoogleModelOptions,
 ): ProviderOptionsSurface {
   const modelConfig = getModel(modelKey);
   const thinkingOptions: ProviderOptionsSurface =
@@ -591,6 +604,16 @@ function buildProviderOptions(
         ? {}
         : disableThinkingOptions(provider, modelConfig.modelId, modelConfig.googleNoneThinking)
       : reasoningEffortOptions(provider, thinking, modelConfig.modelId, modelConfig.googleThinkingMode);
+
+  if (bedrock && provider !== 'bedrock') {
+    aiLogger.warning`[buildProviderOptions] bedrock options requested for non-bedrock provider=${provider} (model=${modelKey}), ignoring`;
+  }
+  if (google && provider !== 'google') {
+    aiLogger.warning`[buildProviderOptions] google options requested for non-google provider=${provider} (model=${modelKey}), ignoring`;
+  }
+  if (openrouter && provider !== 'openrouter') {
+    aiLogger.warning`[buildProviderOptions] openrouter options requested for non-openrouter provider=${provider} (model=${modelKey}), ignoring`;
+  }
 
   if (provider === 'bedrock') {
     if (!bedrock?.serviceTier) return thinkingOptions;
@@ -603,16 +626,17 @@ function buildProviderOptions(
     };
   }
 
-  if (bedrock) {
-    aiLogger.warning`[buildProviderOptions] bedrock options requested for non-bedrock provider=${provider} (model=${modelKey}), ignoring`;
+  if (provider === 'google') {
+    if (!google?.serviceTier) return thinkingOptions;
+    return {
+      google: {
+        ...thinkingOptions.google,
+        ...googleServiceTierOptions(google.serviceTier).google,
+      },
+    };
   }
 
-  if (provider !== 'openrouter') {
-    if (openrouter) {
-      aiLogger.warning`[buildProviderOptions] openrouter options requested for non-openrouter provider=${provider} (model=${modelKey}), ignoring`;
-    }
-    return thinkingOptions;
-  }
+  if (provider !== 'openrouter') return thinkingOptions;
 
   const routingOptions = resolveOpenRouterOptions(openrouter, (name) => {
     aiLogger.warning`[buildProviderOptions] unknown OpenRouter routing profile="${name}" (model=${modelKey}), ignoring`;
@@ -708,6 +732,7 @@ interface ResolveAIOptionsContext {
   thinking: ThinkingEffort;
   openrouter?: OpenRouterModelOptions;
   bedrock?: BedrockModelOptions;
+  google?: GoogleModelOptions;
   /** Attempt-level providerOptions carried into prepareStep so AI SDK never deep-merges stale keys across steps. */
   defaultProviderOptions?: ProviderOptionsSurface;
   extractJson?: boolean;
@@ -793,12 +818,20 @@ function wrapPrepareStep<TOOLS extends ToolSet, RUNTIME_CONTEXT extends Context>
       llmOptions.openrouter,
     );
     const stepBedrock = llmOptions.model ? stepSpec.bedrock : (context.bedrock ?? stepSpec.bedrock);
+    const stepGoogle = llmOptions.model ? stepSpec.google : (context.google ?? stepSpec.google);
     return {
       ...safe,
       model: createLanguageModelForCall(stepSpec.key, targetModelIdSuffix, {
         extractJson: context.extractJson,
       }),
-      providerOptions: buildProviderOptions(provider, stepSpec.thinking, stepSpec.key, stepOpenRouter, stepBedrock),
+      providerOptions: buildProviderOptions(
+        provider,
+        stepSpec.thinking,
+        stepSpec.key,
+        stepOpenRouter,
+        stepBedrock,
+        stepGoogle,
+      ),
     };
   };
 }
@@ -976,18 +1009,37 @@ export function extractProviderUsageMetadata(steps: readonly StepProviderMetadat
 }
 
 /**
+ * Google AI Studio 回报的实走 service tier。
+ *
+ * `@ai-sdk/google` 把 `usageMetadata.serviceTier` 或响应头 `x-gemini-service-tier` 写进
+ * `providerMetadata.google.serviceTier`。多步生成取最后一个带值的 step。
+ */
+export function extractProviderServiceTier(steps: readonly StepProviderMetadataCarrier[]): string | undefined {
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const google = steps[i]?.providerMetadata?.google as
+      { serviceTier?: unknown; usageMetadata?: { serviceTier?: unknown; service_tier?: unknown } | null } | undefined;
+    const tier = google?.serviceTier ?? google?.usageMetadata?.serviceTier ?? google?.usageMetadata?.service_tier;
+    if (typeof tier === 'string' && tier !== '') return tier;
+  }
+  return undefined;
+}
+
+/**
  * 把 provider 侧的权威 usage 事实并入 usage：
  * - `cost` → getCostFromUsage 优先采用它而非本地估算
  * - `raw`  → extractTrafficType 据此报告实际命中的 Vertex tier
+ * - `serviceTier` → logEnd 据此按实走的 Google 档位算费
  */
 function withProviderUsage(usage: TokenUsage, steps: readonly StepProviderMetadataCarrier[]): TokenUsage {
   const cost = sumProviderReportedCost(steps);
   const raw = extractProviderUsageMetadata(steps);
-  if (cost === undefined && raw === undefined) return usage;
+  const serviceTier = extractProviderServiceTier(steps);
+  if (cost === undefined && raw === undefined && serviceTier === undefined) return usage;
   return {
     ...usage,
     ...(cost !== undefined && { cost, costSource: 'reported' as const }),
     ...(raw !== undefined && { raw }),
+    ...(serviceTier !== undefined && { serviceTier }),
   };
 }
 
@@ -1231,6 +1283,7 @@ function createStreamingFallbackSetup(params: {
       candidateKey,
       openrouterOptions,
       spec.bedrock,
+      candidateProvider === 'google' ? spec.google : undefined,
     );
     const tierHeaders = buildTierHeaders(candidateKey, spec.vertex?.tier, spec.vertex?.requestType);
     const headers = mergeHeaders(callerHeaders, tierHeaders) as SharedV4Headers | undefined;
@@ -1487,13 +1540,29 @@ export class LLM {
     tier?: VertexTier,
     vertexRequestType?: VertexRequestType,
     bedrockServiceTier?: BedrockServiceTier,
+    googleServiceTier?: GoogleServiceTier,
   ): void {
     const duration = Date.now() - startTime;
     const inputTokens = usage.inputTokens ?? usage.promptTokens ?? 0;
     const outputTokens = usage.outputTokens ?? usage.completionTokens ?? 0;
     const totalTokens = inputTokens + outputTokens;
+    // prepareStep 可以切 provider，请求档位和回报档位只对实际落在 google 的模型成立。
+    const isGoogleModel = isModelRegistered(modelKey) && getProvider(modelKey) === 'google';
+    const requestedGoogleTier = isGoogleModel ? googleServiceTier : undefined;
+    const actualGoogleTierRaw = isGoogleModel ? usage.serviceTier : undefined;
+    const actualGoogleTierLower = actualGoogleTierRaw?.toLowerCase();
+    const actualGoogleTier =
+      actualGoogleTierLower !== undefined && isGoogleServiceTier(actualGoogleTierLower)
+        ? actualGoogleTierLower
+        : undefined;
     // decide 适配器自己决定 cost（实报或价表估算）；没给就是没有，这里不再按价表补算。
-    const cost = method === 'decide' ? (usage.cost ?? null) : getCostFromUsage(usage, modelKey, { bedrockServiceTier });
+    const cost =
+      method === 'decide'
+        ? (usage.cost ?? null)
+        : getCostFromUsage(usage, modelKey, {
+            bedrockServiceTier,
+            googleServiceTier: actualGoogleTier ?? requestedGoogleTier,
+          });
     // 标注来源：reported=provider 实际扣费额，est=MODEL_PRICING 标价估算（可能过期/档位不符）
     const costSource = usage.costSource === 'estimated' || usage.cost === undefined ? 'est' : 'reported';
     const costStr = cost !== null ? `, cost=$${cost.toFixed(6)}(${costSource})` : '';
@@ -1507,8 +1576,10 @@ export class LLM {
     const trafficPart = trafficType ? `, trafficType=${trafficType}` : '';
     const tierPart = formatTierLogPart(tier, vertexRequestType);
     const serviceTierPart = bedrockServiceTier ? `, bedrockServiceTier=${bedrockServiceTier}` : '';
+    const googleTierPart = requestedGoogleTier ? `, googleServiceTier=${requestedGoogleTier}` : '';
+    const actualTierPart = actualGoogleTierRaw ? `, actualServiceTier=${actualGoogleTierRaw}` : '';
     LLM.logger
-      .info`[LLM:end] id=${id}, method=${method}, model=${modelKey}${tierPart}${serviceTierPart}, duration=${duration}ms, tokens=${totalTokens || '-'} (in=${inputTokens}, out=${outputTokens})${cachePart}${costStr}${fbPart}${trafficPart}`;
+      .info`[LLM:end] id=${id}, method=${method}, model=${modelKey}${tierPart}${serviceTierPart}${googleTierPart}${actualTierPart}, duration=${duration}ms, tokens=${totalTokens || '-'} (in=${inputTokens}, out=${outputTokens})${cachePart}${costStr}${fbPart}${trafficPart}`;
 
     // 请求了非 standard tier 但 Vertex 实际按别的档路由 —— 不报错、按标准价计费，
     // 只有把请求的 tier 与回报的 trafficType 并排比才看得出来。不改路由行为，只暴露事实。
@@ -1518,6 +1589,10 @@ export class LLM {
         LLM.logger
           .warning`[LLM:tier-not-honored] id=${id}, model=${modelKey}, requested=${tier}, expected=${expected}, actual=${trafficType}`;
       }
+    }
+    if (requestedGoogleTier && actualGoogleTierRaw && actualGoogleTierLower !== requestedGoogleTier) {
+      LLM.logger
+        .warning`[LLM:tier-not-honored] id=${id}, model=${modelKey}, requested=${requestedGoogleTier}, actual=${actualGoogleTierRaw}`;
     }
   }
 
@@ -1653,6 +1728,7 @@ export class LLM {
         modelKey,
         openrouterOptions,
         spec.bedrock,
+        provider === 'google' ? spec.google : undefined,
       );
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
@@ -1667,6 +1743,7 @@ export class LLM {
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
           bedrock: spec.bedrock,
+          google: provider === 'google' ? spec.google : undefined,
           defaultProviderOptions: providerOptions,
           initialInstructions: instructions,
         },
@@ -1730,6 +1807,7 @@ export class LLM {
           spec.vertex?.tier,
           spec.vertex?.requestType,
           spec.bedrock?.serviceTier,
+          spec.google?.serviceTier,
         );
 
         return {
@@ -1944,6 +2022,7 @@ export class LLM {
         modelKey,
         openrouterOptions,
         spec.bedrock,
+        provider === 'google' ? spec.google : undefined,
       );
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
@@ -1959,6 +2038,7 @@ export class LLM {
           thinking: effectiveThinking,
           openrouter: openrouterOptions,
           bedrock: spec.bedrock,
+          google: provider === 'google' ? spec.google : undefined,
           defaultProviderOptions: providerOptions,
           initialInstructions: instructions,
         },
@@ -2026,6 +2106,7 @@ export class LLM {
           spec.vertex?.tier,
           spec.vertex?.requestType,
           spec.bedrock?.serviceTier,
+          spec.google?.serviceTier,
         );
 
         return {
@@ -2097,7 +2178,14 @@ export class LLM {
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const { key: modelKey } = spec;
     const provider = getProvider(modelKey);
-    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
+    const providerOptions = buildProviderOptions(
+      provider,
+      spec.thinking,
+      modelKey,
+      openrouterOptions,
+      spec.bedrock,
+      provider === 'google' ? spec.google : undefined,
+    );
     const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMStreamTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(ai, {
       id,
       method: 'streamObject',
@@ -2105,6 +2193,7 @@ export class LLM {
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,
+      google: provider === 'google' ? spec.google : undefined,
       defaultProviderOptions: providerOptions,
       extractJson: true,
       initialInstructions: instructions,
@@ -2192,6 +2281,7 @@ export class LLM {
             spec.vertex?.tier,
             spec.vertex?.requestType,
             spec.bedrock?.serviceTier,
+            spec.google?.serviceTier,
           );
         },
         logAbort: () => {
@@ -2291,7 +2381,14 @@ export class LLM {
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
     const { key: modelKey } = spec;
     const provider = getProvider(modelKey);
-    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
+    const providerOptions = buildProviderOptions(
+      provider,
+      spec.thinking,
+      modelKey,
+      openrouterOptions,
+      spec.bedrock,
+      provider === 'google' ? spec.google : undefined,
+    );
     const aiOptions = resolveLLMAIOptions<
       TOOLS,
       RUNTIME_CONTEXT,
@@ -2303,6 +2400,7 @@ export class LLM {
       thinking: spec.thinking,
       openrouter: openrouterOptions,
       bedrock: spec.bedrock,
+      google: provider === 'google' ? spec.google : undefined,
       defaultProviderOptions: providerOptions,
       initialInstructions: instructions,
     });
@@ -2389,6 +2487,7 @@ export class LLM {
             spec.vertex?.tier,
             spec.vertex?.requestType,
             spec.bedrock?.serviceTier,
+            spec.google?.serviceTier,
           );
         },
         logAbort: () => {
@@ -2516,6 +2615,7 @@ export class LLM {
         modelKey,
         openrouterOptions,
         spec.bedrock,
+        provider === 'google' ? spec.google : undefined,
       );
 
       // OpenRouter 支持 parallelToolCalls 参数控制并行 tool call
@@ -2575,6 +2675,7 @@ export class LLM {
           spec.vertex?.tier,
           spec.vertex?.requestType,
           spec.bedrock?.serviceTier,
+          spec.google?.serviceTier,
         );
 
         // 从 toolCalls 中提取结果（只取第一个，忽略可能的重复 tool call）
@@ -2739,7 +2840,14 @@ export class LLM {
 
     const languageModel = streamSetup.model;
     const provider = getProvider(modelKey);
-    const providerOptions = buildProviderOptions(provider, spec.thinking, modelKey, openrouterOptions, spec.bedrock);
+    const providerOptions = buildProviderOptions(
+      provider,
+      spec.thinking,
+      modelKey,
+      openrouterOptions,
+      spec.bedrock,
+      provider === 'google' ? spec.google : undefined,
+    );
     const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
 
     // 创建 Tool，将 Schema 作为 inputSchema
@@ -2786,6 +2894,7 @@ export class LLM {
             spec.vertex?.tier,
             spec.vertex?.requestType,
             spec.bedrock?.serviceTier,
+            spec.google?.serviceTier,
           );
         },
         logAbort: () => {

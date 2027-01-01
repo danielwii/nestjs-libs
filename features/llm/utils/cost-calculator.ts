@@ -10,7 +10,7 @@
 
 import { getModel, isModelRegistered } from '../types/model.types';
 
-import type { BedrockServiceTier, LLMModelKey } from '../types/model.types';
+import type { BedrockServiceTier, GoogleServiceTier, LLMModelKey } from '../types/model.types';
 
 /**
  * Bedrock service tier 价格系数（相对 standard on-demand）。
@@ -27,9 +27,22 @@ const BEDROCK_SERVICE_TIER_MULTIPLIER: Record<Exclude<BedrockServiceTier, 'reser
 };
 
 /** getCostFromUsage 的可选上下文 */
+/**
+ * Google AI Studio 档位相对 standard 价的系数（输入、输出、缓存读取同乘）。
+ * 2027-01-01 核对：https://ai.google.dev/gemini-api/docs/pricing 与
+ * OpenRouter `google-ai-studio/{,flex,priority}` endpoint。
+ */
+const GOOGLE_SERVICE_TIER_MULTIPLIER: Record<GoogleServiceTier, number> = {
+  standard: 1,
+  flex: 0.5,
+  priority: 1.8,
+};
+
 export interface CostContext {
   /** Bedrock service tier（来自 model spec 的 `bedrock.serviceTier` 参数） */
   bedrockServiceTier?: BedrockServiceTier;
+  /** 仅 `google` provider 的模型套用；实走档位优先于请求档位。 */
+  googleServiceTier?: GoogleServiceTier;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -109,10 +122,10 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'google/gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'google/gemini-3.5-flash': { input: 1.5, output: 9.0 },
   'google/gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'google/gemini-3.6-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-3.7-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-3.8-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-helium': { input: 1.5, output: 7.5 },
+  'google/gemini-3.6-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-3.7-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-3.8-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075 },
   'google/gemini-4-hydrogen': { input: 1.5, output: 7.5 }, // aistudio latest-model 2026-12-09
   'google/gemini-4-neon': { input: 3.0, output: 15.0 },
   'google/gemini-4-carbon': { input: 4.0, output: 20.0 },
@@ -128,10 +141,10 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.5-flash': { input: 1.5, output: 9.0 },
   'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'gemini-3.6-flash': { input: 1.5, output: 7.5 },
-  'gemini-3.7-flash': { input: 0.375, output: 1.875 },
-  'gemini-3.8-flash': { input: 0.75, output: 3.75 },
-  'gemini-helium': { input: 1.5, output: 7.5 },
+  'gemini-3.6-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-3.7-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-3.8-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075 },
   'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
   'gemini-4-neon': { input: 3.0, output: 15.0 },
   'gemini-4-carbon': { input: 4.0, output: 20.0 },
@@ -445,6 +458,8 @@ function calculateCostFromKey(
       // reserved 为承诺吞吐（非按 token 计费），按标准价估算会误导，返回 null
       if (context?.bedrockServiceTier === 'reserved') return null;
       multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
+    } else if (config.provider === 'google') {
+      multiplier = GOOGLE_SERVICE_TIER_MULTIPLIER[context?.googleServiceTier ?? 'standard'];
     }
 
     return calculateCost(config.modelId, promptTokens, completionTokens, cache, multiplier);

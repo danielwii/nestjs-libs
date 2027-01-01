@@ -8,6 +8,9 @@
 
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 
+import type { GoogleServiceTier } from '../types/model.types';
+import type { JSONObject } from '@ai-sdk/provider';
+
 // 延迟导入 ApiFetcher，避免循环依赖
 let cachedFetch: typeof fetch | undefined;
 async function getProxyFetch(): Promise<typeof fetch> {
@@ -53,6 +56,10 @@ export async function createGoogleClient(options: GoogleClientOptions) {
   });
 }
 
+export function googleServiceTierOptions(serviceTier: GoogleServiceTier): { google: JSONObject } {
+  return { google: { serviceTier } };
+}
+
 /**
  * Google AI 特有的 providerOptions
  *
@@ -74,13 +81,15 @@ export function googleOptions(options: {
   thinkingBudget?: number;
   /** Thinking 强度等级（Gemini 3+） */
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  /** 推理档位（standard / flex / priority） */
+  serviceTier?: GoogleServiceTier;
   /** 安全设置 */
   safetySettings?: Array<{
     category: string;
     threshold: string;
   }>;
 }) {
-  const { disableThinking, thinkingBudget, thinkingLevel, safetySettings } = options;
+  const { disableThinking, thinkingBudget, thinkingLevel, serviceTier, safetySettings } = options;
 
   const thinkingConfig = (() => {
     if (disableThinking) {
@@ -99,6 +108,7 @@ export function googleOptions(options: {
     google: {
       ...(thinkingConfig && { thinkingConfig }),
       ...(safetySettings && { safetySettings }),
+      ...(serviceTier && { serviceTier }),
     },
   };
 }
