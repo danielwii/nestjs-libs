@@ -13,6 +13,7 @@ import { getAppLogger } from '@app/utils/app-logger';
 import { getErrorMessage, getErrorName } from '@app/utils/error';
 
 import { shouldReportDescriptorToSentry, shouldReportExceptionToSentry, toErrorDescriptor } from './error-descriptor';
+import { projectExceptionForLog } from './exception-log-projection';
 import { Oops } from './oops';
 import { OopsError } from './oops-error';
 import { PRESET_ERROR_SOURCE_LOCALE } from './preset-error-source';
@@ -25,6 +26,7 @@ import { throwError } from 'rxjs';
 
 import type { IdentityRequest } from '../types/identity.interface';
 import type { HttpErrorDescriptor } from './error-descriptor';
+import type { LogExceptionProjection } from './exception-log-projection';
 import type { PublicError } from './public-error';
 import type { II18nService } from '@app/nest/common/i18n.interface';
 import type { ArgumentsHost, ExceptionFilter, ExecutionContext, INestApplication } from '@nestjs/common';
@@ -257,6 +259,12 @@ export class AnyExceptionFilter implements ExceptionFilter {
   }
 
   private async catchHttpOrGraphql(exception: unknown, host: ArgumentsHost) {
+    let cachedProjection: LogExceptionProjection | undefined;
+    const getProjectedException = (): LogExceptionProjection => {
+      cachedProjection ??= projectExceptionForLog(exception);
+      return cachedProjection;
+    };
+
     const hostType = host.getType<'http' | 'graphql' | 'ws'>();
     const isGraphqlType = hostType === 'graphql';
     // GraphQL 场景 getResponse() 可能返回空对象，而非完整 Express Response
@@ -272,7 +280,8 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
       const params = (client as typeof client | undefined)?.connectionParams ?? {};
 
-      this.logger.error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${exception}`;
+      this.logger
+        .error`WS error ${{ transport: 'ws', connectionParams: maskConnectionParams(params) }} ${getProjectedException().value}`;
     }
 
     if (isGraphqlRequest) {
@@ -299,8 +308,9 @@ export class AnyExceptionFilter implements ExceptionFilter {
 
       // 未识别异常：兜底 500 + Sentry。原始报文只进日志，见 UNKNOWN_ERROR_PUBLIC_MESSAGE。
       this.captureNormalExceptionIfReportable(exception, host, null);
+      const projected = getProjectedException();
       this.logger
-        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
+        .error`<GraphqlRequest> (${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
       const { message: publicMessage } = await this.publicTexts(exception, undefined, request);
       throw new GraphQLError(publicMessage, {
         extensions: {
@@ -321,12 +331,14 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // 自身的内部失败，上报 Sentry、记日志并尽力写一个 500（GraphQL / ws / rpc 分支不受影响，
     // 它们的 throw / Observable 是 Nest 期望的正常传播通道，不能被这层吞掉）。
     try {
-      await this.handleHttp(exception, request, response, host);
+      await this.handleHttp(exception, request, response, host, getProjectedException);
       return;
     } catch (internalError) {
       this.captureExceptionBySentry(internalError, host);
+      const projected = getProjectedException();
+      const projectedInternal = projectExceptionForLog(internalError);
       this.logger
-        .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${getErrorName(exception)} ${exception}: ${internalError}`;
+        .error`#catchHttpOrGraphql HTTP filter itself failed while handling ${projected.name} ${projected.value}: ${projectedInternal.value}`;
       // 兜底写 500 本身也可能抛（如 body 序列化失败）；这是最后一道，只记日志。
       try {
         this.respond(
@@ -351,6 +363,7 @@ export class AnyExceptionFilter implements ExceptionFilter {
     request: IdentityRequest | undefined,
     response: Response,
     host: ArgumentsHost,
+    getProjectedException: () => LogExceptionProjection,
   ): Promise<void> {
     if (exception instanceof OopsError) {
       return this.handleOopsError(exception, request, response, host);
@@ -378,9 +391,10 @@ export class AnyExceptionFilter implements ExceptionFilter {
     // 只有未被识别的异常才交给 Sentry
     this.captureNormalExceptionIfReportable(exception, host, null);
 
-    // 使用 type guard helpers 安全提取 unknown 异常的属性
+    // 使用单一日誌投影边界安全提取 unknown 异常的属性
+    const projected = getProjectedException();
     this.logger
-      .error`(${request?.user?.uid})[${clientAddr(request)}] ${getErrorName(exception)} ${getErrorMessage(exception)} route=${routeForLog(request)} ${exception}`;
+      .error`(${request?.user?.uid})[${clientAddr(request)}] ${projected.name} ${projected.message} route=${routeForLog(request)} ${projected.value}`;
 
     // unexpected error, each error should be handled
     // Unknown errors have no authority to choose their public HTTP status.

@@ -2,6 +2,7 @@ import { HttpException } from '@nestjs/common';
 import { GqlExecutionContext } from '@nestjs/graphql';
 
 import { SysEnv } from '@app/env';
+import { projectExceptionForLog } from '@app/nest/exceptions/exception-log-projection';
 import { OopsError } from '@app/nest/exceptions/oops-error';
 import { RequestContext } from '@app/nest/trace/request-context';
 import { getAppLogger } from '@app/utils/app-logger';
@@ -286,10 +287,11 @@ export class LoggerInterceptor implements NestInterceptor {
         }),
         catchError((e) => {
           if (!isNotFoundError(e)) {
+            const safeError = projectExceptionForLog(e).value;
             try {
-              this.logger.warning`${TAG} ${buildErrorInfo()}: ${e}`;
+              this.logger.warning`${TAG} ${buildErrorInfo()}: ${safeError}`;
             } catch (logError) {
-              this.logger.warning`${TAG} failed to build error log context (${logError}): ${e}`;
+              this.logger.warning`${TAG} failed to build error log context (${logError}): ${safeError}`;
             }
           }
           throw e;
@@ -341,7 +343,7 @@ export class LoggerInterceptor implements NestInterceptor {
           if (isExpectedOopsError(e)) {
             this.logger.warning`${TAG} expected: ${e}`;
           } else {
-            this.logger.error`${TAG} error: ${e}`;
+            this.logger.error`${TAG} error: ${projectExceptionForLog(e).value}`;
           }
           throw e;
         }),
