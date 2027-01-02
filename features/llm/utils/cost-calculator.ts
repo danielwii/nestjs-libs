@@ -473,6 +473,60 @@ function calculateCostFromKey(
   return null;
 }
 
+/** 各家 usage 对输入／输出计数的叫法；算费与完整性判定共用这一份。 */
+const INPUT_TOKEN_ALIASES = ['inputTokens', 'promptTokens', 'input_tokens', 'prompt_token_count'] as const;
+const OUTPUT_TOKEN_ALIASES = ['outputTokens', 'completionTokens', 'output_tokens'] as const;
+
+function readTokenAlias(usage: Record<string, unknown>, aliases: readonly string[]): number | undefined {
+  return aliases.map((alias) => usage[alias]).find((value): value is number => typeof value === 'number');
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Google `usageMetadata` 一侧的总数：至少回报一项，且回报的每一项都是合法计数；否则这一侧未知。 */
+function sumGoogleCounts(metadata: Record<string, unknown>, fields: readonly string[]): number | null {
+  const reported = fields.map((field) => metadata[field]).filter((value) => value !== undefined && value !== null);
+  return reported.length > 0 && reported.every(isTokenCount) ? reported.reduce((sum, value) => sum + value, 0) : null;
+}
+
+export interface VerifiedTokenCounts {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+}
+
+/**
+ * 供应商确实回报了输入与输出两侧时返回计数，否则 null（未知，不是 0）。
+ *
+ * `@ai-sdk/google` 的换算会把缺的计数补 0，所以 Google / Vertex 只认原始 `usageMetadata`
+ * （`rawUsageMetadata`，未传则用 `usage.raw`）。
+ */
+export function extractVerifiedTokenCounts(
+  usage: unknown,
+  options?: { readonly provider?: string; readonly rawUsageMetadata?: unknown },
+): VerifiedTokenCounts | null {
+  if (!usage || typeof usage !== 'object') return null;
+  const usageObj = usage as Record<string, unknown>;
+  const provider = options?.provider;
+  const metadata = options?.rawUsageMetadata ?? usageObj.raw;
+
+  if (
+    (provider === 'google' || provider === 'vertex' || provider === 'vertex-global') &&
+    metadata &&
+    typeof metadata === 'object'
+  ) {
+    const raw = metadata as Record<string, unknown>;
+    const inputTokens = sumGoogleCounts(raw, ['promptTokenCount', 'toolUsePromptTokenCount']);
+    const outputTokens = sumGoogleCounts(raw, ['candidatesTokenCount', 'thoughtsTokenCount']);
+    return inputTokens === null || outputTokens === null ? null : { inputTokens, outputTokens };
+  }
+
+  const inputTokens = readTokenAlias(usageObj, INPUT_TOKEN_ALIASES);
+  const outputTokens = readTokenAlias(usageObj, OUTPUT_TOKEN_ALIASES);
+  return isTokenCount(inputTokens) && isTokenCount(outputTokens) ? { inputTokens, outputTokens } : null;
+}
+
 /**
  * 从 usage 对象中获取成本
  *
@@ -497,24 +551,8 @@ export function getCostFromUsage(
 
   // Fallback: 手动计算
   if (modelKey) {
-    const inputTokens =
-      typeof usageObj.inputTokens === 'number'
-        ? usageObj.inputTokens
-        : typeof usageObj.promptTokens === 'number'
-          ? usageObj.promptTokens
-          : typeof usageObj.input_tokens === 'number'
-            ? usageObj.input_tokens
-            : typeof usageObj.prompt_token_count === 'number'
-              ? usageObj.prompt_token_count
-              : 0;
-    const outputTokens =
-      typeof usageObj.outputTokens === 'number'
-        ? usageObj.outputTokens
-        : typeof usageObj.completionTokens === 'number'
-          ? usageObj.completionTokens
-          : typeof usageObj.output_tokens === 'number'
-            ? usageObj.output_tokens
-            : 0;
+    const inputTokens = readTokenAlias(usageObj, INPUT_TOKEN_ALIASES) ?? 0;
+    const outputTokens = readTokenAlias(usageObj, OUTPUT_TOKEN_ALIASES) ?? 0;
     const cache = { read: extractCachedInputTokens(usageObj), write: extractCacheWriteTokens(usageObj) };
     return calculateCostFromKey(modelKey, inputTokens, outputTokens, context, cache);
   }

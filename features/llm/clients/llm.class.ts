@@ -57,7 +57,7 @@ import {
   resolveThinkingForModel,
   supportsForcedToolChoice,
 } from '../types/model.types';
-import { getCostFromUsage } from '../utils/cost-calculator';
+import { extractVerifiedTokenCounts, getCostFromUsage } from '../utils/cost-calculator';
 import { summarizeMessages } from '../utils/message-summary';
 import { bedrockServiceTierOptions } from './bedrock.client';
 import {
@@ -1124,24 +1124,6 @@ interface TierMismatch {
   readonly actual: string;
 }
 
-function readTokenCounts(usage: TokenUsage | undefined) {
-  const record = (usage ?? {}) as Record<string, unknown>;
-  const read = (...keys: string[]): number | undefined =>
-    keys
-      .map((key) => record[key])
-      .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
-  return {
-    inputTokens: read('inputTokens', 'promptTokens', 'input_tokens', 'prompt_token_count'),
-    outputTokens: read('outputTokens', 'completionTokens', 'output_tokens'),
-  };
-}
-
-/** 输入与输出两边都有数才能按价表估算。 */
-function hasEstimatableTokenCounts(usage: TokenUsage | undefined): boolean {
-  const { inputTokens, outputTokens } = readTokenCounts(usage);
-  return inputTokens !== undefined && outputTokens !== undefined;
-}
-
 /** 按步配对「选了什么」和「回报了什么」，算出整次调用的费用、要印的档位与未兑现的请求。 */
 function resolveStepsBillingAndTiers(
   usage: TokenUsage,
@@ -1162,7 +1144,9 @@ function resolveStepsBillingAndTiers(
           : usage.serviceTier;
     const lower = actualGoogleTier?.toLowerCase();
     const billedGoogleTier = lower !== undefined && isGoogleServiceTier(lower) ? lower : requestedGoogleTier;
-    const trafficType = extractTrafficType(steps.length > 0 ? { raw: extractProviderUsageMetadata([step]) } : usage);
+    const rawUsageMetadata = steps.length > 0 ? extractProviderUsageMetadata([step]) : usage.raw;
+    const trafficType = extractTrafficType({ raw: rawUsageMetadata });
+    const verified = extractVerifiedTokenCounts(step.usage, { provider: getProvider(modelKey), rawUsageMetadata });
 
     const resolveCost = (): StepCostResolution => {
       const reported = steps.length > 0 ? sumProviderReportedCost([step]) : usage.cost;
@@ -1170,8 +1154,9 @@ function resolveStepsBillingAndTiers(
         const estimatedUpstream = steps.length === 0 && usage.costSource === 'estimated';
         return { kind: estimatedUpstream ? 'estimated' : 'reported', cost: reported };
       }
-      if (!hasEstimatableTokenCounts(step.usage)) return { kind: 'unknown', reason: 'missing-usage' };
-      const cost = getCostFromUsage(step.usage, modelKey, {
+      if (!verified) return { kind: 'unknown', reason: 'missing-usage' };
+      // 保留 step.usage 的缓存明细，计数换成核实过的。
+      const cost = getCostFromUsage({ ...step.usage, ...verified }, modelKey, {
         bedrockServiceTier: selection.bedrockServiceTier,
         googleServiceTier: billedGoogleTier,
       });
@@ -1197,8 +1182,9 @@ function resolveStepsBillingAndTiers(
     }
     return {
       ...selection,
-      ...readTokenCounts(step.usage),
-      hasTokens: hasEstimatableTokenCounts(step.usage),
+      inputTokens: verified?.inputTokens,
+      outputTokens: verified?.outputTokens,
+      hasTokens: verified !== null,
       actualGoogleTier,
       trafficType,
       cost: resolveCost(),

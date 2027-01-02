@@ -989,9 +989,9 @@ describe('bedrock model keys', () => {
   });
 
   it.each([
-    ['openrouter:gemini-3.8-flash?google.serviceTier=flex', 'google.serviceTier requested for non-google provider='],
-    ['google:gemini-3.8-flash?google.serviceTier=turbo', 'Invalid google.serviceTier "'],
-  ] as const)('warns about the ignored value in %p', async (spec, warning) => {
+    ['openrouter:gemini-3.8-flash?google.serviceTier=flex', 'provider=openrouter'],
+    ['google:gemini-3.8-flash?google.serviceTier=turbo', '"turbo"'],
+  ] as const)('warns about the ignored value in %p', async (spec, rejected) => {
     const lines: string[] = [];
     await configure({
       reset: true,
@@ -1003,7 +1003,8 @@ describe('bedrock model keys', () => {
     } finally {
       await resetLogTape();
     }
-    expect(lines.filter((line) => line.includes(warning))).toHaveLength(1);
+    // The parameter and what was rejected, not the wording around them
+    expect(lines.filter((line) => line.includes('google.serviceTier'))).toEqual([expect.stringContaining(rejected)]);
   });
 
   it('M4: should ignore invalid bedrock.serviceTier value with warning', () => {

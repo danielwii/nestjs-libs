@@ -8,7 +8,7 @@
 import 'reflect-metadata';
 
 import { getModelsByProvider } from '../types/model.types';
-import { getCostFromUsage } from './cost-calculator';
+import { extractVerifiedTokenCounts, getCostFromUsage } from './cost-calculator';
 
 import { describe, expect, it } from 'bun:test';
 
@@ -391,5 +391,47 @@ describe('getCostFromUsage Google service tier', () => {
     expect(getCostFromUsage({ ...usage, cost: 0.25 }, 'google:gemini-3.8-flash', { googleServiceTier: 'flex' })).toBe(
       0.25,
     );
+  });
+});
+
+describe('extractVerifiedTokenCounts', () => {
+  it.each([
+    ['AI SDK names', { inputTokens: 10, outputTokens: 5 }, { inputTokens: 10, outputTokens: 5 }],
+    ['older names', { promptTokens: 10, completionTokens: 5 }, { inputTokens: 10, outputTokens: 5 }],
+    ['explicit zeros', { inputTokens: 0, outputTokens: 0 }, { inputTokens: 0, outputTokens: 0 }],
+    ['no input', { outputTokens: 5 }, null],
+    ['no output', { inputTokens: 10 }, null],
+    ['a negative count', { inputTokens: -1, outputTokens: 5 }, null],
+    ['NaN', { inputTokens: 10, outputTokens: Number.NaN }, null],
+    ['Infinity', { inputTokens: Number.POSITIVE_INFINITY, outputTokens: 5 }, null],
+    ['nothing', undefined, null],
+  ])('reads %s', (_case, usage, expected) => {
+    expect(extractVerifiedTokenCounts(usage)).toEqual(expected);
+  });
+
+  const filled = { inputTokens: 0, outputTokens: 0 };
+
+  it.each([
+    ['both sides', { promptTokenCount: 10, candidatesTokenCount: 5 }, { inputTokens: 10, outputTokens: 5 }],
+    ['reasoning only', { promptTokenCount: 10, thoughtsTokenCount: 5 }, { inputTokens: 10, outputTokens: 5 }],
+    [
+      'tool-use input only',
+      { toolUsePromptTokenCount: 10, candidatesTokenCount: 5 },
+      { inputTokens: 10, outputTokens: 5 },
+    ],
+    ['explicit zeros', { promptTokenCount: 0, candidatesTokenCount: 0 }, filled],
+    ['no output', { promptTokenCount: 10 }, null],
+    ['no counts', { serviceTier: 'flex' }, null],
+    ['a negative part', { promptTokenCount: 10, toolUsePromptTokenCount: -1, candidatesTokenCount: 5 }, null],
+    ['a NaN part', { promptTokenCount: 10, candidatesTokenCount: 5, thoughtsTokenCount: Number.NaN }, null],
+  ])('trusts only the raw Google metadata: %s', (_case, raw, expected) => {
+    for (const provider of ['google', 'vertex', 'vertex-global']) {
+      expect(extractVerifiedTokenCounts({ ...filled, raw }, { provider })).toEqual(expected);
+      expect(extractVerifiedTokenCounts(filled, { provider, rawUsageMetadata: raw })).toEqual(expected);
+    }
+  });
+
+  it('does not read Google metadata for another provider', () => {
+    expect(extractVerifiedTokenCounts({ ...filled, raw: {} }, { provider: 'openrouter' })).toEqual(filled);
   });
 });

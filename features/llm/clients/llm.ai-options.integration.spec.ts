@@ -24,7 +24,7 @@ import { z } from 'zod';
 const sysEnvMut = SysEnv as unknown as Record<string, string | undefined>;
 sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
-sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
+let savedGoogleApiKey: string | undefined;
 let savedBedrockApiKey: string | undefined;
 
 interface CapturedRequest {
@@ -40,6 +40,8 @@ let scriptedResponses: Response[] = [];
 const originalFetch = ApiFetcher.fetch;
 
 beforeEach(() => {
+  savedGoogleApiKey = sysEnvMut.AI_GOOGLE_API_KEY;
+  sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
   savedBedrockApiKey = sysEnvMut.AI_BEDROCK_API_KEY;
   sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
   capturedRequests = [];
@@ -79,6 +81,8 @@ afterEach(() => {
   (ApiFetcher as unknown as { fetch: typeof fetch }).fetch = originalFetch;
   if (savedBedrockApiKey === undefined) delete sysEnvMut.AI_BEDROCK_API_KEY;
   else sysEnvMut.AI_BEDROCK_API_KEY = savedBedrockApiKey;
+  if (savedGoogleApiKey === undefined) delete sysEnvMut.AI_GOOGLE_API_KEY;
+  else sysEnvMut.AI_GOOGLE_API_KEY = savedGoogleApiKey;
   resetLLMClients();
 });
 
@@ -116,10 +120,19 @@ interface GeminiReply {
   output?: number;
   serviceTier?: string;
   trafficType?: string;
+  /** Sent verbatim, for replies that report only part of the counts. */
+  usageMetadata?: object;
 }
 
 /** Google AI Studio and Vertex share this response shape. Without token counts the reply carries no usage at all. */
-function geminiReply({ part = { text: 'ok' }, input, output, serviceTier, trafficType }: GeminiReply = {}): string {
+function geminiReply({
+  part = { text: 'ok' },
+  input,
+  output,
+  serviceTier,
+  trafficType,
+  usageMetadata,
+}: GeminiReply = {}): string {
   return JSON.stringify({
     candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP' }],
     ...(input !== undefined &&
@@ -132,6 +145,7 @@ function geminiReply({ part = { text: 'ok' }, input, output, serviceTier, traffi
           ...(trafficType && { trafficType }),
         },
       }),
+    ...(usageMetadata && { usageMetadata }),
   });
 }
 
@@ -141,7 +155,9 @@ function jsonResponse(body: string, headers: Record<string, string> = {}): Respo
 
 /** The `key=value` fields of a log line, so assertions do not depend on the wording around them. */
 function logFields(line: string): Record<string, string> {
-  return Object.fromEntries(Array.from(line.matchAll(/(\w+)=([^,\s]+)/g), ([, key, value]) => [key!, value!]));
+  return Object.fromEntries(
+    Array.from(line.matchAll(/(\w+)=((?:[^,\s]|,(?!\s))+)/g), ([, key, value]) => [key!, value!]),
+  );
 }
 
 function sseResponse(...data: string[]): Response {
@@ -819,8 +835,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
     await resetLogTape();
   });
 
-  const geminiBody = (serviceTier?: string): string =>
-    geminiReply({ input: 1_000_000, output: 1_000_000, serviceTier });
+  const geminiBody = (serviceTier?: string): string => geminiReply({ input: 10_000, output: 10_000, serviceTier });
 
   const endLine = () => lines.find((line) => line.includes('[LLM:end]')) ?? '';
   const notHonored = () => lines.filter((line) => line.includes('[LLM:tier-not-honored]')).map(logFields);
@@ -879,22 +894,13 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
   ] as const)(
     '%s logs the requested and the served tier',
     async (_name, part, streaming, run: () => Promise<unknown>) => {
-      const body = JSON.stringify({
-        candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP' }],
-        usageMetadata: {
-          promptTokenCount: 1_000_000,
-          candidatesTokenCount: 1_000_000,
-          totalTokenCount: 2_000_000,
-          serviceTier: 'priority',
-        },
-      });
-      if (streaming) streamResponse = `data: ${body}\n\n`;
-      else scriptedResponses = [jsonResponse(body)];
+      const body = geminiReply({ part, input: 10_000, output: 10_000, serviceTier: 'priority' });
+      scriptedResponses = [streaming ? sseResponse(body) : jsonResponse(body)];
 
       await run();
 
       expect(endLine()).toContain(', googleServiceTier=flex, actualServiceTier=priority');
-      expect(endLine()).toContain('cost=$16.200000(est)');
+      expect(endLine()).toContain('cost=$0.162000(est)');
     },
   );
 
@@ -904,25 +910,26 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
     choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   });
-  const openRouterStream = `data: ${JSON.stringify({
+  const openRouterChunk = JSON.stringify({
     id: 'or-1',
     model: 'google/gemini-3.8-flash',
     choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-  })}\n\ndata: [DONE]\n\n`;
+  });
+  const openRouterStream = () => sseResponse(openRouterChunk, '[DONE]');
   const withFallback: Parameters<typeof LLM.generateText>[0] = {
     ...base,
     model: `${FLEX}&fallback=openrouter:gemini-3.8-flash`,
   };
 
   it.each([
-    [503, 'generateText', openRouterCompletion, () => LLM.generateText(withFallback)],
-    [429, 'generateText', openRouterCompletion, () => LLM.generateText(withFallback)],
+    [503, 'generateText', () => jsonResponse(openRouterCompletion), () => LLM.generateText(withFallback)],
+    [429, 'generateText', () => jsonResponse(openRouterCompletion), () => LLM.generateText(withFallback)],
     [503, 'streamText', openRouterStream, () => drain(LLM.streamText(withFallback).textStream)],
   ] as const)('drops the tier when a %p sends %s to an OpenRouter fallback', async (status, _name, reply, run) => {
     scriptedResponses = [
       new Response(JSON.stringify({ error: { code: status, message: 'busy' } }), { status }),
-      jsonResponse(reply, reply === openRouterStream ? { 'content-type': 'text/event-stream' } : {}),
+      reply(),
     ];
 
     await run();
@@ -937,12 +944,12 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
   });
 
   it.each([
-    ['usageMetadata agrees', 'flex', {}, 'flex', 'cost=$4.500000(est)', 0],
-    ['usageMetadata differs', 'standard', {}, 'standard', 'cost=$9.000000(est)', 1],
-    ['the header agrees', undefined, { 'x-gemini-service-tier': 'flex' }, 'flex', 'cost=$4.500000(est)', 0],
-    ['the header differs', undefined, { 'x-gemini-service-tier': 'priority' }, 'priority', 'cost=$16.200000(est)', 1],
-    ['nothing is reported', undefined, {}, undefined, 'cost=$4.500000(est)', 0],
-    ['the report is upper case', 'FLEX', {}, 'FLEX', 'cost=$4.500000(est)', 0],
+    ['usageMetadata agrees', 'flex', {}, 'flex', 'cost=$0.045000(est)', 0],
+    ['usageMetadata differs', 'standard', {}, 'standard', 'cost=$0.090000(est)', 1],
+    ['the header agrees', undefined, { 'x-gemini-service-tier': 'flex' }, 'flex', 'cost=$0.045000(est)', 0],
+    ['the header differs', undefined, { 'x-gemini-service-tier': 'priority' }, 'priority', 'cost=$0.162000(est)', 1],
+    ['nothing is reported', undefined, {}, undefined, 'cost=$0.045000(est)', 0],
+    ['the report is upper case', 'FLEX', {}, 'FLEX', 'cost=$0.045000(est)', 0],
   ] as const)('prices by the tier actually served when %s', async (_name, inBody, headers, actual, cost, warnings) => {
     scriptedResponses = [jsonResponse(geminiBody(inBody), headers)];
 
@@ -1049,13 +1056,13 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
   ] as const)('%s reports the tier a step switched to', async (_name, run) => {
     for (const served of ['priority', undefined]) {
       lines = [];
-      scriptedResponses = [jsonResponse(usageBody(answer, 1_000_000, served))];
+      scriptedResponses = [jsonResponse(usageBody(answer, 10_000, served))];
 
       await run({ ...base, model: FLEX, ai: { prepareStep: () => ({ llm: { model: PRIORITY } }) } });
 
       expect(jsonBody(capturedRequests.length - 1)).toHaveProperty('serviceTier', 'priority');
       expect(endLine()).toContain(', googleServiceTier=priority');
-      expect(endLine()).toContain('cost=$16.200000(est)');
+      expect(endLine()).toContain('cost=$0.162000(est)');
       expect(notHonored()).toEqual([]);
     }
   });
@@ -1067,16 +1074,18 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
       (params: Parameters<typeof LLM.streamText>[0]) => drain(LLM.streamObject({ ...params, schema }).textStream),
     ],
   ] as const)('%s logs the model and tier a step switched to', async (_name, run) => {
-    streamResponse = `data: ${usageBody(answer, 1_000_000, 'priority')}\n\n`;
+    scriptedResponses = [sseResponse(usageBody(answer, 10_000, 'priority'))];
 
     await run({ ...base, model: FLEX, ai: { prepareStep: () => ({ llm: { model: PRIORITY } }) } });
 
     expect(endLine()).toContain(', googleServiceTier=priority, actualServiceTier=priority');
-    expect(endLine()).toContain('cost=$16.200000(est)');
+    expect(endLine()).toContain('cost=$0.162000(est)');
     expect(notHonored()).toEqual([]);
 
     lines = [];
-    streamResponse = openRouterStream.replace('"content":"ok"', '"content":"{\\"ok\\":true}"');
+    scriptedResponses = [
+      sseResponse(openRouterChunk.replace('"content":"ok"', '"content":"{\\"ok\\":true}"'), '[DONE]'),
+    ];
 
     await run({ ...base, model: FLEX, ai: { prepareStep: () => ({ llm: { model: 'openrouter:gemini-3.8-flash' } }) } });
 
@@ -1110,9 +1119,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
   });
 
   it('keeps a tier reported by header alone', async () => {
-    const body = JSON.stringify({
-      candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
-    });
+    const body = geminiReply();
     scriptedResponses = [jsonResponse(body, { 'x-gemini-service-tier': 'flex' })];
 
     const result = await LLM.generateText({ ...base, model: FLEX });
@@ -1142,12 +1149,12 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
   });
 
   it('reports the served tier of a streamed call', async () => {
-    streamResponse = `data: ${geminiBody('standard')}\n\n`;
+    scriptedResponses = [sseResponse(geminiBody('standard'))];
 
     await drain(LLM.streamText({ ...base, model: FLEX }).textStream);
 
     expect(endLine()).toContain(', googleServiceTier=flex, actualServiceTier=standard');
-    expect(endLine()).toContain('cost=$9.000000(est)');
+    expect(endLine()).toContain('cost=$0.090000(est)');
     expect(notHonored()).toHaveLength(1);
   });
 });
@@ -1240,6 +1247,10 @@ describe('[LLM:end] attributes every step to what ran it', () => {
       await run({ ...base, model: FLEX_CHAIN, ai: { ...tools, ...(prepareStep && { prepareStep }) } });
 
       expect(providers()).toEqual(['generativelanguage', 'generativelanguage', 'openrouter']);
+      expect(jsonBody(0)).toHaveProperty('serviceTier', 'flex');
+      expect(jsonBody(1)).toHaveProperty('serviceTier', 'flex');
+      expect(jsonBody(2)).not.toHaveProperty('serviceTier');
+      expect(jsonBody(2)).not.toHaveProperty('service_tier');
       expect(endLine()).toContain(`, googleServiceTier=flex, actualServiceTier=${served},`);
       expect(endLine()).toContain(`(in=4000, out=${output + 500})`);
       expect(endLine()).toContain(`cost=${cost}`);
@@ -1314,8 +1325,7 @@ describe('[LLM:end] attributes every step to what ran it', () => {
       ['priority', null],
       ['priority', null],
     ]);
-    expect(endFields()).toMatchObject({ vertexTier: 'priority', trafficType: 'ON_DEMAND' });
-    expect(endLine()).toContain('trafficType=ON_DEMAND,ON_DEMAND_PRIORITY');
+    expect(endFields()).toMatchObject({ vertexTier: 'priority', trafficType: 'ON_DEMAND,ON_DEMAND_PRIORITY' });
     expect(endLine()).not.toContain('vertexRequestType=');
     expect(notHonored()).toEqual([
       expect.objectContaining({
@@ -1383,6 +1393,7 @@ describe('[LLM:end] attributes every step to what ran it', () => {
 
     await run();
 
+    expect(sentVertexHeaders()).toEqual([['priority', null]]);
     expect(endFields().vertexTier).toBe('priority');
   });
 
@@ -1396,6 +1407,7 @@ describe('[LLM:end] attributes every step to what ran it', () => {
 
     await run({ ...vertexParams, ai: { prepareStep: () => ({ llm: { thinking: 'low' } }) } });
 
+    expect(sentVertexHeaders()).toEqual([['priority', null]]);
     expect(endFields().vertexTier).toBe('priority');
   });
 
@@ -1408,6 +1420,7 @@ describe('[LLM:end] attributes every step to what ran it', () => {
       ai: { headers: { 'X-Vertex-AI-LLM-Shared-Request-Type': 'priority' } },
     });
 
+    expect(endLine()).toContain('[LLM:end]');
     expect(endLine()).not.toContain('vertexTier=');
   });
 
@@ -1438,6 +1451,94 @@ describe('[LLM:end] attributes every step to what ran it', () => {
     expect(endLine()).toContain('tokens=unknown (known=2000, in=1000, out=1000, 1/2 steps)');
     expect(endLine()).toContain('cost=unknown (known=$0.009000, 1/2 steps)');
     expect(notHonored()).toEqual([expect.objectContaining({ step: '0' })]);
+  });
+
+  it.each([
+    ['Google', 'google:gemini-3.8-flash?google.serviceTier=flex', { serviceTier: 'flex' }, { serviceTier: 'standard' }],
+    ['Vertex', `${VERTEX}?vertex.tier=priority`, { trafficType: 'ON_DEMAND_PRIORITY' }, { trafficType: 'ON_DEMAND' }],
+  ] as const)('names the %s step whose tier was not honoured', async (_name, model, honoured, downgraded) => {
+    scriptedResponses = [
+      jsonResponse(geminiReply({ part: lookup, input: 1000, output: 1000, ...honoured })),
+      jsonResponse(geminiReply({ input: 1000, output: 1000, ...downgraded })),
+    ];
+
+    await LLM.generateText({ ...base, model, ai: tools });
+
+    expect(notHonored()).toEqual([expect.objectContaining({ step: '1' })]);
+  });
+
+  describe.each([
+    ['generateText', jsonResponse, (model: 'google:gemini-3.8-flash') => LLM.generateText({ ...base, model })],
+    [
+      'streamText',
+      sseResponse,
+      (model: 'google:gemini-3.8-flash') => drain(LLM.streamText({ ...base, model }).textStream),
+    ],
+  ] as const)('%s with the counts Google actually sent', (_name, respond, run) => {
+    const settle = async (usageMetadata: object) => {
+      scriptedResponses = [respond(geminiReply({ usageMetadata }))];
+      await run('google:gemini-3.8-flash');
+    };
+
+    it.each([
+      ['only the served tier', { serviceTier: 'flex' }],
+      ['no output count', { promptTokenCount: 1000, serviceTier: 'flex' }],
+      ['no input count', { candidatesTokenCount: 10 }],
+      ['a negative count', { promptTokenCount: -1, candidatesTokenCount: 10 }],
+    ])('leaves a reply with %s unpriced', async (_case, usageMetadata) => {
+      await settle(usageMetadata);
+
+      expect(endLine()).toContain('tokens=unknown (in=?, out=?)');
+      expect(endLine()).toContain(', cost=unknown');
+      expect(endLine()).not.toContain('$');
+    });
+
+    it.each([
+      [
+        'explicit zeros',
+        { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+        'in=0, out=0',
+        '0.000000',
+      ],
+      ['reasoning output alone', { promptTokenCount: 1000, thoughtsTokenCount: 50 }, 'in=1000, out=50', '0.001875'],
+      [
+        'tool-use input',
+        { promptTokenCount: 500, toolUsePromptTokenCount: 200, candidatesTokenCount: 300 },
+        'in=700, out=300',
+        '0.003300',
+      ],
+      [
+        'cached input',
+        { promptTokenCount: 1000, candidatesTokenCount: 1000, cachedContentTokenCount: 1000 },
+        'in=1000, out=1000',
+        '0.007650',
+      ],
+    ])('prices %s', async (_case, usageMetadata, counts, cost) => {
+      await settle(usageMetadata);
+
+      expect(endLine()).toContain(`(${counts})`);
+      expect(endLine()).toContain(`cost=$${cost}(est)`);
+    });
+  });
+
+  it('does not take filled-in zeros for Vertex counts either', async () => {
+    scriptedResponses = [jsonResponse(geminiReply({ usageMetadata: { promptTokenCount: 1000 } }))];
+
+    await LLM.generateText({ ...base, model: VERTEX });
+
+    expect(endLine()).toContain(', cost=unknown');
+  });
+
+  it('keeps the known subtotal when a later step reports no output count', async () => {
+    scriptedResponses = [
+      jsonResponse(geminiReply({ part: lookup, input: 1000, output: 1000 })),
+      jsonResponse(geminiReply({ usageMetadata: { promptTokenCount: 1000 } })),
+    ];
+
+    await LLM.generateText({ ...base, model: 'google:gemini-3.8-flash', ai: tools });
+
+    expect(endLine()).toContain('tokens=unknown (known=2000, in=1000, out=1000, 1/2 steps)');
+    expect(endLine()).toContain('cost=unknown (known=$0.009000, 1/2 steps)');
   });
 
   const bedrockReply = (usage: object) =>
@@ -1497,6 +1598,7 @@ describe('[LLM:end] attributes every step to what ran it', () => {
     'attributes a Bedrock %s primary with a fallback configured',
     async (requested, responses, logged, cost) => {
       scriptedResponses = responses();
+      const fallsBack = scriptedResponses.length > 1;
 
       await drain(
         LLM.streamText({
@@ -1505,6 +1607,9 @@ describe('[LLM:end] attributes every step to what ran it', () => {
         }).textStream,
       );
 
+      expect(providers()).toEqual(fallsBack ? ['bedrock', 'openrouter'] : ['bedrock']);
+      expect(jsonBody(0)).toHaveProperty('serviceTier', { type: requested });
+      if (fallsBack) expect(jsonBody(1)).not.toHaveProperty('serviceTier');
       expect(endFields().bedrockServiceTier).toBe(logged);
       expect(endLine()).toContain(`cost=${cost}`);
     },
