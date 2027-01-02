@@ -34,10 +34,14 @@ function hostForLog(url: string): string {
 export class ApiFetcher {
   private static readonly logger = getAppLogger('ApiFetcher');
 
-  static fetch = (async (url: string | URL | Request, callerOptions?: RequestInit): Promise<Response> => {
+  static fetch = (async (url: string | URL | Request, callerOptions?: BunFetchRequestInit): Promise<Response> => {
     // A request to OpenRouter always carries data_collection: 'deny' (owner decision 2026-11-05; see
     // openrouter-deny.ts). It is applied first so the logged body length and the Grok check below read the body that is sent.
     const options = openRouterDeniedInit(url, callerOptions);
+    // Bun fails a request whose socket stays idle for 5 minutes, even while the caller's signal still allows more time.
+    // A caller that passes `signal` owns the deadline, so that timer is off unless the caller also named a `timeout`.
+    // Only the init's signal counts: every `Request` carries a signal of its own, whether or not anyone set a deadline.
+    const signalOwnsDeadline = !!callerOptions?.signal && callerOptions.timeout === undefined;
     const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
     const method = options?.method ?? 'GET';
     const bodyLength = options?.body
@@ -60,6 +64,7 @@ export class ApiFetcher {
     try {
       response = await fetch(url, {
         ...options,
+        ...(signalOwnsDeadline ? { timeout: false } : {}),
         ...(proxyUrl ? { proxy: proxyUrl } : {}),
         // Bun's verbose output prints request and response headers and the full URL as they are, API keys included.
         // Set here so that neither the caller nor BUN_CONFIG_VERBOSE_FETCH can turn it on.
