@@ -350,7 +350,10 @@ describe('getCostFromUsage Google service tier', () => {
       ['flex', 0.5],
       ['priority', 1.8],
     ] as const) {
-      expect(getCostFromUsage(usage, key, { googleServiceTier })).toBeCloseTo(9 * multiplier, 10);
+      const inputOnly = { inputTokens: 1_000_000, outputTokens: 0 };
+      const outputOnly = { inputTokens: 0, outputTokens: 1_000_000 };
+      expect(getCostFromUsage(inputOnly, key, { googleServiceTier })).toBeCloseTo(1.5 * multiplier, 10);
+      expect(getCostFromUsage(outputOnly, key, { googleServiceTier })).toBeCloseTo(7.5 * multiplier, 10);
       expect(getCostFromUsage(cachedOnly, key, { googleServiceTier })).toBeCloseTo(cacheReadPrice * multiplier, 10);
     }
   });
