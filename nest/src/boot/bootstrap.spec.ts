@@ -1,4 +1,4 @@
-import { Controller, Get, Module, ValidationPipe } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Module, ValidationPipe } from '@nestjs/common';
 import { NestFactory, Reflector } from '@nestjs/core';
 import { GrpcMethod, Transport } from '@nestjs/microservices';
 
@@ -8,7 +8,7 @@ import { AnyExceptionFilter } from '@app/nest/exceptions/any-exception.filter';
 import { ErrorCodes } from '@app/nest/exceptions/error-codes';
 import { GrpcExceptionFilter } from '@app/nest/exceptions/grpc-exception.filter';
 import { Oops } from '@app/nest/exceptions/oops';
-import { GrpcServiceTokenGuard } from '@app/nest/guards';
+import { GrpcServiceTokenGuard, LocalOnly } from '@app/nest/guards';
 import { GraphqlAwareClassSerializerInterceptor } from '@app/nest/interceptors/graphql-aware-class-serializer.interceptor';
 import { LoggerInterceptor } from '@app/nest/interceptors/logger.interceptor';
 import { CursoredRequestInput, cursoredRequestSchema } from '@app/utils/graphql';
@@ -46,6 +46,7 @@ import type {
   OnApplicationShutdown,
   OnModuleDestroy,
   OnModuleInit,
+  Type,
 } from '@nestjs/common';
 import type { CustomTransportStrategy } from '@nestjs/microservices';
 import type { EventEmitter } from 'node:events';
@@ -611,7 +612,7 @@ describe('assertGrpcServiceTokenConfiguredForMode', () => {
   it('resolveGrpcHybridAppOptions only decides config inheritance — never hands out deferInitialization', () => {
     expect(resolveGrpcHybridAppOptions('api')).toEqual({ inheritAppConfig: false });
     expect(resolveGrpcHybridAppOptions('scheduler')).toEqual({ inheritAppConfig: false });
-    expect(resolveGrpcHybridAppOptions('grpc')).toEqual({ inheritAppConfig: true });
+    expect(resolveGrpcHybridAppOptions('grpc')).toEqual({ inheritAppConfig: false });
   });
 
   it('a direct connectMicroservice with these options must not run lifecycle hooks before app.init()', async () => {
@@ -1037,7 +1038,11 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
     }
   });
 
-  function createProbeModule(opts?: { onInit?: () => Promise<void> | void; onBootstrap?: () => Promise<void> | void }) {
+  function createProbeModule(opts?: {
+    onInit?: () => Promise<void> | void;
+    onBootstrap?: () => Promise<void> | void;
+    controllers?: Type[];
+  }) {
     const counts = { moduleInit: 0, appBootstrap: 0, moduleDestroy: 0, appShutdown: 0 };
 
     class ProbeLifecycle implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy, OnApplicationShutdown {
@@ -1070,7 +1075,7 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
       }
     }
 
-    @Module({ controllers: [ProbeController], providers: [ProbeLifecycle] })
+    @Module({ controllers: opts?.controllers ?? [ProbeController], providers: [ProbeLifecycle] })
     class ProbeModule {}
 
     return { ProbeModule, counts };
@@ -1375,6 +1380,111 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
     expect(counts.moduleDestroy).toBe(1);
     expect(counts.appShutdown).toBe(1);
   });
+
+  it('pure grpc mode: HTTP errors keep their status while gRPC keeps its own guard and filter', async () => {
+    @Controller()
+    class HttpProbeController {
+      @Get('probe-health')
+      health() {
+        return { ok: true };
+      }
+
+      @LocalOnly()
+      @Get('probe-local-only')
+      localOnly() {
+        return { ok: true };
+      }
+
+      @Get('probe-bad-request')
+      badRequest(): never {
+        throw new BadRequestException('probe bad request');
+      }
+
+      @Get('probe-zod')
+      zod(): string {
+        return z.string().parse(1);
+      }
+    }
+
+    const grpcPort = await freePort();
+    const httpPort = await freePort();
+    const { ProbeModule, counts } = createProbeModule({ controllers: [HybridProbeController, HttpProbeController] });
+    process.env.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    SysEnv.GRPC_SERVICE_TOKEN = HYBRID_TOKEN;
+    const rejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => void rejections.push(reason);
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    try {
+      activeApp = await bootstrap(ProbeModule, undefined, {
+        mode: 'grpc',
+        validation: 'standard-schema',
+        httpPort,
+        grpc: {
+          port: grpcPort,
+          package: 'libs.test.hybrid',
+          protoPath: HYBRID_PROTO,
+          loader: HYBRID_LOADER,
+          reflection: false,
+        },
+      });
+
+      const get = async (path: string, headers?: Record<string, string>) => {
+        const res = await fetch(`http://127.0.0.1:${httpPort}/${path}`, { headers });
+        return { status: res.status, body: (await res.json()) as unknown };
+      };
+      expect(await get('probe-health')).toEqual({ status: 200, body: { ok: true } });
+      expect(await get('probe-local-only')).toEqual({ status: 200, body: { ok: true } });
+      expect(await get('probe-local-only', { 'x-forwarded-for': '203.0.113.1' })).toMatchObject({
+        status: 403,
+        body: { code: '0x0104GN05' },
+      });
+      expect(await get('probe-bad-request')).toMatchObject({ status: 400, body: { code: '0x0101' } });
+      expect(await get('probe-zod')).toMatchObject({ status: 400, body: { code: '0x0102' } });
+
+      const pkg = grpc.loadPackageDefinition(loadSync(HYBRID_PROTO, HYBRID_LOADER)) as unknown as {
+        libs: { test: { hybrid: { HybridProbe: new (addr: string, creds: grpc.ChannelCredentials) => grpc.Client } } };
+      };
+      const client = new pkg.libs.test.hybrid.HybridProbe(`127.0.0.1:${grpcPort}`, grpc.credentials.createInsecure());
+      const methods = client as unknown as Record<string, (...args: unknown[]) => void>;
+      const call = (method: string, withToken: boolean) => {
+        const metadata = new grpc.Metadata();
+        if (withToken) metadata.set('x-service-token', HYBRID_TOKEN);
+        return new Promise<UnaryResult>((resolve) => {
+          methods[method]!.call(
+            client,
+            { echo: method },
+            metadata,
+            { deadline: Date.now() + 10_000 },
+            (err: grpc.ServiceError | null, res: { echo: string }) => resolve(err ? { err } : { ok: res }),
+          );
+        });
+      };
+      const failure = async (method: string, withToken: boolean) => {
+        const result = await call(method, withToken);
+        if (!('err' in result)) throw new Error(`${method} unexpectedly succeeded`);
+        return result.err;
+      };
+
+      try {
+        expect((await failure('ping', false)).code).toBe(grpc.status.UNAUTHENTICATED);
+        expect(await call('ping', true)).toEqual({ ok: { echo: 'ping' } });
+        const blocked = await failure('rejectWithBlock', true);
+        expect(blocked.code).toBe(grpc.status.ALREADY_EXISTS);
+        expect(JSON.parse(blocked.details)).toMatchObject({ businessCode: 'PROBE_BLOCK', provider: 'hybrid' });
+        expect((await failure('throwPlainError', true)).code).toBe(grpc.status.INTERNAL);
+      } finally {
+        client.close();
+      }
+
+      await activeApp.close();
+      activeApp = undefined;
+      expect(counts).toEqual({ moduleInit: 1, appBootstrap: 1, moduleDestroy: 1, appShutdown: 1 });
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  }, 60_000);
 
   it('hybrid api+grpc mode: binds ports after init and runs lifecycle hooks exactly once', async () => {
     const grpcPort = await freePort();
