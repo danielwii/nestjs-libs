@@ -1353,14 +1353,21 @@ function isReasoningPolicyError(error: unknown): boolean {
   return /reasoning is mandatory/i.test(msg) || /cannot be disabled/i.test(msg);
 }
 
-/** 判断换一个模型是否可能成功（404/429/5xx/timeout/生成失败/reasoning 策略 400）；不可能的直接抛 */
+/** 判断换一个模型是否可能成功（404/429/5xx/传输层错误/timeout/生成失败/reasoning 策略 400）；不可能的直接抛 */
 export function isRetryableError(error: unknown): boolean {
+  return isRetryableInChain(error, new Set());
+}
+
+/** `visited` 挡住成环的 cause 链。 */
+function isRetryableInChain(error: unknown, visited: Set<unknown>): boolean {
+  if (visited.has(error)) return false;
+  visited.add(error);
   if (RetryError.isInstance(error)) {
-    return error.reason !== 'abort' && isRetryableError(error.lastError);
+    return error.reason !== 'abort' && isRetryableInChain(error.lastError, visited);
   }
   if (error instanceof Oops || error instanceof Oops.Block || error instanceof Oops.Panic) {
     const cause = error.cause;
-    if (cause !== undefined) return isRetryableError(cause);
+    if (cause !== undefined) return isRetryableInChain(cause, visited);
     if (error instanceof Oops.Block && error.httpStatus === 429) return true;
     // AI model error wrapper may carry reasoning-mandatory 400 in message
     if (isReasoningPolicyError(error)) return true;
@@ -1375,6 +1382,16 @@ export function isRetryableError(error: unknown): boolean {
     if (status === 403 && extractSanitizedApiErrorDiagnostics(error)?.providerName !== undefined) return true;
     // Param fallback already applied at resolveSpec; remaining reasoning 400s → next provider in chain
     if (status === 400 && isReasoningPolicyError(error)) return true;
+    if (status === undefined) {
+      // 没拿到 HTTP 响应：传输层失败换一个模型可能成功；调用方取消绝不切备援
+      const { cause } = error;
+      if (cause instanceof Error && cause.name === 'AbortError') return false;
+      return (
+        error.isRetryable ||
+        extractSanitizedApiErrorDiagnostics(error)?.errorType === 'transport' ||
+        (cause !== undefined && isRetryableInChain(cause, visited))
+      );
+    }
     return false;
   }
   // NoObjectGeneratedError：模型生成了文本但无法解析为合法 JSON。
@@ -1390,6 +1407,8 @@ export function isRetryableError(error: unknown): boolean {
   if (NoOutputGeneratedError.isInstance(error)) return true;
   if (error instanceof DOMException && error.name === 'TimeoutError') return true;
   if (error instanceof Error && error.message.includes('timed out')) return true;
+  // 没包成 APICallError 的传输层错误；错误码白名单只在 error-diagnostics.ts
+  if (extractSanitizedApiErrorDiagnostics(error)?.errorType === 'transport') return true;
   if (isReasoningPolicyError(error)) return true;
   return false;
 }
