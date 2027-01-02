@@ -26,6 +26,7 @@ sysEnvMut.AI_OPENROUTER_API_KEY ??= 'test-openrouter-key';
 sysEnvMut.AI_GOOGLE_VERTEX_API_KEY ??= 'test-vertex-key';
 let savedGoogleApiKey: string | undefined;
 let savedBedrockApiKey: string | undefined;
+let savedVertexProject: string | undefined;
 
 interface CapturedRequest {
   url: string;
@@ -44,6 +45,8 @@ beforeEach(() => {
   sysEnvMut.AI_GOOGLE_API_KEY ??= 'test-google-key';
   savedBedrockApiKey = sysEnvMut.AI_BEDROCK_API_KEY;
   sysEnvMut.AI_BEDROCK_API_KEY = 'test-bedrock-key';
+  savedVertexProject = sysEnvMut.GOOGLE_VERTEX_PROJECT;
+  sysEnvMut.GOOGLE_VERTEX_PROJECT ??= 'test-project';
   capturedRequests = [];
   responseStatuses = [400];
   streamResponse = undefined;
@@ -83,6 +86,8 @@ afterEach(() => {
   else sysEnvMut.AI_BEDROCK_API_KEY = savedBedrockApiKey;
   if (savedGoogleApiKey === undefined) delete sysEnvMut.AI_GOOGLE_API_KEY;
   else sysEnvMut.AI_GOOGLE_API_KEY = savedGoogleApiKey;
+  if (savedVertexProject === undefined) delete sysEnvMut.GOOGLE_VERTEX_PROJECT;
+  else sysEnvMut.GOOGLE_VERTEX_PROJECT = savedVertexProject;
   resetLLMClients();
 });
 
@@ -1336,6 +1341,75 @@ describe('[LLM:end] attributes every step to what ran it', () => {
       }),
     ]);
   });
+
+  // 1000 in and 2000 out on gemini-3.8-flash: $0.0165 standard, $0.00825 Flex, $0.0297 Priority.
+  describe.each([VERTEX, 'vertex-global:gemini-3.8-flash'] as const)('%s tier pricing', (model) => {
+    it.each([
+      ['Flex served as asked', 'flex', 'ON_DEMAND_FLEX', '0.008250', 0],
+      ['Priority served as asked', 'priority', 'ON_DEMAND_PRIORITY', '0.029700', 0],
+      ['a lower-case reply', 'flex', 'on_demand_flex', '0.008250', 0],
+      // Without an asked tier the price can only come from reading the reply.
+      ['a lower-case reply unasked', undefined, 'on_demand_priority', '0.029700', 0],
+      ['Flex downgraded', 'flex', 'ON_DEMAND', '0.016500', 1],
+      ['Priority downgraded', 'priority', 'ON_DEMAND', '0.016500', 1],
+      ['Flex served unasked', undefined, 'ON_DEMAND_FLEX', '0.008250', 0],
+      ['Priority served unasked', undefined, 'ON_DEMAND_PRIORITY', '0.029700', 0],
+      ['Flex with no reply', 'flex', undefined, '0.008250', 0],
+      ['Priority with no reply', 'priority', undefined, '0.029700', 0],
+      ['Flex with an unknown reply', 'flex', 'SOMETHING_NEW', '0.008250', 1],
+    ] as const)('prices %s', async (_case, tier, trafficType, cost, misses) => {
+      scriptedResponses = [jsonResponse(geminiReply({ input: 1000, output: 2000, trafficType }))];
+
+      await LLM.generateText({ ...base, model: tier ? `${model}?vertex.tier=${tier}` : model });
+
+      expect(sentVertexHeaders()).toEqual([[tier ?? null, null]]);
+      expect(endLine()).toContain(`cost=$${cost}(est)`);
+      expect(notHonored()).toHaveLength(misses);
+    });
+  });
+
+  // Different token counts per step: swapping them, or giving both steps one tier, changes the total.
+  it('prices each Vertex step by the tier that served it', async () => {
+    scriptedResponses = [
+      jsonResponse(geminiReply({ part: lookup, input: 1000, output: 2000, trafficType: 'ON_DEMAND' })),
+      jsonResponse(geminiReply({ input: 3000, output: 500, trafficType: 'ON_DEMAND_PRIORITY' })),
+    ];
+
+    await LLM.generateText({ ...base, model: `${VERTEX}?vertex.tier=priority`, ai: tools });
+
+    expect(sentVertexHeaders()).toEqual([
+      ['priority', null],
+      ['priority', null],
+    ]);
+    expect(endLine()).toContain('cost=$0.031350(est)');
+  });
+
+  it.each(['ON_DEMAND_FLEX', undefined])(
+    'keeps a streamed Vertex Flex step at Flex price after a fallback (reply: %s)',
+    async (trafficType) => {
+      scriptedResponses = [
+        sseResponse(geminiReply({ part: lookup, input: 1000, output: 2000, trafficType })),
+        busy(),
+        sseResponse(openRouterReply(3000, 500, 0.5)),
+      ];
+
+      await drain(
+        LLM.streamText({
+          ...base,
+          model: `${VERTEX}?vertex.tier=flex&fallback=openrouter:gemini-3.8-flash`,
+          ai: tools,
+        }).textStream,
+      );
+
+      expect(providers()).toEqual(['aiplatform', 'aiplatform', 'openrouter']);
+      expect(sentVertexHeaders()).toEqual([
+        ['flex', null],
+        ['flex', null],
+        [null, null],
+      ]);
+      expect(endLine()).toContain('cost=$0.508250(est)');
+    },
+  );
 
   it.each([
     [

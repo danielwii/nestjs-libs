@@ -971,13 +971,22 @@ function extractSentVertexRequestType(
 
 /** 导出给测试文件共享同一真相源 */
 /**
- * 非 standard tier 命中时 Vertex 在 `usageMetadata.trafficType` 回报的值。
+ * 各 tier 命中时 Vertex 在 `usageMetadata.trafficType` 回报的值。
  * 实测 2026-09-05：无 header → `ON_DEMAND`，`tier=priority` → `ON_DEMAND_PRIORITY`。
  */
-const VERTEX_TIER_TRAFFIC_TYPE: Record<Exclude<VertexTier, 'standard'>, string> = {
+const VERTEX_TIER_TRAFFIC_TYPE: Record<VertexTier, string> = {
+  standard: 'ON_DEMAND',
   priority: 'ON_DEMAND_PRIORITY',
   flex: 'ON_DEMAND_FLEX',
 };
+
+/** 回报值反查实走 tier；用 Map，避免回报值撞上原型链上的键。 */
+const TRAFFIC_TYPE_TO_VERTEX_TIER = new Map<string, VertexTier>(
+  (Object.entries(VERTEX_TIER_TRAFFIC_TYPE) as Array<[VertexTier, string]>).map(([tier, trafficType]) => [
+    trafficType,
+    tier,
+  ]),
+);
 
 export const VERTEX_TIER_HEADER = 'X-Vertex-AI-LLM-Shared-Request-Type';
 export const VERTEX_REQUEST_TYPE_HEADER = 'X-Vertex-AI-LLM-Request-Type';
@@ -1136,17 +1145,18 @@ function resolveStepsBillingAndTiers(
     const selection = stepSelections?.get(step.stepNumber) ?? defaultSelection;
     const { modelKey, vertexTier } = selection;
     const requestedGoogleTier = selection.googleServiceTier;
+    const provider = getProvider(modelKey);
     const actualGoogleTier =
-      getProvider(modelKey) !== 'google'
-        ? undefined
-        : steps.length > 0
-          ? extractProviderServiceTier([step])
-          : usage.serviceTier;
+      provider !== 'google' ? undefined : steps.length > 0 ? extractProviderServiceTier([step]) : usage.serviceTier;
     const lower = actualGoogleTier?.toLowerCase();
     const billedGoogleTier = lower !== undefined && isGoogleServiceTier(lower) ? lower : requestedGoogleTier;
     const rawUsageMetadata = steps.length > 0 ? extractProviderUsageMetadata([step]) : usage.raw;
     const trafficType = extractTrafficType({ raw: rawUsageMetadata });
-    const verified = extractVerifiedTokenCounts(step.usage, { provider: getProvider(modelKey), rawUsageMetadata });
+    const isVertex = provider === 'vertex' || provider === 'vertex-global';
+    const actualVertexTier =
+      isVertex && trafficType ? TRAFFIC_TYPE_TO_VERTEX_TIER.get(trafficType.toUpperCase()) : undefined;
+    const billedVertexTier = isVertex ? (actualVertexTier ?? vertexTier) : undefined;
+    const verified = extractVerifiedTokenCounts(step.usage, { provider, rawUsageMetadata });
 
     const resolveCost = (): StepCostResolution => {
       const reported = steps.length > 0 ? sumProviderReportedCost([step]) : usage.cost;
@@ -1159,6 +1169,7 @@ function resolveStepsBillingAndTiers(
       const cost = getCostFromUsage({ ...step.usage, ...verified }, modelKey, {
         bedrockServiceTier: selection.bedrockServiceTier,
         googleServiceTier: billedGoogleTier,
+        vertexTier: billedVertexTier,
       });
       return cost === null ? { kind: 'unknown', reason: 'unpriced' } : { kind: 'estimated', cost };
     };
@@ -1171,7 +1182,7 @@ function resolveStepsBillingAndTiers(
         actual: actualGoogleTier,
       });
     }
-    if (vertexTier && trafficType && trafficType !== VERTEX_TIER_TRAFFIC_TYPE[vertexTier]) {
+    if (vertexTier && trafficType && trafficType.toUpperCase() !== VERTEX_TIER_TRAFFIC_TYPE[vertexTier]) {
       notHonored.push({
         stepNumber: step.stepNumber,
         modelKey,

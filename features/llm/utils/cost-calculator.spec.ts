@@ -382,13 +382,58 @@ describe('getCostFromUsage Google service tier', () => {
     expect(getCostFromUsage({ inputTokens: 0, outputTokens: 1_000_000 }, key)).toBeCloseTo(7.5, 10);
   });
 
-  it('ignores the Google tier on other providers', () => {
-    expect(getCostFromUsage(usage, 'openrouter:gemini-3.8-flash', { googleServiceTier: 'flex' })).toBeCloseTo(9);
-    expect(getCostFromUsage(usage, 'vertex:gemini-3.8-flash', { googleServiceTier: 'priority' })).toBeCloseTo(9);
-  });
+  it.each(['openrouter:gemini-3.8-flash', 'vertex:gemini-3.8-flash', 'vertex-global:gemini-3.8-flash'] as const)(
+    'ignores the Google tier on %s',
+    (key) => {
+      for (const googleServiceTier of ['flex', 'priority'] as const) {
+        expect(getCostFromUsage(usage, key, { googleServiceTier })).toBeCloseTo(9, 10);
+      }
+    },
+  );
 
   it('prefers a reported cost over the tier estimate', () => {
     expect(getCostFromUsage({ ...usage, cost: 0.25 }, 'google:gemini-3.8-flash', { googleServiceTier: 'flex' })).toBe(
+      0.25,
+    );
+  });
+});
+
+describe('getCostFromUsage Vertex tier', () => {
+  const inputOnly = { inputTokens: 1_000_000, outputTokens: 0 };
+  const outputOnly = { inputTokens: 0, outputTokens: 1_000_000 };
+  const cachedOnly = { ...inputOnly, inputTokenDetails: { cacheReadTokens: 1_000_000 } };
+
+  it.each([
+    ['vertex:gemini-3.8-flash', 0.15],
+    ['vertex-global:gemini-3.8-flash', 0.15],
+    ['vertex:gemini-helium', 0.075],
+  ] as const)('scales input, output and cache reads of %s', (key, cacheReadPrice) => {
+    for (const [vertexTier, multiplier] of [
+      [undefined, 1],
+      ['standard', 1],
+      ['flex', 0.5],
+      ['priority', 1.8],
+    ] as const) {
+      expect(getCostFromUsage(inputOnly, key, { vertexTier })).toBeCloseTo(1.5 * multiplier, 10);
+      expect(getCostFromUsage(outputOnly, key, { vertexTier })).toBeCloseTo(7.5 * multiplier, 10);
+      expect(getCostFromUsage(cachedOnly, key, { vertexTier })).toBeCloseTo(cacheReadPrice * multiplier, 10);
+    }
+  });
+
+  it.each(['google:gemini-3.8-flash', 'openrouter:gemini-3.8-flash', 'bedrock:claude-sonnet-4.5'] as const)(
+    'ignores the Vertex tier on %s',
+    (key) => {
+      const usage = { inputTokens: 1_000_000, outputTokens: 1_000_000 };
+      const untiered = getCostFromUsage(usage, key);
+      expect(untiered).toBeGreaterThan(0);
+      for (const vertexTier of ['flex', 'priority'] as const) {
+        expect(getCostFromUsage(usage, key, { vertexTier })).toBe(untiered);
+      }
+    },
+  );
+
+  it('prefers a reported cost over the tier estimate', () => {
+    expect(getCostFromUsage({ ...inputOnly, cost: 0.25 }, 'vertex:gemini-3.8-flash', { vertexTier: 'flex' })).toBe(
       0.25,
     );
   });

@@ -10,7 +10,7 @@
 
 import { getModel, isModelRegistered } from '../types/model.types';
 
-import type { BedrockServiceTier, GoogleServiceTier, LLMModelKey } from '../types/model.types';
+import type { BedrockServiceTier, GoogleServiceTier, LLMModelKey, VertexTier } from '../types/model.types';
 
 /**
  * Bedrock service tier 价格系数（相对 standard on-demand）。
@@ -37,12 +37,24 @@ const GOOGLE_SERVICE_TIER_MULTIPLIER: Record<GoogleServiceTier, number> = {
   priority: 1.8,
 };
 
+/**
+ * Vertex PayGo 档位相对 standard 价的系数（输入、输出、缓存读取同乘）。
+ * 2027-01-02 核对：https://cloud.google.com/vertex-ai/generative-ai/pricing
+ */
+const VERTEX_TIER_MULTIPLIER: Record<VertexTier, number> = {
+  standard: 1,
+  flex: 0.5,
+  priority: 1.8,
+};
+
 /** getCostFromUsage 的可选上下文 */
 export interface CostContext {
   /** Bedrock service tier（来自 model spec 的 `bedrock.serviceTier` 参数） */
   bedrockServiceTier?: BedrockServiceTier;
   /** 仅 `google` provider 的模型套用；实走档位优先于请求档位。 */
   googleServiceTier?: GoogleServiceTier;
+  /** 仅 `vertex` / `vertex-global` provider 的模型套用；实走 `trafficType` 优先于请求档位。 */
+  vertexTier?: VertexTier;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -460,6 +472,8 @@ function calculateCostFromKey(
       multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
     } else if (config.provider === 'google') {
       multiplier = GOOGLE_SERVICE_TIER_MULTIPLIER[context?.googleServiceTier ?? 'standard'];
+    } else if (config.provider === 'vertex' || config.provider === 'vertex-global') {
+      multiplier = VERTEX_TIER_MULTIPLIER[context?.vertexTier ?? 'standard'];
     }
 
     return calculateCost(config.modelId, promptTokens, completionTokens, cache, multiplier);
