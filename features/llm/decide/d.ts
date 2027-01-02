@@ -43,7 +43,15 @@ export { DECISION_PART_BRAND };
 // 1. Question Builders
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * An untyped caller that writes the wire names (`true` / `false`) instead of `yes` / `no` would otherwise send both
+ * criteria as `null`: the model answers from the instructions alone and nothing reports it.
+ */
 function noul(instructions: string, criteria?: NoulCriteria): NoulQuestion {
+  const unknownKeys = Object.keys(criteria ?? {}).filter((key) => key !== 'yes' && key !== 'no');
+  if (unknownKeys.length > 0) {
+    throw Oops.Panic.Invariant(`D.noul criteria take "yes" and "no", got: ${unknownKeys.join(', ')}`);
+  }
   return criteria ? { type: 'noul', instructions, criteria } : { type: 'noul', instructions };
 }
 
