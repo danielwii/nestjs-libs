@@ -60,3 +60,40 @@ export function createAbortError(reason?: string): Error {
   error.name = 'AbortError';
   return error;
 }
+
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('aborted');
+}
+
+/**
+ * 让调用方可以在 `signal` 中断时提前结束等待。
+ *
+ * - 只放弃等待，不取消 `promise` 背后的工作；要取消工作，得把 `signal` 传给产生 `promise` 的一方
+ * - 中断时以 `signal.reason` reject（不是 Error 时换成 `new Error('aborted')`）
+ * - `promise` 以非 Error 值 reject 时换成 `new Error(String(value))`
+ * - 结束后移除挂在 `signal` 上的监听，同一个长寿命 signal 可以反复使用
+ */
+export async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    // 避免原 promise 稍后 reject 时触发 unhandledRejection；不影响其他仍在 await 原 promise 的调用方
+    void promise.catch(() => {});
+    throw toAbortError(signal);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(toAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
