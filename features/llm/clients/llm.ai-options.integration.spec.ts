@@ -948,6 +948,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
 
     const result = await LLM.generateText({ ...base, model: FLEX });
 
+    expect(jsonBody(0)).toHaveProperty('serviceTier', 'flex');
     expect(result.usage.serviceTier).toBe(actual);
     expect(endLine()).toContain(', googleServiceTier=flex');
     expect(endLine()).toContain(cost);
@@ -968,6 +969,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
 
     const result = await LLM.generateText({ ...base, model: 'google:gemini-3.8-flash' });
 
+    expect(firstJsonBody()).not.toHaveProperty('serviceTier');
     expect(result.usage.serviceTier).toBe(served);
     expect(endLine()).toContain(`, actualServiceTier=${served}`);
     expect(endLine()).toContain('cost=$0.004500(est)');
@@ -994,6 +996,8 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
       },
     });
 
+    expect(jsonBody(0)).toHaveProperty('serviceTier', 'flex');
+    expect(jsonBody(1)).toHaveProperty('serviceTier', 'priority');
     expect(endLine()).toContain(`, googleServiceTier=flex,priority, actualServiceTier=${actual},`);
     expect(endLine()).toContain(cost);
     expect(notHonored()).toHaveLength(warnings);
@@ -1034,6 +1038,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
       },
     });
 
+    expect(capturedRequests.map(({ url }) => url.includes('openrouter'))).toEqual([true, false]);
     expect(endLine()).toContain('model=google:gemini-3.8-flash,');
     expect(endLine()).toContain('cost=$0.504500(est)');
   });
@@ -1048,6 +1053,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
 
       await run({ ...base, model: FLEX, ai: { prepareStep: () => ({ llm: { model: PRIORITY } }) } });
 
+      expect(jsonBody(capturedRequests.length - 1)).toHaveProperty('serviceTier', 'priority');
       expect(endLine()).toContain(', googleServiceTier=priority');
       expect(endLine()).toContain('cost=$16.200000(est)');
       expect(notHonored()).toEqual([]);
@@ -1091,6 +1097,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
 
     await LLM.generateText({ ...base, model: 'bedrock:claude-sonnet-4.5?bedrock.serviceTier=flex' });
 
+    expect(firstJsonBody()).toHaveProperty('serviceTier', { type: 'flex' });
     expect(endLine()).toContain(', bedrockServiceTier=flex,');
     expect(endLine()).toContain('cost=$9.000000(est)');
   });
@@ -1110,6 +1117,7 @@ describe('google.serviceTier on the wire and in the end-of-call log', () => {
 
     const result = await LLM.generateText({ ...base, model: FLEX });
 
+    expect(jsonBody(0)).toHaveProperty('serviceTier', 'flex');
     expect(result.usage.serviceTier).toBe('flex');
   });
 
