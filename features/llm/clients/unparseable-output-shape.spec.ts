@@ -7,13 +7,14 @@ import { prodFormatter } from '@app/utils/log-formatter';
 
 import { sentryStructureOptions } from '../../../sentry-structure';
 import { LLM, statelessInstructions } from './index';
+import { VERTEX_TIER_HEADER } from './llm.class';
 import { resetLLMClients } from './llm.clients';
 import { describeUnparseableOutputShape, formatUnparseableOutputShape } from './unparseable-output-shape';
 
 import { isParsableJson } from '@ai-sdk/provider-utils';
 import { configure, reset as resetLogTape } from '@logtape/logtape';
 import * as Sentry from '@sentry/bun';
-import { JSONParseError, NoObjectGeneratedError, RetryError, TypeValidationError } from 'ai';
+import { JSONParseError, NoObjectGeneratedError, RetryError, tool, TypeValidationError } from 'ai';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { z } from 'zod';
 
@@ -410,6 +411,8 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
         .map(([, payload]) => SentryEnvelopeEventSchema.parse(payload));
     });
 
+  const linesWith = (tag: string) => capturedLogs.filter((record) => prodFormatter(record).includes(tag));
+
   beforeEach(async () => {
     capturedLogs.length = 0;
     envelopes = [];
@@ -491,14 +494,8 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
       `[LLM:no-object] id=shape-fallback-ok, model=openrouter:gemini-2.5-flash, finishReason=stop, rawTextLength=${badPrimaryText.length}, startsWith=fence, hasCodeFence=true, topLevelObjects=2, charsAfterFirstObject=${tail.length}, firstObjectParses=false, hasBareNewlineInString=true`,
     );
 
-    const events = sentEvents();
-    expect(events).toHaveLength(1);
-    expect(events[0]?.contexts?.llm).toMatchObject({
-      id: 'shape-fallback-ok',
-      method: 'generateObject',
-      model: 'openrouter:gemini-2.5-flash',
-    });
-    expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
+    expect(linesWith('[LLM:error]')).toHaveLength(0);
+    expect(sentEvents()).toHaveLength(0);
 
     const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
     expect(allText).not.toContain(secretMarker);
@@ -550,27 +547,282 @@ describe('LLM.generateObject [LLM:no-object] shape logging', () => {
       `[LLM:no-object] id=shape-fallback-type-error, model=openrouter:gemini-2.5-flash-lite, finishReason=stop, rawTextLength=${wrongTypeFallbackText.length}`,
     );
 
+    expect(linesWith('[LLM:error]')).toHaveLength(1);
     const events = sentEvents();
-    expect(events).toHaveLength(2);
-    const primaryEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash');
-    const fallbackEvent = events.find((e) => e.contexts?.llm?.model === 'openrouter:gemini-2.5-flash-lite');
-    expect(primaryEvent).toBeDefined();
-    expect(fallbackEvent).toBeDefined();
-    for (const [model, event] of [
-      ['openrouter:gemini-2.5-flash', primaryEvent],
-      ['openrouter:gemini-2.5-flash-lite', fallbackEvent],
-    ] as const) {
-      expect(event?.contexts?.llm).toMatchObject({
-        id: 'shape-fallback-type-error',
-        method: 'generateObject',
-        model,
-      });
-      expect(event?.exception?.values?.length).toBeGreaterThanOrEqual(1);
-    }
+    expect(events).toHaveLength(1);
+    expect(events[0]?.contexts?.llm).toMatchObject({
+      id: 'shape-fallback-type-error',
+      method: 'generateObject',
+      model: 'openrouter:gemini-2.5-flash-lite',
+    });
+    expect(events[0]?.exception?.values?.length).toBeGreaterThanOrEqual(1);
 
     const allText = `${formattedLogs().join('\n')}\n${JSON.stringify(envelopes)}`;
     expect(allText).not.toContain(primarySecret);
     expect(allText).not.toContain(fallbackSecret);
     expect(allText).not.toContain('PRIVATE_PROMPT_2');
+  });
+
+  describe('only a failure the caller sees is reported', () => {
+    type Model = Parameters<typeof LLM.generateText>[0]['model'];
+    const PRIMARY = 'openrouter:gemini-2.5-flash';
+    const SECOND = 'openrouter:gemini-2.5-flash-lite';
+    const CHAIN = `${PRIMARY}?fallback=${SECOND}` as const;
+
+    const prompt = (id: string) => ({
+      id,
+      instructions: statelessInstructions({ id, text: 'System' }),
+      messages: [{ role: 'user' as const, content: 'hello' }],
+      maxRetries: 0,
+    });
+    const schema = z.object({ ok: z.boolean() });
+
+    const methods = [
+      {
+        method: 'generateText',
+        call: (id: string, model: Model) => LLM.generateText({ ...prompt(id), model }),
+        message: { role: 'assistant', content: 'ok' },
+      },
+      {
+        method: 'generateObject',
+        call: (id: string, model: Model) => LLM.generateObject({ ...prompt(id), model, schema }),
+        message: { role: 'assistant', content: '{"ok":true}' },
+      },
+      {
+        method: 'generateObjectViaTool',
+        call: (id: string, model: Model) => LLM.generateObjectViaTool({ ...prompt(id), model, schema }),
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'extract', arguments: '{"ok":true}' } }],
+        },
+      },
+    ];
+
+    const failure = (status: number) =>
+      new Response(JSON.stringify({ error: { code: status, message: 'mock-failure' } }), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    const success = (message: object) =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-1',
+          model: 'mock',
+          choices: [{ index: 0, message, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    /** 依次用给定的回应应答，返回实际被请求的 model。 */
+    const serve = (...responses: Response[]): string[] => {
+      const requested: string[] = [];
+      ApiFetcher.fetch = Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          requested.push(RequestBodySchema.parse(JSON.parse(String(init?.body))).model ?? '');
+          return responses.shift() ?? failure(500);
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      resetLLMClients();
+      return requested;
+    };
+
+    const reported = async () => {
+      await Sentry.flush(1000);
+      return {
+        errorLines: linesWith('[LLM:error]').length,
+        events: sentEvents().map((event) => event.contexts?.llm?.model),
+      };
+    };
+
+    describe.each(methods)('$method', ({ method, call, message }) => {
+      it('reports nothing when the fallback answers after a temporary failure', async () => {
+        const requested = serve(failure(503), success(message));
+
+        await call(`recovered-${method}`, CHAIN);
+
+        expect(requested).toEqual(['google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite']);
+        expect(await reported()).toEqual({ errorLines: 0, events: [] });
+        expect(linesWith('[LLM:fallback]').map((record) => record.level)).toEqual(['warning']);
+        expect(linesWith('[LLM:fallback-ok]')).toHaveLength(1);
+      });
+
+      it('keeps the error level for a withdrawn model without reporting it', async () => {
+        serve(failure(404), success(message));
+
+        await call(`withdrawn-${method}`, CHAIN);
+
+        expect(await reported()).toEqual({ errorLines: 0, events: [] });
+        expect(linesWith('[LLM:fallback]').map((record) => record.level)).toEqual(['error']);
+      });
+
+      it('reports once, for the last model, when the whole chain fails', async () => {
+        serve(failure(503), failure(503));
+
+        await expect(call(`exhausted-${method}`, CHAIN)).rejects.toThrow();
+
+        expect(await reported()).toEqual({ errorLines: 1, events: [SECOND] });
+        expect(linesWith('[LLM:fallback-exhausted]')).toHaveLength(1);
+      });
+
+      it('reports once when the failure cannot fall back', async () => {
+        const requested = serve(failure(400));
+
+        await expect(call(`refused-${method}`, CHAIN)).rejects.toThrow();
+
+        expect(requested).toHaveLength(1);
+        expect(await reported()).toEqual({ errorLines: 1, events: [PRIMARY] });
+      });
+
+      it('reports once when there is no fallback', async () => {
+        serve(failure(503));
+
+        await expect(call(`single-${method}`, PRIMARY)).rejects.toThrow();
+
+        expect(await reported()).toEqual({ errorLines: 1, events: [PRIMARY] });
+      });
+    });
+
+    it.each(['generateText', 'generateObject'] as const)(
+      '%s reports a forced tool choice refused before the request',
+      async (method) => {
+        const requested = serve();
+        const model: Model = 'openrouter:claude-sonnet-5.5';
+        const ai = { tools: { lookup: tool({ inputSchema: schema }) }, toolChoice: 'required' as const };
+        const params = { ...prompt(`forced-${method}`), model, ai };
+
+        await expect(
+          method === 'generateText' ? LLM.generateText(params) : LLM.generateObject({ ...params, schema }),
+        ).rejects.toThrow();
+
+        expect(requested).toEqual([]);
+        expect(await reported()).toEqual({ errorLines: 1, events: [model] });
+      },
+    );
+  });
+
+  describe('tier settings on a fallback that is not Vertex', () => {
+    const originalVertexKey = SysEnv.AI_GOOGLE_VERTEX_API_KEY;
+    const CHAIN = 'vertex:gemini-3.8-flash?vertex.tier=flex&fallback=openrouter:gemini-3.8-flash';
+    const ALONE = 'openrouter:gemini-3.8-flash?vertex.tier=flex';
+    const chunk = (delta: object, finishReason: string | null) =>
+      `data: ${JSON.stringify({ id: 'c1', model: 'mock', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+
+    const methods = [
+      {
+        method: 'generateText',
+        call: async (params: Parameters<typeof LLM.generateText>[0]) => (await LLM.generateText(params)).text,
+        reply: () =>
+          new Response(
+            JSON.stringify({
+              id: 'c1',
+              model: 'mock',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      },
+      {
+        method: 'streamText',
+        call: async (params: Parameters<typeof LLM.streamText>[0]) => {
+          let text = '';
+          for await (const part of LLM.streamText(params).textStream) text += part;
+          return text;
+        },
+        reply: () =>
+          new Response(`${chunk({ role: 'assistant', content: 'ok' }, null)}${chunk({}, 'stop')}data: [DONE]\n\n`, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+      },
+    ];
+
+    beforeEach(() => {
+      SysEnv.AI_GOOGLE_VERTEX_API_KEY = 'test-vertex-key';
+    });
+
+    afterEach(() => {
+      SysEnv.AI_GOOGLE_VERTEX_API_KEY = originalVertexKey;
+    });
+
+    const serve = (reply: () => Response) => {
+      ApiFetcher.fetch = Object.assign(
+        async (url: string | URL | Request): Promise<Response> => {
+          const target = url instanceof Request ? url.url : url.toString();
+          if (target.includes('openrouter.ai')) return reply();
+          return new Response(JSON.stringify({ error: { code: 503, message: 'mock-failure' } }), { status: 503 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      resetLLMClients();
+    };
+    const tierWarnings = () => linesWith('[buildTierHeaders]').filter((record) => record.level === 'warning');
+
+    it.each(methods)('$method does not warn when it falls back', async ({ method, call, reply }) => {
+      serve(reply);
+
+      const text = await call({
+        id: `tier-fallback-${method}`,
+        model: CHAIN,
+        instructions: statelessInstructions({ id: 'tier-fallback', text: 'System' }),
+        messages: [{ role: 'user', content: 'hello' }],
+        maxRetries: 0,
+      });
+
+      expect(text).toBe('ok');
+      expect(linesWith('[LLM:fallback-ok]')).toHaveLength(1);
+      expect(tierWarnings()).toHaveLength(0);
+    });
+
+    it.each(methods)('$method still warns when the primary model is not Vertex', async ({ method, call, reply }) => {
+      serve(reply);
+
+      await call({
+        id: `tier-primary-${method}`,
+        model: ALONE,
+        instructions: statelessInstructions({ id: 'tier-primary', text: 'System' }),
+        messages: [{ role: 'user', content: 'hello' }],
+        maxRetries: 0,
+      });
+
+      // 非 Vertex 的主模型在解析 spec 時就丟掉 tier，警告由那裡發
+      expect(linesWith('[parseModelSpec] vertex.tier requested for non-vertex')).not.toHaveLength(0);
+    });
+
+    it('keeps the tier on a vertex-global fallback', async () => {
+      const originalProject = SysEnv.GOOGLE_VERTEX_PROJECT;
+      const originalLocation = SysEnv.GOOGLE_VERTEX_LOCATION;
+      SysEnv.GOOGLE_VERTEX_PROJECT = 'test-project';
+      SysEnv.GOOGLE_VERTEX_LOCATION = 'global';
+      const tiers: (string | null)[] = [];
+      ApiFetcher.fetch = Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          tiers.push(new Headers(init?.headers).get(VERTEX_TIER_HEADER));
+          return new Response(JSON.stringify({ error: { code: 503, message: 'mock-failure' } }), { status: 503 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      resetLLMClients();
+
+      try {
+        await expect(
+          LLM.generateText({
+            id: 'tier-vertex-global',
+            model: 'vertex:gemini-3.8-flash?vertex.tier=flex&fallback=vertex-global:gemini-3.8-flash',
+            instructions: statelessInstructions({ id: 'tier-vertex-global', text: 'System' }),
+            messages: [{ role: 'user', content: 'hello' }],
+            maxRetries: 0,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        SysEnv.GOOGLE_VERTEX_PROJECT = originalProject;
+        SysEnv.GOOGLE_VERTEX_LOCATION = originalLocation;
+      }
+
+      expect(tiers).toEqual(['flex', 'flex']);
+    });
   });
 });
