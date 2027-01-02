@@ -522,6 +522,14 @@ describe('LLM.decide & LLM.safeDecide + D.* Polymorphic Decision Engine', () => 
     expect(result.usage.cost).toBeCloseTo(0.00032, 8);
   });
 
+  it('D.noul refuses criteria under any key but yes / no, which would otherwise be sent as null', () => {
+    const wireNames: object = { true: 'asks for a refund', false: 'does not' };
+    expect(() => D.noul('Is it a refund request?', wireNames)).toThrow('got: true, false');
+    expect(D.noul('Is it a refund request?', { yes: 'asks for a refund' }).criteria).toEqual({
+      yes: 'asks for a refund',
+    });
+  });
+
   it('evaluates polarity-neutral D.band and D.choiceBand thresholds and rejects invalid thresholds', () => {
     expect(D.band({ probability: 0.12 }, { low: 0.2, high: 0.8 })).toBe('low');
     expect(D.band({ probability: 0.5 }, { low: 0.2, high: 0.8 })).toBe('abstain');
