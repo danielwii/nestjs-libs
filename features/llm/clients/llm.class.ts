@@ -1341,6 +1341,8 @@ function observeStreamFailure(usage: PromiseLike<unknown>, onFailure: (error: un
 // ═══════════════════════════════════════════════════════════════════════════
 
 const fallbackLogger = getAppLogger('features', 'LLM', 'fallback');
+/** 与 LLM 类的 logger 同一分类，`[LLM:no-object]` 的查询条件不变。 */
+const noObjectLogger = getAppLogger('features', 'LLM');
 
 /** Reasoning-policy 400s: after param-level fallback still fails → allow provider fallback chain */
 function isReasoningPolicyError(error: unknown): boolean {
@@ -1394,6 +1396,25 @@ export function isRetryableError(error: unknown): boolean {
   return false;
 }
 
+/** 只有 Vertex 候选吃 tier；链上其他 provider 静默略过（非 Vertex 主模型的误配由 parseModelSpec 警告）。 */
+function resolveAttemptTierHeaders(
+  modelKey: LLMModelKey,
+  vertex: ResolvedSpec['vertex'],
+): Record<string, string> | undefined {
+  const provider = getProvider(modelKey);
+  if (provider !== 'vertex' && provider !== 'vertex-global') return undefined;
+  return buildTierHeaders(modelKey, vertex?.tier, vertex?.requestType);
+}
+
+/** 生成结果解析不了时记下输出的形状（只有 warning，不进 Sentry）；备援救回时主模型的这条仍要在。 */
+function logNoObjectShape(id: string, modelKey: string, error: unknown): void {
+  const noObjectError = findNoObjectGeneratedError(error);
+  if (!noObjectError) return;
+  const rawTextLength = noObjectError.text !== undefined ? String(noObjectError.text.length) : '-1';
+  const shapePart = formatUnparseableOutputShape(describeUnparseableOutputShape(noObjectError));
+  noObjectLogger.warn`[LLM:no-object] id=${id}, model=${modelKey}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}${shapePart}`;
+}
+
 /** A 404 does not pass by itself: every call uses the fallback until someone changes the model, so it is logged as an error. */
 function logFallback(params: {
   id: string;
@@ -1410,6 +1431,7 @@ function logFallback(params: {
   } else {
     fallbackLogger.warning`[LLM:fallback] id=${id}, method=${method}, model=${from}${diagPart} error=${errorDesc}. Trying ${to}`;
   }
+  logNoObjectShape(id, from, error);
 }
 
 /** Fallback attempt metadata, passed to execute callbacks for logging */
@@ -1425,12 +1447,14 @@ interface FallbackAttempt {
  *
  * 主模型重试耗尽后，依次尝试 fallback 模型。
  * 每个 fallback 模型同样使用 spec 的 retry/timeout 配置。
+ * `reportTerminal` 只在错误要抛给调用方时调用一次；被备援接住的失败不上报。
  */
 async function withFallback<T>(
   id: string,
   method: string,
   spec: ResolvedSpec,
   execute: (modelKey: LLMModelKey, fb: FallbackAttempt) => Promise<T>,
+  reportTerminal: (modelKey: LLMModelKey, error: unknown) => void,
   canFallBack: (error: unknown) => boolean = isRetryableError,
 ): Promise<T> {
   const allModels = [spec.key, ...spec.fallbackModels];
@@ -1448,6 +1472,7 @@ async function withFallback<T>(
       lastError = error;
       const isLast = i === allModels.length - 1;
       if (isLast || !canFallBack(error)) {
+        reportTerminal(modelKey, error);
         if (total > 1) {
           fallbackLogger.error`[LLM:fallback-exhausted] id=${id}, method=${method}, attempt=${i + 1}/${total}, tried=[${allModels.slice(0, i + 1).join(',')}]`;
         }
@@ -1485,10 +1510,7 @@ function createStreamingFallbackSetup(params: {
 
   // 每个候选的 header 只算一次：发给 SDK 的与记账用的是同一份。
   const prepare = (modelKey: LLMModelKey) => {
-    const headers = mergeHeaders(
-      callerHeaders,
-      buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType),
-    );
+    const headers = mergeHeaders(callerHeaders, resolveAttemptTierHeaders(modelKey, spec.vertex));
     return { headers, selection: executedStepSelection(modelKey, spec.bedrock, spec.google, headers) };
   };
   const primary = prepare(spec.key);
@@ -1862,13 +1884,7 @@ export class LLM {
     const diagPart = formatApiErrorDiagnostics(diagnostics);
     LLM.logger.error`[LLM:error] id=${id}, method=${method}, model=${modelKey}${diagPart} error=${errorDesc}`;
 
-    const noObjectError = findNoObjectGeneratedError(error);
-    if (noObjectError) {
-      const rawTextLength = noObjectError.text !== undefined ? String(noObjectError.text.length) : '-1';
-      const shapePart = formatUnparseableOutputShape(describeUnparseableOutputShape(noObjectError));
-      LLM.logger
-        .warn`[LLM:no-object] id=${id}, model=${modelKey}, finishReason=${noObjectError.finishReason ?? 'unknown'}, rawTextLength=${rawTextLength}${shapePart}`;
-    }
+    logNoObjectShape(id, modelKey, error);
 
     const sentryProjection = projectLlmDiagnosticsForSentry({ id, method, model: modelKey }, diagnostics);
     Sentry.withScope((scope) => {
@@ -1972,7 +1988,7 @@ export class LLM {
         spec.bedrock,
         provider === 'google' ? spec.google : undefined,
       );
-      const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
+      const tierHeaders = resolveAttemptTierHeaders(modelKey, spec.vertex);
       const headers = mergeHeaders(ai?.headers, tierHeaders);
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
@@ -2006,7 +2022,6 @@ export class LLM {
           modelKey,
           typeof requestedToolChoice === 'string' ? requestedToolChoice : `tool:${requestedToolChoice.toolName}`,
         );
-        LLM.logError(id, 'generateObject', modelKey, refused);
         throw refused;
       }
 
@@ -2055,7 +2070,6 @@ export class LLM {
       } catch (error) {
         cleanup();
         const classified = LLM.classifyError(error, modelKey);
-        LLM.logError(id, 'generateObject', modelKey, classified);
         throw classified;
       }
     };
@@ -2064,6 +2078,9 @@ export class LLM {
       'generateObject',
       spec,
       execute,
+      (modelKey, error) => {
+        LLM.logError(id, 'generateObject', modelKey, error);
+      },
       (error) => isRetryableError(error) && (nothingDone || !isModelNotServed(error)),
     );
   }
@@ -2262,7 +2279,7 @@ export class LLM {
         spec.bedrock,
         provider === 'google' ? spec.google : undefined,
       );
-      const tierHeaders = buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType);
+      const tierHeaders = resolveAttemptTierHeaders(modelKey, spec.vertex);
       const headers = mergeHeaders(ai?.headers, tierHeaders);
       const aiOptions = resolveLLMAIOptions<TOOLS, RUNTIME_CONTEXT, LLMGenerateTextAIOptions<TOOLS, RUNTIME_CONTEXT>>(
         ai,
@@ -2298,7 +2315,6 @@ export class LLM {
           modelKey,
           typeof requestedToolChoice === 'string' ? requestedToolChoice : `tool:${requestedToolChoice.toolName}`,
         );
-        LLM.logError(id, 'generateText', modelKey, refused);
         throw refused;
       }
 
@@ -2351,7 +2367,6 @@ export class LLM {
       } catch (error) {
         cleanup();
         const classified = LLM.classifyError(error, modelKey);
-        LLM.logError(id, 'generateText', modelKey, classified);
         throw classified;
       }
     };
@@ -2360,6 +2375,9 @@ export class LLM {
       'generateText',
       spec,
       execute,
+      (modelKey, error) => {
+        LLM.logError(id, 'generateText', modelKey, error);
+      },
       (error) => isRetryableError(error) && (nothingDone || !isModelNotServed(error)),
     );
   }
@@ -2854,7 +2872,7 @@ export class LLM {
     const spec = resolveSpec(modelSpec, callerThinking, callerMaxRetries, callerTimeout);
     const openrouterOptions = resolveOpenRouterCallOptions(spec.openrouter, openrouter);
 
-    return withFallback(id, 'generateObjectViaTool', spec, async (modelKey, fb) => {
+    const execute = async (modelKey: LLMModelKey, fb: FallbackAttempt) => {
       const startTime = Date.now();
       const effectiveThinking = resolveThinkingForModel(modelKey, spec.requestedThinking).thinking;
       LLM.logStart(
@@ -2894,7 +2912,7 @@ export class LLM {
               },
             }
           : baseProviderOptions;
-      const headers = mergeHeaders(undefined, buildTierHeaders(modelKey, spec.vertex?.tier, spec.vertex?.requestType));
+      const headers = mergeHeaders(undefined, resolveAttemptTierHeaders(modelKey, spec.vertex));
 
       // 创建 Tool，将 Schema 作为 inputSchema
       const tools = {
@@ -3000,9 +3018,11 @@ export class LLM {
       } catch (error) {
         cleanup();
         const classified = LLM.classifyError(error, modelKey);
-        LLM.logError(id, 'generateObjectViaTool', modelKey, classified);
         throw classified;
       }
+    };
+    return withFallback(id, 'generateObjectViaTool', spec, execute, (modelKey, error) => {
+      LLM.logError(id, 'generateObjectViaTool', modelKey, error);
     });
   }
 
