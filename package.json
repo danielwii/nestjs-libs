@@ -214,6 +214,8 @@
     "@opentelemetry/sdk-trace-node": "2.12.2",
     "@sentry/bun": "^11.29.0",
     "@sentry/core": "^11.29.0",
+    "@smithy/eventstream-codec": "^4.5.2",
+    "@smithy/util-utf8": "^4.5.2",
     "@types/bun": "1.5.0",
     "@types/compression": "^1.8.1",
     "@types/cookie-parser": "^1.4.10",

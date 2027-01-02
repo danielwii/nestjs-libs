@@ -10,7 +10,7 @@
 
 import { getModel, isModelRegistered } from '../types/model.types';
 
-import type { BedrockServiceTier, LLMModelKey } from '../types/model.types';
+import type { BedrockServiceTier, GoogleServiceTier, LLMModelKey } from '../types/model.types';
 
 /**
  * Bedrock service tier 价格系数（相对 standard on-demand）。
@@ -26,10 +26,23 @@ const BEDROCK_SERVICE_TIER_MULTIPLIER: Record<Exclude<BedrockServiceTier, 'reser
   priority: 1.75,
 };
 
+/**
+ * Google AI Studio 档位相对 standard 价的系数（输入、输出、缓存读取同乘）。
+ * 2027-01-01 核对：https://ai.google.dev/gemini-api/docs/pricing 与
+ * OpenRouter `google-ai-studio/{,flex,priority}` endpoint。
+ */
+const GOOGLE_SERVICE_TIER_MULTIPLIER: Record<GoogleServiceTier, number> = {
+  standard: 1,
+  flex: 0.5,
+  priority: 1.8,
+};
+
 /** getCostFromUsage 的可选上下文 */
 export interface CostContext {
   /** Bedrock service tier（来自 model spec 的 `bedrock.serviceTier` 参数） */
   bedrockServiceTier?: BedrockServiceTier;
+  /** 仅 `google` provider 的模型套用；实走档位优先于请求档位。 */
+  googleServiceTier?: GoogleServiceTier;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -109,10 +122,10 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'google/gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'google/gemini-3.5-flash': { input: 1.5, output: 9.0 },
   'google/gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'google/gemini-3.6-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-3.7-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-3.8-flash': { input: 0.75, output: 3.75 }, // google-ai-studio
-  'google/gemini-helium': { input: 1.5, output: 7.5 },
+  'google/gemini-3.6-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-3.7-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-3.8-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'google/gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075 },
   'google/gemini-4-hydrogen': { input: 1.5, output: 7.5 }, // aistudio latest-model 2026-12-09
   'google/gemini-4-neon': { input: 3.0, output: 15.0 },
   'google/gemini-4-carbon': { input: 4.0, output: 20.0 },
@@ -128,10 +141,10 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.5-flash': { input: 1.5, output: 9.0 },
   'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'gemini-3.6-flash': { input: 1.5, output: 7.5 },
-  'gemini-3.7-flash': { input: 0.375, output: 1.875 },
-  'gemini-3.8-flash': { input: 0.75, output: 3.75 },
-  'gemini-helium': { input: 1.5, output: 7.5 },
+  'gemini-3.6-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-3.7-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-3.8-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },
+  'gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075 },
   'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
   'gemini-4-neon': { input: 3.0, output: 15.0 },
   'gemini-4-carbon': { input: 4.0, output: 20.0 },
@@ -445,6 +458,8 @@ function calculateCostFromKey(
       // reserved 为承诺吞吐（非按 token 计费），按标准价估算会误导，返回 null
       if (context?.bedrockServiceTier === 'reserved') return null;
       multiplier = BEDROCK_SERVICE_TIER_MULTIPLIER[context?.bedrockServiceTier ?? 'default'];
+    } else if (config.provider === 'google') {
+      multiplier = GOOGLE_SERVICE_TIER_MULTIPLIER[context?.googleServiceTier ?? 'standard'];
     }
 
     return calculateCost(config.modelId, promptTokens, completionTokens, cache, multiplier);
@@ -456,6 +471,60 @@ function calculateCostFromKey(
   }
 
   return null;
+}
+
+/** 各家 usage 对输入／输出计数的叫法；算费与完整性判定共用这一份。 */
+const INPUT_TOKEN_ALIASES = ['inputTokens', 'promptTokens', 'input_tokens', 'prompt_token_count'] as const;
+const OUTPUT_TOKEN_ALIASES = ['outputTokens', 'completionTokens', 'output_tokens'] as const;
+
+function readTokenAlias(usage: Record<string, unknown>, aliases: readonly string[]): number | undefined {
+  return aliases.map((alias) => usage[alias]).find((value): value is number => typeof value === 'number');
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Google `usageMetadata` 一侧的总数：至少回报一项，且回报的每一项都是合法计数；否则这一侧未知。 */
+function sumGoogleCounts(metadata: Record<string, unknown>, fields: readonly string[]): number | null {
+  const reported = fields.map((field) => metadata[field]).filter((value) => value !== undefined && value !== null);
+  return reported.length > 0 && reported.every(isTokenCount) ? reported.reduce((sum, value) => sum + value, 0) : null;
+}
+
+export interface VerifiedTokenCounts {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+}
+
+/**
+ * 供应商确实回报了输入与输出两侧时返回计数，否则 null（未知，不是 0）。
+ *
+ * `@ai-sdk/google` 的换算会把缺的计数补 0，所以 Google / Vertex 只认原始 `usageMetadata`
+ * （`rawUsageMetadata`，未传则用 `usage.raw`）。
+ */
+export function extractVerifiedTokenCounts(
+  usage: unknown,
+  options?: { readonly provider?: string; readonly rawUsageMetadata?: unknown },
+): VerifiedTokenCounts | null {
+  if (!usage || typeof usage !== 'object') return null;
+  const usageObj = usage as Record<string, unknown>;
+  const provider = options?.provider;
+  const metadata = options?.rawUsageMetadata ?? usageObj.raw;
+
+  if (
+    (provider === 'google' || provider === 'vertex' || provider === 'vertex-global') &&
+    metadata &&
+    typeof metadata === 'object'
+  ) {
+    const raw = metadata as Record<string, unknown>;
+    const inputTokens = sumGoogleCounts(raw, ['promptTokenCount', 'toolUsePromptTokenCount']);
+    const outputTokens = sumGoogleCounts(raw, ['candidatesTokenCount', 'thoughtsTokenCount']);
+    return inputTokens === null || outputTokens === null ? null : { inputTokens, outputTokens };
+  }
+
+  const inputTokens = readTokenAlias(usageObj, INPUT_TOKEN_ALIASES);
+  const outputTokens = readTokenAlias(usageObj, OUTPUT_TOKEN_ALIASES);
+  return isTokenCount(inputTokens) && isTokenCount(outputTokens) ? { inputTokens, outputTokens } : null;
 }
 
 /**
@@ -482,24 +551,8 @@ export function getCostFromUsage(
 
   // Fallback: 手动计算
   if (modelKey) {
-    const inputTokens =
-      typeof usageObj.inputTokens === 'number'
-        ? usageObj.inputTokens
-        : typeof usageObj.promptTokens === 'number'
-          ? usageObj.promptTokens
-          : typeof usageObj.input_tokens === 'number'
-            ? usageObj.input_tokens
-            : typeof usageObj.prompt_token_count === 'number'
-              ? usageObj.prompt_token_count
-              : 0;
-    const outputTokens =
-      typeof usageObj.outputTokens === 'number'
-        ? usageObj.outputTokens
-        : typeof usageObj.completionTokens === 'number'
-          ? usageObj.completionTokens
-          : typeof usageObj.output_tokens === 'number'
-            ? usageObj.output_tokens
-            : 0;
+    const inputTokens = readTokenAlias(usageObj, INPUT_TOKEN_ALIASES) ?? 0;
+    const outputTokens = readTokenAlias(usageObj, OUTPUT_TOKEN_ALIASES) ?? 0;
     const cache = { read: extractCachedInputTokens(usageObj), write: extractCacheWriteTokens(usageObj) };
     return calculateCostFromKey(modelKey, inputTokens, outputTokens, context, cache);
   }
