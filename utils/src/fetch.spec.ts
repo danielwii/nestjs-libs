@@ -1,7 +1,7 @@
 import { isolatedPwd } from '../../env/src/testing/isolated-pwd';
-import { urlForLog } from './fetch';
+import { ApiFetcher, urlForLog } from './fetch';
 
-import { describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 const childPwd = isolatedPwd();
 
@@ -92,4 +92,54 @@ describe('ApiFetcher.fetch never prints credentials', () => {
     expect(output).toMatch(/#fetch failed host=127.0.0.1:1 method=POST took=\d+ms error=\w+ code=ECONNREFUSED/);
     for (const secret of secrets) expect(output).not.toContain(secret);
   }, 20_000);
+});
+
+describe('ApiFetcher.fetch idle timeout', () => {
+  const realFetch = globalThis.fetch;
+  let sent: BunFetchRequestInit | undefined;
+
+  beforeEach(() => {
+    sent = undefined;
+    const record = (_url: string | URL | Request, init?: BunFetchRequestInit) => {
+      sent = init;
+      return Promise.resolve(new Response('{}'));
+    };
+    globalThis.fetch = Object.assign(record, { preconnect: realFetch.preconnect });
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const url = 'https://api.example.com/v1/items';
+  const { signal } = new AbortController();
+
+  it('turns the idle timer off when the caller passes a signal and names no timeout', async () => {
+    for (const init of [{ signal }, { signal, timeout: undefined }]) {
+      await ApiFetcher.fetch(url, init);
+      expect(sent).toMatchObject({ timeout: false, verbose: false });
+    }
+  });
+
+  it('keeps the default of the runtime when the caller passes no signal', async () => {
+    for (const input of [url, new Request(url)]) {
+      for (const init of [undefined, { method: 'POST' }]) {
+        await ApiFetcher.fetch(input, init);
+        expect(sent).toMatchObject({ verbose: false });
+        expect(sent).not.toHaveProperty('timeout');
+      }
+    }
+  });
+
+  it('leaves a timeout the caller named as it is', async () => {
+    for (const timeout of [120_000, true]) {
+      const init: BunFetchRequestInit = { signal, timeout };
+      await ApiFetcher.fetch(url, init);
+      expect(sent?.timeout).toBe(timeout);
+    }
+  });
+
+  it('applies to an OpenRouter request together with the data collection deny', async () => {
+    await ApiFetcher.fetch('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body: '{}', signal });
+    expect(sent).toMatchObject({ timeout: false, body: JSON.stringify({ provider: { data_collection: 'deny' } }) });
+  });
 });
