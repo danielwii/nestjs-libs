@@ -225,7 +225,7 @@ export function resolveGrpcProvider(options?: Pick<BootstrapOptions, 'grpc' | 'g
 /**
  * gRPC 微服务与根应用共用 DI 容器，但所有模式都必须拿**独立的** ApplicationConfig：根应用服务 HTTP
  * （纯 grpc 模式也监听 HTTP 端口），两边的异常过滤器不能互换。microservice 继承 AnyExceptionFilter，
- * 它在 rpc 上下文里 throw GraphQLError → unhandledRejection → 进程退出（calo-server 2026-09-03）；
+ * 它在 rpc 上下文里 throw GraphQLError → unhandledRejection → 进程退出（线上事故 2026-09-03）；
  * 根应用挂 GrpcExceptionFilter，HTTP 异常一律回 500。
  *
  * 模块里用 `APP_GUARD` / `APP_INTERCEPTOR` / `APP_FILTER` / `APP_PIPE` 注册的全局 enhancer
