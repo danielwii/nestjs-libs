@@ -10,14 +10,16 @@
 
 import 'reflect-metadata';
 
+import { SysEnv } from '@app/env';
 import { Oops } from '@app/nest/exceptions/oops';
 
 import { parseModelSpec } from '../types/model.types';
 import { statelessInstructions } from './index';
 import { isRetryableError, LLM } from './llm.class';
+import { resetLLMClients } from './llm.clients';
 
 import { APICallError, NoObjectGeneratedError, NoOutputGeneratedError, RetryError } from 'ai';
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { z } from 'zod';
 
 import type { OopsError } from '@app/nest/exceptions/oops-error';
@@ -290,4 +292,101 @@ it('does not fall back after SDK retry cancellation or an empty retry history', 
   const empty = new RetryError({ message: 'No attempts', reason: 'maxRetriesExceeded', errors: [] });
   expect(isRetryableError(LLM.classifyError(aborted, 'openrouter:gemini-3.7-flash'))).toBe(false);
   expect(isRetryableError(empty)).toBe(false);
+});
+
+function socketError(code: string) {
+  return Object.assign(new TypeError('The socket connection was closed unexpectedly'), { code });
+}
+
+describe('isRetryableError: transport failures that carry no HTTP status', () => {
+  const apiError = (options: { statusCode?: number; isRetryable?: boolean; cause?: unknown }) =>
+    new APICallError({
+      message: 'Cannot connect to API',
+      url: 'https://example.com',
+      requestBodyValues: {},
+      ...options,
+    });
+  const classified = (error: unknown) => LLM.classifyError(error, 'openrouter:gemini-3.7-flash');
+
+  it.each([
+    ['a retryable socket failure', apiError({ isRetryable: true, cause: socketError('ECONNRESET') })],
+    ['ETIMEDOUT the SDK did not mark', apiError({ isRetryable: false, cause: socketError('ETIMEDOUT') })],
+    ['ECONNREFUSED the SDK did not mark', apiError({ isRetryable: false, cause: socketError('ECONNREFUSED') })],
+    ['ConnectionClosed the SDK did not mark', apiError({ isRetryable: false, cause: socketError('ConnectionClosed') })],
+    ['a code on the API call error itself', Object.assign(apiError({ isRetryable: false }), { code: 'ECONNRESET' })],
+    ['a TimeoutError cause', apiError({ isRetryable: false, cause: new DOMException('signal', 'TimeoutError') })],
+    ['an unknown cause the SDK calls retryable', apiError({ isRetryable: true, cause: new Error('socket hang up') })],
+    ['a bare socket error', socketError('ECONNRESET')],
+  ])('falls back on %s', (_case, error) => {
+    expect(isRetryableError(classified(error))).toBe(true);
+  });
+
+  it.each([
+    ['400 marked retryable', apiError({ statusCode: 400, isRetryable: true })],
+    ['401 marked retryable', apiError({ statusCode: 401, isRetryable: true })],
+    ['403 without an upstream provider', apiError({ statusCode: 403, isRetryable: true })],
+    ['a cancelled call', apiError({ isRetryable: true, cause: new DOMException('aborted', 'AbortError') })],
+    ['a cause that is not a transport failure', apiError({ isRetryable: false, cause: new Error('invalid url') })],
+    [
+      'SDK retry cancellation',
+      new RetryError({
+        message: 'Cancelled',
+        reason: 'abort',
+        errors: [apiError({ isRetryable: true, cause: socketError('ECONNRESET') })],
+      }),
+    ],
+  ])('does not fall back on %s', (_case, error) => {
+    expect(isRetryableError(classified(error))).toBe(false);
+  });
+
+  it('stops on a cause chain that loops', () => {
+    const first = apiError({});
+    const second = apiError({ cause: first });
+    Object.assign(first, { cause: second });
+
+    expect(isRetryableError(first)).toBe(false);
+  });
+});
+
+describe('a connection reset reaches the fallback model', () => {
+  const savedKey = SysEnv.AI_OPENROUTER_API_KEY;
+
+  beforeEach(() => {
+    SysEnv.AI_OPENROUTER_API_KEY = 'test-openrouter-key';
+    resetLLMClients();
+  });
+
+  afterEach(() => {
+    SysEnv.AI_OPENROUTER_API_KEY = savedKey;
+    resetLLMClients();
+    mock.restore();
+  });
+
+  it('answers from the second model after the first connection drops', async () => {
+    const requested: unknown[] = [];
+    const reply = JSON.stringify({
+      id: 'or-1',
+      model: 'google/gemini-2.5-flash-lite',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'from fallback' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    });
+    const send = async (_url: string | URL | Request, init?: RequestInit) => {
+      const body: unknown = JSON.parse(String(init?.body));
+      requested.push(body);
+      if (requested.length === 1) throw socketError('ECONNRESET');
+      return new Response(reply, { headers: { 'content-type': 'application/json' } });
+    };
+    spyOn(globalThis, 'fetch').mockImplementation(Object.assign(send, { preconnect: globalThis.fetch.preconnect }));
+
+    const result = await LLM.generateText({
+      id: 'transport-fallback',
+      model: 'openrouter:gemini-3.7-flash?fallback=openrouter:gemini-2.5-flash-lite',
+      instructions: statelessInstructions({ id: 'transport-fallback', text: 'You are a test assistant.' }),
+      messages: [{ role: 'user', content: 'hello' }],
+      maxRetries: 0,
+    });
+
+    expect(result.text).toBe('from fallback');
+    expect(requested).toMatchObject([{ model: 'google/gemini-3.7-flash' }, { model: 'google/gemini-2.5-flash-lite' }]);
+  });
 });

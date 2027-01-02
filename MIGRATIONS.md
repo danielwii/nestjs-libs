@@ -1,5 +1,15 @@
 # Migrations
 
+## A dropped connection now goes to its fallback
+
+`?fallback=` did not apply to an `APICallError` without an HTTP status, which is what a reset or refused connection produces
+(`ECONNRESET`, `ETIMEDOUT`, `ConnectionClosed`, …), so the call failed although a fallback was configured.
+
+- **`isRetryableError` returns `true`** for such transport failures, wrapped or not. A cancelled call still never falls back.
+- **`generateText` and `generateObject` start over on the fallback**, as they already do for 429 and 5xx. If a tool step had finished, that tool can run again.
+- **Not covered:** a connection lost while reading a 200 response keeps its status and does not fall back.
+- **Nothing changes without a fallback:** the call fails as before.
+
 ## A refused decision question is an answer, not an error
 
 `LLM.decide` / `LLM.safeDecide` on `openai:*` used to fail the whole call with `AI03` when the model refused one question. That question's answer is now `{ type: 'refusal', reason? }` and the other questions are answered normally. `openrouter:*` behaves the same way.
