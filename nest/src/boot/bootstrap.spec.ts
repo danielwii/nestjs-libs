@@ -36,6 +36,7 @@ import { createConnection, createServer } from 'node:net';
 import * as grpc from '@grpc/grpc-js';
 import { loadSync } from '@grpc/proto-loader';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { get as getPath } from 'radash';
 import { throwError } from 'rxjs';
 import { z } from 'zod';
 
@@ -1431,7 +1432,8 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
 
       const get = async (path: string, headers?: Record<string, string>) => {
         const res = await fetch(`http://127.0.0.1:${httpPort}/${path}`, { headers });
-        return { status: res.status, body: (await res.json()) as unknown };
+        const body: unknown = await res.json();
+        return { status: res.status, body };
       };
       expect(await get('probe-health')).toEqual({ status: 200, body: { ok: true } });
       expect(await get('probe-local-only')).toEqual({ status: 200, body: { ok: true } });
@@ -1442,16 +1444,16 @@ describe('bootstrap gRPC bind-after-init (real transport)', () => {
       expect(await get('probe-bad-request')).toMatchObject({ status: 400, body: { code: '0x0101' } });
       expect(await get('probe-zod')).toMatchObject({ status: 400, body: { code: '0x0102' } });
 
-      const pkg = grpc.loadPackageDefinition(loadSync(HYBRID_PROTO, HYBRID_LOADER)) as unknown as {
-        libs: { test: { hybrid: { HybridProbe: new (addr: string, creds: grpc.ChannelCredentials) => grpc.Client } } };
-      };
-      const client = new pkg.libs.test.hybrid.HybridProbe(`127.0.0.1:${grpcPort}`, grpc.credentials.createInsecure());
-      const methods = client as unknown as Record<string, (...args: unknown[]) => void>;
+      const HybridProbeClient = getPath<grpc.ServiceClientConstructor>(
+        grpc.loadPackageDefinition(loadSync(HYBRID_PROTO, HYBRID_LOADER)),
+        'libs.test.hybrid.HybridProbe',
+      );
+      const client = new HybridProbeClient(`127.0.0.1:${grpcPort}`, grpc.credentials.createInsecure());
       const call = (method: string, withToken: boolean) => {
         const metadata = new grpc.Metadata();
         if (withToken) metadata.set('x-service-token', HYBRID_TOKEN);
         return new Promise<UnaryResult>((resolve) => {
-          methods[method]!.call(
+          client[method]!.call(
             client,
             { echo: method },
             metadata,
