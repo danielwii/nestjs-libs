@@ -223,10 +223,13 @@ export function resolveGrpcProvider(options?: Pick<BootstrapOptions, 'grpc' | 'g
 }
 
 /**
- * Hybrid（api/scheduler + gRPC）微服务与根应用共用 DI 容器，但必须拿**独立的** ApplicationConfig：
- * 否则 gRPC 异常交给根应用的 AnyExceptionFilter，它在 rpc 上下文里 throw GraphQLError
- * → unhandledRejection → 进程退出（calo-server 2026-09-03）。纯 grpc 模式继承根配置
- * （filter/guard 在 connect 之前已挂到 app 上），维持原样。
+ * gRPC 微服务与根应用共用 DI 容器，但所有模式都必须拿**独立的** ApplicationConfig：根应用服务 HTTP
+ * （纯 grpc 模式也监听 HTTP 端口），两边的异常过滤器不能互换。microservice 继承 AnyExceptionFilter，
+ * 它在 rpc 上下文里 throw GraphQLError → unhandledRejection → 进程退出（线上事故 2026-09-03）；
+ * 根应用挂 GrpcExceptionFilter，HTTP 异常一律回 500。
+ *
+ * 模块里用 `APP_GUARD` / `APP_INTERCEPTOR` / `APP_FILTER` / `APP_PIPE` 注册的全局 enhancer
+ * 只进根应用的配置，**不作用于 gRPC handler**。
  *
  * ⚠️ **本函数只回答「要不要继承根配置」这一个问题，不含 `deferInitialization`。**
  * 延迟初始化必须与 `setIsInitHookCalled(true)` 成对出现（见
@@ -238,8 +241,8 @@ export function resolveGrpcProvider(options?: Pick<BootstrapOptions, 'grpc' | 'g
  * 要接 microservice 请用 {@link connectGrpcMicroserviceWithBoundary}，不要拿本函数的返回值
  * 自己去 `connectMicroservice` —— 那样拿不到 gRPC 边界（守卫 / 过滤器 / 管道 / 拦截器）。
  */
-export function resolveGrpcHybridAppOptions(mode: BootstrapMode): { inheritAppConfig: boolean } {
-  return { inheritAppConfig: mode === 'grpc' };
+export function resolveGrpcHybridAppOptions(_mode: BootstrapMode): { inheritAppConfig: boolean } {
+  return { inheritAppConfig: false };
 }
 
 /**
@@ -508,18 +511,11 @@ export async function bootstrap(
   app.useGlobalPipes(...createGlobalValidationPipes(options.validation, options.standardSchemaValidationPipe));
 
   // --- ExceptionFilter ---
-  if (isGrpc) {
-    // gRPC 模式：提取 provider 名称用于异常追踪
-    app.useGlobalFilters(new GrpcExceptionFilter(grpcProvider));
-  } else {
-    // api / scheduler：AnyExceptionFilter
-    app.useGlobalFilters(new AnyExceptionFilter(app));
-    if (isApi) {
-      bootstrapLogger.info`[Config] AnyExceptionFilter initialized with app reference for lazy i18n support`;
-    }
-  }
-  if (isGrpc) {
-    app.useGlobalGuards(new GrpcServiceTokenGuard());
+  // 所有模式的根应用都服务 HTTP，一律挂 AnyExceptionFilter；gRPC 的 filter / guard 只挂在
+  // microservice 边界上（connectGrpcMicroserviceWithBoundary）。
+  app.useGlobalFilters(new AnyExceptionFilter(app));
+  if (isApi) {
+    bootstrapLogger.info`[Config] AnyExceptionFilter initialized with app reference for lazy i18n support`;
   }
 
   // --- Interceptors ---

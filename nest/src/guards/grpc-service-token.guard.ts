@@ -9,13 +9,9 @@
  * 1. 环境变量配置（Doppler 注入）：
  *    GRPC_SERVICE_TOKEN=<shared-secret>
  *
- * 2. 服务端 — 全局注册（推荐，所有 gRPC 端点自动保护）：
- *    ```
- *    @Module({
- *      providers: [{ provide: APP_GUARD, useClass: GrpcServiceTokenGuard }],
- *    })
- *    export class AppModule {}
- *    ```
+ * 2. 服务端 — 全局保护：`bootstrap()` / `connectGrpcMicroserviceWithBoundary()` 已自动挂在
+ *    gRPC microservice 边界上，无需注册。不要用 `APP_GUARD`：microservice 不继承根应用配置
+ *    （`inheritAppConfig: false`），那样注册的 guard 不会作用于 gRPC handler。
  *
  * 3. 服务端 — 单个 Controller：
  *    ```
